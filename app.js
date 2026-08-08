@@ -6,6 +6,17 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 const STUDIO_COLOR = 0xc1d4d7;
 let sequentialOverlap = 0.15; // mutable — build-style presets tune this
+
+// The current gkjohnson library keeps LDraw subparts in `parts/s/`, while the
+// Three.js LDrawLoader first probes `parts/<name>.dat` for a reference such as
+// `6015s01.dat`. Redirect only that subpart naming pattern; ordinary parts must
+// continue resolving from `parts/` and primitives from `p/`.
+const ldrawLoadingManager = new THREE.LoadingManager();
+ldrawLoadingManager.setURLModifier((url) => {
+  const match = url.match(/(\/complete\/ldraw\/parts\/)([^/]*s\d+\.dat)(?=\?|$)/i);
+  if (!match || match[1].endsWith('/parts/s/')) return url;
+  return url.replace(match[1], `${match[1]}s/`);
+});
 const ASPECT_PRESETS = {
   '9:16': { w: 1080, h: 1920 },
   '16:9': { w: 1920, h: 1080 },
@@ -37,6 +48,7 @@ const fileInput = document.getElementById('fileInput');
 const autoRotateEl = document.getElementById('autoRotate');
 const speedEl = document.getElementById('speed');
 const cameraFollowEl = document.getElementById('cameraFollow');
+const cameraFollowModeEl = document.getElementById('cameraFollowMode');
 const followZoomEl = document.getElementById('followZoom');
 const followSmoothnessEl = document.getElementById('followSmoothness');
 const revealEnabledEl = document.getElementById('revealEnabled');
@@ -65,18 +77,27 @@ const lockGroundOrbitEl = document.getElementById('lockGroundOrbit');
 const materialRoughnessEl = document.getElementById('materialRoughness');
 const exposureEl = document.getElementById('exposure');
 const backgroundColorPickerEl = document.getElementById('backgroundColorPicker');
+const backgroundPatternEl = document.getElementById('backgroundPattern');
+const watermarkTypeEl = document.getElementById('watermarkType');
+const watermarkTextControlsEl = document.getElementById('watermarkTextControls');
 const watermarkTextEl = document.getElementById('watermarkText');
 const watermarkFontEl = document.getElementById('watermarkFont');
 const watermarkBoldEl = document.getElementById('watermarkBold');
 const watermarkItalicEl = document.getElementById('watermarkItalic');
 const watermarkUnderlineEl = document.getElementById('watermarkUnderline');
+const watermarkOutlineEl = document.getElementById('watermarkOutline');
 const watermarkColorEl = document.getElementById('watermarkColor');
 const watermarkSizeEl = document.getElementById('watermarkSize');
 const watermarkPlacementEl = document.getElementById('watermarkPlacement');
+const watermarkPlacementHintEl = document.getElementById('watermarkPlacementHint');
 const watermarkCustomRowEl = document.getElementById('watermarkCustomRow');
 const watermarkCustomXEl = document.getElementById('watermarkCustomX');
 const watermarkCustomYEl = document.getElementById('watermarkCustomY');
 const watermarkCustomZEl = document.getElementById('watermarkCustomZ');
+const watermarkLogoControlsEl = document.getElementById('watermarkLogoControls');
+const watermarkLogoInputEl = document.getElementById('watermarkLogoInput');
+const watermarkLogoUploadBtn = document.getElementById('watermarkLogoUpload');
+const watermarkLogoNameEl = document.getElementById('watermarkLogoName');
 const clearWatermarkBtn = document.getElementById('clearWatermark');
 const recordAspectEl = document.getElementById('recordAspect');
 const autoAssembleOnRecordEl = document.getElementById('autoAssembleOnRecord');
@@ -114,8 +135,14 @@ const renderer = new THREE.WebGLRenderer({
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-renderer.shadowMap.autoUpdate = false; // recompute only on demand (see animate loop) so orbiting a static model doesn't redo the shadow pass every frame
+// VSM filters the moving shadow continuously instead of switching between a small
+// set of PCF taps. That avoids the visible crawling/popping produced when a model
+// rotates or a brick lands between shadow-map texels.
+renderer.shadowMap.type = THREE.VSMShadowMap;
+// Keep the shadow atlas synchronized with moving/rotating parts.  A disabled
+// autoUpdate leaves the map one or more poses behind while the turntable or an
+// assembly animation is moving, which is perceived as broken/flickering shadows.
+renderer.shadowMap.autoUpdate = true;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 canvasFrameEl.appendChild(renderer.domElement);
 
@@ -133,7 +160,12 @@ const LIGHT_DIR = new THREE.Vector3(200, 300, 200).normalize();
 const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
 dirLight.position.copy(LIGHT_DIR).multiplyScalar(500);
 dirLight.castShadow = true;
-dirLight.shadow.mapSize.set(1024, 1024);
+// A larger, stable shadow atlas reduces texel popping while the turntable rotates.
+dirLight.shadow.mapSize.set(2048, 2048);
+dirLight.shadow.bias = -0.00008;
+dirLight.shadow.normalBias = 0.02;
+dirLight.shadow.radius = 4;
+dirLight.shadow.blurSamples = 8;
 scene.add(dirLight);
 
 // The shadow camera's frustum/near/far were previously fixed constants tuned for a
@@ -176,6 +208,7 @@ scene.add(ground);
 // isn't reliable at typical camera distances and flickered as the camera orbited.
 const shadowCatcherMat = new THREE.ShadowMaterial({
   opacity: 0.35,
+  depthWrite: false,
   polygonOffset: true,
   polygonOffsetFactor: -4,
   polygonOffsetUnits: -4,
@@ -184,12 +217,94 @@ const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY
 shadowCatcher.receiveShadow = true;
 ground.add(shadowCatcher);
 
+function makeBackgroundPatternTexture(pattern) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  const fill = (color) => { ctx.fillStyle = color; ctx.fillRect(0, 0, 256, 256); };
+  const line = (color, width, x1, y1, x2, y2) => {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  };
+
+  if (pattern === 'grass') {
+    fill('#5c9b43');
+    for (let i = 0; i < 180; i++) {
+      const x = Math.random() * 256;
+      const y = Math.random() * 256;
+      line(Math.random() > 0.5 ? '#76b653' : '#3f7f36', 1, x, y, x + (Math.random() - 0.5) * 5, y - 5);
+    }
+  } else if (pattern === 'lego') {
+    fill('#d83d35');
+    const colors = ['#e34b3f', '#f0c532', '#3b83c6', '#51a84b'];
+    const cell = 64;
+    for (let y = 0; y < 4; y++) {
+      for (let x = 0; x < 4; x++) {
+        ctx.fillStyle = colors[(x + y * 2) % colors.length];
+        ctx.fillRect(x * cell, y * cell, cell - 2, cell - 2);
+        ctx.fillStyle = 'rgba(255,255,255,.22)';
+        ctx.beginPath();
+        ctx.arc(x * cell + 32, y * cell + 30, 13, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = 'rgba(0,0,0,.12)';
+        ctx.beginPath();
+        ctx.arc(x * cell + 32, y * cell + 34, 13, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  } else if (pattern === 'wood') {
+    fill('#9a6238');
+    for (let y = 0; y < 256; y += 32) {
+      line('#6e4228', 2, 0, y, 256, y + (Math.random() - 0.5) * 8);
+      for (let i = 0; i < 5; i++) line('rgba(225,166,101,.35)', 2, 0, y + i * 6, 256, y + i * 6 + 4);
+    }
+  } else if (pattern === 'sand') {
+    fill('#d9b878');
+    for (let i = 0; i < 800; i++) {
+      ctx.fillStyle = Math.random() > 0.5 ? 'rgba(120,82,35,.18)' : 'rgba(255,240,185,.22)';
+      ctx.fillRect(Math.random() * 256, Math.random() * 256, 1.5, 1.5);
+    }
+  } else if (pattern === 'checker') {
+    fill('#f2f2ed');
+    for (let y = 0; y < 8; y++) {
+      for (let x = 0; x < 8; x++) {
+        if ((x + y) % 2 === 0) {
+          ctx.fillStyle = '#b9c7cf';
+          ctx.fillRect(x * 32, y * 32, 32, 32);
+        }
+      }
+    }
+  } else {
+    return null;
+  }
+
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.repeat.set(80, 80);
+  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return texture;
+}
+
+function updateBackgroundPattern() {
+  const oldMap = groundMat.map;
+  groundMat.map = makeBackgroundPatternTexture(backgroundPatternEl.value);
+  groundMat.color.set(backgroundPatternEl.value === 'none' ? backgroundColorPickerEl.value : '#ffffff');
+  groundMat.needsUpdate = true;
+  oldMap?.dispose();
+}
+
 const rotationPivot = new THREE.Group();
 scene.add(rotationPivot);
 
 // --- State ---
 let model = null;
 let modelMaxDim = 100;
+let assembledModelBox = null;
 let explodeParts = [];
 let explodeState = null;
 let assemblyPhase = 'idle'; // 'idle' | 'ready' | 'playing' | 'paused' | 'done'
@@ -207,6 +322,7 @@ const pointerNDC = new THREE.Vector2();
 let pointerDownPos = null;
 
 let watermarkMesh = null;
+let watermarkLogoCanvas = null;
 
 let mediaRecorder = null;
 let recordedChunks = [];
@@ -273,6 +389,12 @@ function frameModel(object) {
   object.updateMatrixWorld(true);
   box.translate(center.clone().negate());
 
+  // Preserve the footprint of the finished model before prepareAssembly scatters
+  // its parts. Later camera reframes must not push the watermark toward the much
+  // wider temporary scatter layout.
+  const hasStoredRestPose = collectParts(object).some((part) => part.userData.restPosition);
+  if (!hasStoredRestPose) assembledModelBox = box.clone();
+
   const size = box.getSize(new THREE.Vector3());
   modelMaxDim = Math.max(size.x, size.y, size.z) || 1;
   updateLightForModelScale();
@@ -284,7 +406,7 @@ function frameModel(object) {
   // local +Z on `ground` maps to world +Y (up) after its -90° X rotation — nudges the
   // shadow catcher just off the base plane, scaled to model size to dodge z-fighting
   // whether the model is tiny or huge.
-  shadowCatcher.position.z = Math.max(modelMaxDim * 0.0004, 0.01);
+  shadowCatcher.position.z = Math.max(modelMaxDim * 0.001, 0.02);
 }
 
 function isNestedPart(part) {
@@ -386,6 +508,14 @@ function buildWatermarkTexture(text, opts) {
   ctx.font = fontSpec;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'center';
+  if (opts.outline) {
+    const textColor = new THREE.Color(opts.color);
+    const luminance = textColor.r * 0.2126 + textColor.g * 0.7152 + textColor.b * 0.0722;
+    ctx.strokeStyle = luminance > 0.55 ? 'rgba(0, 0, 0, 0.8)' : 'rgba(255, 255, 255, 0.9)';
+    ctx.lineWidth = fontSize * 0.055;
+    ctx.lineJoin = 'round';
+    ctx.strokeText(text, canvas.width / 2, canvas.height / 2);
+  }
   ctx.fillStyle = opts.color;
   ctx.fillText(text, canvas.width / 2, canvas.height / 2);
 
@@ -401,43 +531,102 @@ function buildWatermarkTexture(text, opts) {
   }
 
   const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
+  configureWatermarkTexture(texture);
   return { texture, aspect: canvas.width / canvas.height };
 }
 
+function configureWatermarkTexture(texture) {
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  texture.generateMipmaps = true;
+  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  texture.premultiplyAlpha = true;
+  texture.needsUpdate = true;
+}
+
+function buildLogoTexture() {
+  const texture = new THREE.CanvasTexture(watermarkLogoCanvas);
+  configureWatermarkTexture(texture);
+  return {
+    texture,
+    aspect: watermarkLogoCanvas.width / watermarkLogoCanvas.height,
+  };
+}
+
+function disposeWatermarkMesh() {
+  if (!watermarkMesh) return;
+  scene.remove(watermarkMesh);
+  watermarkMesh.material.map?.dispose();
+  watermarkMesh.material.dispose();
+  watermarkMesh.geometry.dispose();
+  watermarkMesh = null;
+}
+
 function updateWatermark() {
-  if (watermarkMesh) {
-    scene.remove(watermarkMesh);
-    watermarkMesh.material.map?.dispose();
-    watermarkMesh.material.dispose();
-    watermarkMesh.geometry.dispose();
-    watermarkMesh = null;
+  disposeWatermarkMesh();
+
+  let watermarkTexture;
+  if (watermarkTypeEl.value === 'logo') {
+    if (!watermarkLogoCanvas) return;
+    watermarkTexture = buildLogoTexture();
+  } else {
+    const text = watermarkTextEl.value.trim();
+    if (!text) return;
+    watermarkTexture = buildWatermarkTexture(text, {
+      font: watermarkFontEl.value,
+      bold: watermarkBoldEl.checked,
+      italic: watermarkItalicEl.checked,
+      underline: watermarkUnderlineEl.checked,
+      outline: watermarkOutlineEl.checked,
+      color: watermarkColorEl.value,
+    });
   }
 
-  const text = watermarkTextEl.value.trim();
-  if (!text) return;
-
-  const { texture, aspect } = buildWatermarkTexture(text, {
-    font: watermarkFontEl.value,
-    bold: watermarkBoldEl.checked,
-    italic: watermarkItalicEl.checked,
-    underline: watermarkUnderlineEl.checked,
-    color: watermarkColorEl.value,
-  });
-
   const height = modelMaxDim * 0.22 * parseFloat(watermarkSizeEl.value);
-  const width = height * aspect;
+  const width = height * watermarkTexture.aspect;
   const geometry = new THREE.PlaneGeometry(width, height);
-  const material = new THREE.MeshBasicMaterial({ map: texture, transparent: true, depthWrite: false });
+  const material = new THREE.MeshBasicMaterial({
+    map: watermarkTexture.texture,
+    transparent: true,
+    depthWrite: false,
+    // Preserve object occlusion; polygon offset only prevents floor z-fighting.
+    depthTest: true,
+    polygonOffset: true,
+    polygonOffsetFactor: -8,
+    polygonOffsetUnits: -8,
+    toneMapped: false,
+  });
   watermarkMesh = new THREE.Mesh(geometry, material);
   watermarkMesh.renderOrder = 999;
-  watermarkMesh.userData.placement = watermarkPlacementEl.value;
-
-  if (watermarkPlacementEl.value === 'floor') {
+  // PNG is a physical floor mark, not a floating billboard. Keeping it close to
+  // the assembled footprint also makes it remain in the same visual neighborhood
+  // when the camera follows a front/rear part.
+  const isLogo = watermarkTypeEl.value === 'logo';
+  watermarkMesh.userData.placement = isLogo ? 'floor' : watermarkPlacementEl.value;
+  if (isLogo || watermarkPlacementEl.value === 'floor') {
+    const footprint = assembledModelBox || new THREE.Box3(
+      new THREE.Vector3(-modelMaxDim * 0.5, ground.position.y, -modelMaxDim * 0.5),
+      new THREE.Vector3(modelMaxDim * 0.5, ground.position.y, modelMaxDim * 0.5)
+    );
+    const footprintCenter = footprint.getCenter(new THREE.Vector3());
+    const edgeGap = Math.max(modelMaxDim * 0.012, 0.25);
     watermarkMesh.rotation.x = -Math.PI / 2;
-    // kept close to the model's own footprint instead of far out in open space —
-    // easy to lose track of (or land in the middle of the scattered "before" pile)
-    watermarkMesh.position.set(0, ground.position.y + modelMaxDim * 0.005, modelMaxDim * 0.5);
+    // Place it in front from the current camera viewpoint, not always on world +Z.
+    const towardCamera = camera.position.clone().sub(footprintCenter);
+    towardCamera.y = 0;
+    if (towardCamera.lengthSq() < 1e-6) towardCamera.set(0, 0, 1);
+    towardCamera.normalize();
+    const footprintRadius = Math.max(
+      Math.abs(footprint.max.x - footprintCenter.x) * Math.abs(towardCamera.x) +
+        Math.abs(footprint.max.z - footprintCenter.z) * Math.abs(towardCamera.z),
+      modelMaxDim * 0.3
+    );
+    watermarkMesh.position.copy(footprintCenter).addScaledVector(
+      towardCamera,
+      footprintRadius + edgeGap + height * 0.5
+    );
+    watermarkMesh.position.y = ground.position.y + Math.max(modelMaxDim * 0.002, 0.01);
   } else if (watermarkPlacementEl.value === 'front') {
     // an upright "sign" standing at floor level in front of the model, with enough
     // clearance to read as a separate object rather than crowding the model itself
@@ -669,10 +858,8 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   if (reframeCamera) {
     frameCameraToBoxAroundAnchor(combinedBox, center);
   }
-  // parts just moved to their new scattered pose — shadowMap.autoUpdate is off for
-  // performance, so without this the shadow map keeps whatever stale shadows were
-  // baked from wherever parts used to be (e.g. a previous run's assembled position),
-  // leaving disconnected "ghost" shadow patches floating where a brick no longer is.
+  // Request an immediate refresh after the batch transform so the next frame cannot
+  // briefly display the previous assembled/scattered pose's shadow.
   renderer.shadowMap.needsUpdate = true;
 
   if (cameraFollowEl.checked) {
@@ -686,10 +873,8 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
 // zoom slider still takes effect even when a model auto-scattered on load before the
 // user ever touched the follow checkbox/slider — otherwise the very first play would
 // keep whatever stale value (or hardcoded fallback) was baked in back at prepare-time.
-// Also recomputes the assembly's own center, used to dynamically ORBIT the camera
-// around the model toward whichever side the active part is on (see stepSimulation) —
-// a fixed viewing angle can't show a "back" part without the model's own bulk
-// occluding it, since the camera would just translate instead of swinging around.
+// Also recomputes the assembly center, used to preserve the camera's current viewing
+// direction while its target and position translate toward each active part.
 function refreshFollowParams() {
   if (!explodeParts.length) return;
   let smallestPartDim = Infinity;
@@ -705,7 +890,15 @@ function refreshFollowParams() {
     }
   });
   followCenterWorld.divideScalar(explodeParts.length);
-  followViewDirInit = false;
+  // Preserve the current camera side for the complete follow sequence.
+  followViewDir.copy(camera.position).sub(followCenterWorld);
+  if (followViewDir.lengthSq() < 1e-6) followViewDir.set(1, 0.7, 1);
+  // A follow run must retain an elevated viewing direction. A nearly horizontal
+  // direction makes low bricks pull both the camera and its aim down to the floor.
+  if (lockGroundOrbitEl.checked) {
+    followViewDir.y = Math.max(followViewDir.y, followViewDir.length() * 0.28);
+  }
+  followViewDir.normalize();
 
   const typicalPartDim = Number.isFinite(smallestPartDim) ? smallestPartDim : modelMaxDim * 0.05;
   followNear = Math.max(0.01, typicalPartDim * 0.05);
@@ -719,6 +912,13 @@ function playAssembly() {
   if (assemblyPhase === 'done' || assemblyPhase === 'idle') {
     prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   }
+  // Clear any residual OrbitControls damping before scripted camera motion takes
+  // ownership. Otherwise the tail of the user's last orbit is added to the first
+  // follow frames and reads as a sudden camera drop.
+  const dampingEnabled = controls.enableDamping;
+  controls.enableDamping = false;
+  controls.update();
+  controls.enableDamping = dampingEnabled;
   if (cameraFollowEl.checked) {
     refreshFollowParams();
   }
@@ -1087,7 +1287,7 @@ function applyColorTheme(root, themeKey) {
 function loadLDrawText(text) {
   setStatus('Memuat model...', 'loading');
 
-  const loader = new LDrawLoader();
+  const loader = new LDrawLoader(ldrawLoadingManager);
   loader.smoothNormals = true;
   loader.setPartsLibraryPath(PARTS_LIBRARY_PATH);
 
@@ -1326,6 +1526,7 @@ function finalizeRecording(mimeType) {
 // visibly smoother 30fps without reintroducing the original stutter.
 const CAPTURE_FPS = 30;
 let captureFrameInterval = null;
+let captureLastTime = 0;
 
 function startRecording() {
   // captureStream(fps) only *hints* at a target rate — the browser can still deliver
@@ -1368,12 +1569,17 @@ function startRecording() {
   mediaRecorder.onstop = () => finalizeRecording(mediaRecorder.mimeType || mimeType);
   mediaRecorder.start();
 
-  // deterministic capture: advance the timeline by an exact fixed virtual step and
-  // render+capture that exact instant — the encoder never sees whatever irregular
-  // cadence real requestAnimationFrame timing happened to produce
-  const virtualDt = 1 / CAPTURE_FPS;
+  // Keep the animation timeline on the same wall clock as MediaRecorder/Web Audio.
+  // A fixed virtual step makes the graph advance 1/30 s even when the browser cannot
+  // deliver callbacks at 30 Hz. Audio keeps advancing in real time in that situation,
+  // so the audio ends up ahead of the recorded animation. Real elapsed time prevents
+  // that drift; the timer still requests frames at the target cadence when possible.
+  captureLastTime = performance.now();
   captureFrameInterval = setInterval(() => {
-    stepSimulation(virtualDt, true);
+    const now = performance.now();
+    const dt = Math.max((now - captureLastTime) / 1000, 0);
+    captureLastTime = now;
+    stepSimulation(dt, true);
     renderFrame();
     captureTrack.requestFrame();
   }, 1000 / CAPTURE_FPS);
@@ -1391,6 +1597,7 @@ function stopRecording() {
   if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
   clearInterval(captureFrameInterval);
   captureFrameInterval = null;
+  captureLastTime = 0;
   clearInterval(recordTimerInterval);
   recordIndicatorEl.style.display = 'none';
   recordToggleBtn.textContent = 'Mulai rekam';
@@ -1545,10 +1752,62 @@ soundUploadEl.addEventListener('change', (e) => {
 document.querySelectorAll('.tabBtn').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tabBtn').forEach((b) => b.classList.remove('active'));
-    document.querySelectorAll('.tabPanel').forEach((p) => { p.hidden = true; });
+    document.querySelectorAll('.tabPanel[data-tabpanel]').forEach((p) => { p.hidden = true; });
     btn.classList.add('active');
     document.querySelector(`.tabPanel[data-tabpanel="${btn.dataset.tab}"]`).hidden = false;
   });
+});
+
+function syncWatermarkTypeControls() {
+  const isLogo = watermarkTypeEl.value === 'logo';
+  watermarkTextControlsEl.hidden = isLogo;
+  watermarkLogoControlsEl.hidden = !isLogo;
+  // A logo PNG has one final, predictable placement: on the floor beside the
+  // assembly. Disable the other placement choices rather than allowing a logo
+  // to become an accidental floating sign.
+  watermarkPlacementEl.disabled = isLogo;
+  watermarkPlacementHintEl.hidden = !isLogo;
+  watermarkCustomRowEl.style.display = !isLogo && watermarkPlacementEl.value === 'custom' ? 'block' : 'none';
+  updateWatermark();
+}
+
+watermarkTypeEl.addEventListener('change', syncWatermarkTypeControls);
+watermarkLogoUploadBtn.addEventListener('click', () => watermarkLogoInputEl.click());
+watermarkLogoInputEl.addEventListener('change', async (event) => {
+  const file = event.target.files[0];
+  if (!file) return;
+  if (file.type !== 'image/png' && !file.name.toLowerCase().endsWith('.png')) {
+    setStatus('Logo watermark harus berupa file PNG.', 'error');
+    event.target.value = '';
+    return;
+  }
+
+  setStatus(`Memuat logo ${file.name}...`, 'loading');
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxTextureSize = Math.min(renderer.capabilities.maxTextureSize, 2048);
+    const scale = Math.min(1, maxTextureSize / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    const ctx = canvas.getContext('2d', { alpha: true });
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    bitmap.close();
+
+    watermarkLogoCanvas = canvas;
+    watermarkLogoNameEl.textContent = file.name;
+    watermarkTypeEl.value = 'logo';
+    syncWatermarkTypeControls();
+    saveSettings();
+    setStatus(`Logo watermark "${file.name}" siap dipakai.`, 'ready');
+  } catch (err) {
+    console.error(err);
+    setStatus('Gagal membaca logo PNG ini.', 'error');
+    event.target.value = '';
+  }
 });
 
 [
@@ -1564,7 +1823,7 @@ document.querySelectorAll('.tabBtn').forEach((btn) => {
   el.addEventListener('input', updateWatermark);
   el.addEventListener('change', updateWatermark);
 });
-[watermarkBoldEl, watermarkItalicEl, watermarkUnderlineEl].forEach((el) => {
+[watermarkBoldEl, watermarkItalicEl, watermarkUnderlineEl, watermarkOutlineEl].forEach((el) => {
   el.addEventListener('change', updateWatermark);
 });
 watermarkPlacementEl.addEventListener('change', () => {
@@ -1572,6 +1831,9 @@ watermarkPlacementEl.addEventListener('change', () => {
 });
 clearWatermarkBtn.addEventListener('click', () => {
   watermarkTextEl.value = '';
+  watermarkLogoCanvas = null;
+  watermarkLogoInputEl.value = '';
+  watermarkLogoNameEl.textContent = 'Belum ada logo dipilih';
   updateWatermark();
 });
 
@@ -1596,8 +1858,10 @@ applyGroundLock();
 backgroundColorPickerEl.addEventListener('input', () => {
   const hex = backgroundColorPickerEl.value;
   skyMat.color.set(hex);
-  groundMat.color.set(hex);
+  if (backgroundPatternEl.value === 'none') groundMat.color.set(hex);
 });
+backgroundPatternEl.addEventListener('change', updateBackgroundPattern);
+updateBackgroundPattern();
 
 pieceSpeedEl.addEventListener('input', () => {
   perPartDuration = parseFloat(pieceSpeedEl.value);
@@ -1618,6 +1882,10 @@ followZoomEl.addEventListener('input', () => {
   // previously only took effect at the START of the next play session — dragging it
   // mid-assembly visibly did nothing, since followCloseDistance was never re-read
   // from the slider while already playing
+  if (cameraFollowEl.checked) refreshFollowParams();
+});
+
+cameraFollowModeEl.addEventListener('change', () => {
   if (cameraFollowEl.checked) refreshFollowParams();
 });
 
@@ -1724,6 +1992,10 @@ function loadSettings() {
 
   getPersistableControls().forEach((el) => {
     if (!(el.id in data)) return;
+    // The uploaded PNG bitmap is intentionally session-only. Restoring "logo" after
+    // a reload would select an empty watermark source, so keep the HTML default text
+    // mode until the user uploads a new logo for this session.
+    if (el.id === 'watermarkType' && data[el.id] === 'logo') return;
     // a previously-uploaded custom sound doesn't survive a reload (no audio data is
     // persisted, unlike the bundled built-in sounds which are refetched every load) —
     // skip restoring a selection that would now point at nothing. Upload option values
@@ -1773,11 +2045,10 @@ window.__debug = {
 // leak into the recorded motion, and the preview shown *during* recording is pixel- and
 // timing-identical to what ends up in the file, because it's the very same render call.
 const clock = new THREE.Clock();
-let shadowFrameCounter = 0;
 const followWorldPos = new THREE.Vector3();
+const followFocusTarget = new THREE.Vector3();
+const followStep = new THREE.Vector3();
 const followViewDir = new THREE.Vector3(1, 0.7, 1).normalize();
-const followViewDirTarget = new THREE.Vector3();
-let followViewDirInit = false;
 const followCenterWorld = new THREE.Vector3();
 const followSmoothed = new THREE.Vector3();
 let followSmoothedInit = false;
@@ -1789,7 +2060,7 @@ let followCloseDistance = 50;
 // stepSimulation() like everything else, so it plays identically live and while
 // recording (and since recording no longer auto-stops on completion, this reveal
 // gets captured automatically too, for free).
-const REVEAL_STOP_DURATION = 1.1; // seconds per angle
+let revealStopDuration = 1.1; // seconds per angle; paced from pieceSpeed
 const REVEAL_ANGLES = [
   new THREE.Vector3(1, 0.6, 1),
   new THREE.Vector3(-1, 0.5, 1),
@@ -1805,6 +2076,8 @@ function startRevealSequence() {
   if (!revealEnabledEl.checked || !model) return;
   revealActive = true;
   revealElapsed = 0;
+  // pieceSpeed is duration per piece: slower assembly produces a slower reveal too.
+  revealStopDuration = THREE.MathUtils.clamp(perPartDuration * 1.8, 0.75, 2.4);
   // keep whatever camera distance/zoom the follow-cam (or the user's own manual
   // framing) left us at during assembly, instead of resetting to a fixed wide
   // "auto-fit" distance — a close cinematic follow shouldn't suddenly zoom out just
@@ -1817,7 +2090,7 @@ const revealDir = new THREE.Vector3();
 function stepReveal(dt) {
   if (!revealActive) return;
   revealElapsed += dt;
-  const totalDuration = REVEAL_STOP_DURATION * (REVEAL_ANGLES.length - 1);
+  const totalDuration = revealStopDuration * (REVEAL_ANGLES.length - 1);
   const center = new THREE.Box3().setFromObject(model).getCenter(new THREE.Vector3());
 
   if (revealElapsed >= totalDuration) {
@@ -1830,7 +2103,7 @@ function stepReveal(dt) {
     return;
   }
 
-  const segment = revealElapsed / REVEAL_STOP_DURATION;
+  const segment = revealElapsed / revealStopDuration;
   const idx = Math.min(Math.floor(segment), REVEAL_ANGLES.length - 2);
   const localT = THREE.MathUtils.clamp(segment - idx, 0, 1);
   const eased = easeAssembly(localT);
@@ -1890,60 +2163,50 @@ function stepSimulation(dt, isRecordingStep) {
     if (cameraFollowEl.checked) {
       const activePart = getActiveAssemblyPart(explodeState.elapsed);
       if (activePart) {
-        // follow the brick's DESTINATION (where it's being placed), not its live
-        // mid-flight position — tracking the flight itself is disorienting since it
-        // starts back at the scattered pile, and could dip near/under the floor
+        // Aim at the installation point, not the brick's scattered flight position.
+        // Following a part from the floor/pile made the shot dive down and sweep back
+        // up on every new brick, like a camera operator falling toward the ground.
         getRestWorldPosition(activePart, followWorldPos);
 
-        // Different people notice/tolerate fast camera swings very differently — this
-        // has been reported as uncomfortable across multiple models even after
-        // tightening the built-in caps, so it's exposed as a direct user control
-        // (#followSmoothness) rather than another guessed constant. It scales every
-        // rate below; lower = gentler/slower, at the cost of the camera settling less
-        // completely before the next brick becomes active.
-        const smoothness = parseFloat(followSmoothnessEl.value);
+        // This control is intentionally treated as camera responsiveness. A low value
+        // means a slower operator-like pan; it never multiplies jump distance into an
+        // uncapped whip-pan.
+        const responsiveness = parseFloat(followSmoothnessEl.value);
+
+        const isSoftFollow = cameraFollowModeEl.value === 'soft';
+        // Soft mode keeps some visual context around the assembly center. Tracking
+        // only 42% of the part offset makes front-to-back switches readable without
+        // forcing the entire shot to chase every brick across the model.
+        followFocusTarget.copy(followCenterWorld);
+        followFocusTarget.lerp(followWorldPos, isSoftFollow ? 0.42 : 1);
+        if (lockGroundOrbitEl.checked) {
+          followFocusTarget.y = Math.max(
+            followFocusTarget.y,
+            ground.position.y + modelMaxDim * 0.12
+          );
+        }
 
         if (!followSmoothedInit) {
-          followSmoothed.copy(followWorldPos);
+          followSmoothed.copy(controls.target);
           followSmoothedInit = true;
         } else {
-          // broadcast-camera-style easing for NEARBY switches (e.g. adjacent studs on
-          // the same brick) — but a slow pan can't cover a big spatial jump (e.g. the
-          // left wheel to the right wheel of a car) before the next part becomes
-          // active. Speed scales CONTINUOUSLY with jump distance (no sudden on/off
-          // jump in speed, which itself read as a jarring whip-pan) and is capped
-          // low enough to stay comfortable.
-          const jumpDist = followSmoothed.distanceTo(followWorldPos);
-          const posRate = THREE.MathUtils.lerp(1, 2.2, THREE.MathUtils.clamp(jumpDist / (followCloseDistance * 2), 0, 1));
-          followSmoothed.lerp(followWorldPos, Math.min(1, dt * posRate * smoothness));
+          // Cap travel in world units per second. Exponential lerp alone moves faster
+          // for a larger jump, which is exactly why distant part switches felt tricky.
+          const maxPanSpeed = modelMaxDim * (isSoftFollow ? 0.16 : 0.32) * responsiveness;
+          followStep.copy(followFocusTarget).sub(followSmoothed);
+          followStep.clampLength(0, maxPanSpeed * dt);
+          followSmoothed.add(followStep);
         }
 
-        // Orbit the camera dynamically instead of translating along a fixed viewing
-        // direction — a "front" part and a "back" part both need the camera on THEIR
-        // side of the model to be visible at all, otherwise the model's own bulk
-        // blocks the view. Direction points from the assembly's center outward toward
-        // whichever part is active, with a consistent upward tilt blended in.
-        followViewDirTarget.copy(followWorldPos).sub(followCenterWorld);
-        if (followViewDirTarget.lengthSq() < 1e-6) {
-          followViewDirTarget.set(1, 0.7, 1);
-        } else {
-          followViewDirTarget.normalize();
-          followViewDirTarget.y += 0.6;
-        }
-        followViewDirTarget.normalize();
-
-        if (!followViewDirInit) {
-          followViewDir.copy(followViewDirTarget);
-          followViewDirInit = true;
-        } else {
-          const angleDiff = followViewDir.angleTo(followViewDirTarget);
-          const orbitRate = THREE.MathUtils.lerp(1, 2, THREE.MathUtils.clamp(angleDiff / Math.PI, 0, 1));
-          followViewDir.lerp(followViewDirTarget, Math.min(1, dt * orbitRate * smoothness)).normalize();
-        }
+        // Keep the camera on the user's original side of the model.  Changing the
+        // orbit direction for every active part makes the Cinematic Camera swing
+        // left/right repeatedly, especially on scattered or partially assembled
+        // models.  The target still follows the part, so this remains a dolly/pan
+        // follow without the disorienting orbit.
 
         const desiredCamPos = followSmoothed.clone().addScaledVector(followViewDir, followCloseDistance);
         if (lockGroundOrbitEl.checked) {
-          desiredCamPos.y = Math.max(desiredCamPos.y, ground.position.y + modelMaxDim * 0.03);
+          desiredCamPos.y = Math.max(desiredCamPos.y, ground.position.y + modelMaxDim * 0.25);
         }
         // Faster than the target-point easing above (which is what gives the smooth
         // "broadcast camera" panning between bricks). If the camera's distance from
@@ -1951,7 +2214,9 @@ function stepSimulation(dt, isRecordingStep) {
         // `followCloseDistance` before the next brick becomes active (each stays
         // "active" for well under a second) — making the zoom slider look like it does
         // nothing, since the camera was always still mid-transition, never settled.
-        const followLerp = Math.min(1, dt * 4);
+        // Frame-rate-independent damping keeps recordings and live preview equally
+        // smooth. The target leads gently; the camera then settles behind it.
+        const followLerp = 1 - Math.exp(-dt * (isSoftFollow ? 2.2 : 3.2) * responsiveness);
         controls.target.lerp(followSmoothed, followLerp);
         camera.position.lerp(desiredCamPos, followLerp);
 
@@ -1996,19 +2261,11 @@ function stepSimulation(dt, isRecordingStep) {
     rotationPivot.rotation.y += dt * parseFloat(speedEl.value);
   }
 
-  if (assemblyPhase === 'playing' || isRecordingStep) {
-    // parts are actively moving into place every frame here (and/or the camera-follow
-    // is orbiting alongside them) — throttling the shadow pass to every OTHER frame
-    // made it visibly lag a frame behind the moving geometry, reading as a flicker in
-    // the model's own shadow. Always refresh while anything is actually moving.
+  // autoUpdate is enabled above, so moving parts and turntable transforms update the
+  // shadow map in the same render pass. Keep this explicit request for recording and
+  // browsers that cache the shadow render target between frames.
+  if (assemblyPhase === 'playing' || isRecordingStep || autoRotateEl.checked) {
     renderer.shadowMap.needsUpdate = true;
-  } else if (autoRotateEl.checked && !isFollowing) {
-    // idle auto-rotate only: the whole model spins rigidly with nothing else moving —
-    // refreshing every other frame is cheap and has no perceptible lag here
-    shadowFrameCounter++;
-    if (shadowFrameCounter % 2 === 0) {
-      renderer.shadowMap.needsUpdate = true;
-    }
   }
 
   // frozen during the reveal sweep on purpose: the camera swings through several

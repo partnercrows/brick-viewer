@@ -91,6 +91,9 @@
     .btn-row button { flex: 1; }
 
     #selectionCount, .hint { color: #5b6774; font-size: 11.5px; }
+    #watermarkLogoName {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
 
     #statusPill {
       display: inline-flex; align-items: center; gap: 6px;
@@ -181,8 +184,21 @@
         <label class="row">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
         <label class="row">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
         <label class="row">Kamera ikuti part yang dipasang (Cinematic Camera) <input id="cameraFollow" type="checkbox" checked /></label>
+        <div class="field-row">
+          <span>Gerakan kamera follow</span>
+          <select id="cameraFollowMode" style="width:auto;">
+            <option value="soft" selected>Lembut (disarankan)</option>
+            <option value="orbit">Ikuti penuh (sinematik)</option>
+          </select>
+        </div>
+        <div class="hint">Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing.</div>
         <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="2.5" /></label>
-        <label class="row">Kelembutan kamera follow <input id="followSmoothness" type="range" min="0.3" max="1.5" step="0.1" value="0.6" /></label>
+        <div class="field-row">
+          <span>Respons kamera</span>
+          <span class="hint">Pelan</span>
+          <input id="followSmoothness" type="range" min="0.3" max="1.5" step="0.1" value="0.5" style="flex:1; margin:0 6px;" />
+          <span class="hint">Cepat</span>
+        </div>
         <label class="row">Reveal multi-sudut setelah selesai <input id="revealEnabled" type="checkbox" checked /></label>
         <div class="hint">Tip: tekan "Mulai rakit" dulu untuk pratinjau — apa yang terlihat di layar persis sama dengan yang akan terekam</div>
         <div class="btn-row">
@@ -224,21 +240,44 @@
       </div>
 
       <div class="tabPanel" data-tabpanel="watermark" hidden>
-        <input id="watermarkText" type="text" placeholder="Tulis teks watermark..." />
         <div class="field-row">
-          <span>Font</span>
-          <select id="watermarkFont" style="width:auto;">
-            <option value="Arial, sans-serif">Arial</option>
-            <option value="Georgia, serif">Georgia</option>
-            <option value="'Courier New', monospace">Courier New</option>
-            <option value="Impact, sans-serif">Impact</option>
-            <option value="Verdana, sans-serif">Verdana</option>
+          <span>Jenis</span>
+          <select id="watermarkType" style="width:auto;">
+            <option value="text" selected>Teks</option>
+            <option value="logo">Logo PNG</option>
           </select>
         </div>
-        <label class="row">Tebal <input id="watermarkBold" type="checkbox" /></label>
-        <label class="row">Miring <input id="watermarkItalic" type="checkbox" /></label>
-        <label class="row">Garis bawah <input id="watermarkUnderline" type="checkbox" /></label>
-        <label class="row">Warna teks <input id="watermarkColor" type="color" value="#ffffff" /></label>
+        <div id="watermarkTextControls" class="tabPanel">
+          <input id="watermarkText" type="text" placeholder="Tulis teks watermark..." />
+          <div class="field-row">
+            <span>Font</span>
+            <select id="watermarkFont" style="width:auto;">
+              <option value="Arial, sans-serif">Arial</option>
+              <option value="Georgia, serif">Georgia</option>
+              <option value="'Courier New', monospace">Courier New</option>
+              <option value="Impact, sans-serif">Impact</option>
+              <option value="Verdana, sans-serif">Verdana</option>
+              <option value="'Trebuchet MS', sans-serif">Trebuchet MS</option>
+              <option value="'Arial Black', sans-serif">Arial Black</option>
+              <option value="Tahoma, sans-serif">Tahoma</option>
+              <option value="'Times New Roman', serif">Times New Roman</option>
+              <option value="'Brush Script MT', cursive">Brush Script</option>
+              <option value="'Segoe UI', sans-serif">Segoe UI</option>
+              <option value="monospace">Monospace</option>
+            </select>
+          </div>
+          <label class="row">Tebal <input id="watermarkBold" type="checkbox" /></label>
+          <label class="row">Miring <input id="watermarkItalic" type="checkbox" /></label>
+          <label class="row">Garis bawah <input id="watermarkUnderline" type="checkbox" /></label>
+          <label class="row">Garis tepi teks <input id="watermarkOutline" type="checkbox" /></label>
+          <label class="row">Warna teks <input id="watermarkColor" type="color" value="#ffffff" /></label>
+        </div>
+        <div id="watermarkLogoControls" class="tabPanel" hidden>
+          <input id="watermarkLogoInput" type="file" accept="image/png,.png" style="display:none" />
+          <button id="watermarkLogoUpload" class="btn-secondary">Unggah logo PNG...</button>
+          <div id="watermarkLogoName" class="hint">Belum ada logo dipilih</div>
+          <div class="hint">Gunakan PNG transparan. Logo hanya disimpan selama sesi ini.</div>
+        </div>
         <label class="row">Ukuran <input id="watermarkSize" type="range" min="0.4" max="2" step="0.05" value="1" /></label>
         <div class="field-row">
           <span>Posisi</span>
@@ -249,6 +288,7 @@
             <option value="custom">Kustom (atur sendiri)</option>
           </select>
         </div>
+        <div id="watermarkPlacementHint" class="hint" hidden>Untuk logo PNG, watermark ditempatkan otomatis di lantai dekat model.</div>
         <div id="watermarkCustomRow" style="display:none;">
           <label class="row">Geser kiri/kanan <input id="watermarkCustomX" type="range" min="-1.5" max="1.5" step="0.05" value="0" /></label>
           <label class="row">Tinggi <input id="watermarkCustomY" type="range" min="0" max="1.5" step="0.05" value="0.7" /></label>
@@ -271,6 +311,18 @@
         </div>
         <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
         <label class="row">Warna latar <input id="backgroundColorPicker" type="color" value="#c1d4d7" /></label>
+        <div class="field-row">
+          <span>Pattern lantai</span>
+          <select id="backgroundPattern" style="width:auto;">
+            <option value="none" selected>Studio polos</option>
+            <option value="grass">Rumput</option>
+            <option value="lego">Blok LEGO</option>
+            <option value="wood">Papan kayu</option>
+            <option value="sand">Pasir</option>
+            <option value="checker">Kotak-kotak</option>
+          </select>
+        </div>
+        <div class="hint">Pattern berada di lantai dan ikut masuk ke preview maupun rekaman.</div>
       </div>
 
       <div class="tabPanel" data-tabpanel="suara" hidden>
