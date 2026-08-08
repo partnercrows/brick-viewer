@@ -4,13 +4,30 @@ import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
-const STUDIO_COLOR = 0xdeebed;
-const SEQUENTIAL_OVERLAP = 0.15;
+const STUDIO_COLOR = 0xc1d4d7;
+let sequentialOverlap = 0.15; // mutable — build-style presets tune this
 const ASPECT_PRESETS = {
   '9:16': { w: 1080, h: 1920 },
   '16:9': { w: 1920, h: 1080 },
   '4:5': { w: 1080, h: 1350 },
   '1:1': { w: 1080, h: 1080 },
+};
+
+function easeAssembly(t) {
+  return t * t * (3 - 2 * t); // smoothstep
+}
+
+const BUILD_STYLE_PRESETS = {
+  // "Smooth Build" is the neutral baseline — it deliberately leaves cameraFollow
+  // untouched (the checkbox's own default, checked, already gives it Cinematic Camera)
+  smooth: { pieceSpeed: 0.6, overlap: 0.15 },
+  // fast + static wide shot: a lingering per-part dolly would fight the snappy pace
+  fast: { pieceSpeed: 0.25, overlap: 0.05, cameraFollow: false },
+  // slower and deliberately dramatic, with the camera dollying to each brick
+  cinematic: { pieceSpeed: 0.9, overlap: 0.2, cameraFollow: true },
+  // one piece fully lands before the next starts (no overlap), camera close on each
+  // step — reads like following along a real instruction booklet
+  stepbystep: { pieceSpeed: 1.2, overlap: 0, cameraFollow: true },
 };
 
 // --- DOM refs ---
@@ -20,6 +37,10 @@ const fileInput = document.getElementById('fileInput');
 const autoRotateEl = document.getElementById('autoRotate');
 const speedEl = document.getElementById('speed');
 const cameraFollowEl = document.getElementById('cameraFollow');
+const followZoomEl = document.getElementById('followZoom');
+const followSmoothnessEl = document.getElementById('followSmoothness');
+const revealEnabledEl = document.getElementById('revealEnabled');
+const buildStyleEl = document.getElementById('buildStyle');
 const pieceSpeedEl = document.getElementById('pieceSpeed');
 const scatterLayoutEl = document.getElementById('scatterLayout');
 const resetViewBtn = document.getElementById('resetView');
@@ -29,11 +50,16 @@ const playPauseBtn = document.getElementById('playPauseAssembly');
 const restartBtn = document.getElementById('restartAssembly');
 const stopBtn = document.getElementById('stopAssembly');
 const soundEnabledEl = document.getElementById('soundEnabled');
+const soundChoiceEl = document.getElementById('soundChoice');
+const completionSoundChoiceEl = document.getElementById('completionSoundChoice');
+const soundUploadEl = document.getElementById('soundUpload');
+const soundUploadBtn = document.getElementById('soundUploadBtn');
 const clearSelectionBtn = document.getElementById('clearSelection');
 const selectionCountEl = document.getElementById('selectionCount');
 const colorSelectEl = document.getElementById('colorSelect');
-const applyColorBtn = document.getElementById('applyColor');
 const colorThemeEl = document.getElementById('colorTheme');
+const colorThemeCustomEl = document.getElementById('colorThemeCustom');
+const colorThemeCustomRowEl = document.getElementById('colorThemeCustomRow');
 const showEdgesEl = document.getElementById('showEdges');
 const lockGroundOrbitEl = document.getElementById('lockGroundOrbit');
 const materialRoughnessEl = document.getElementById('materialRoughness');
@@ -47,6 +73,10 @@ const watermarkUnderlineEl = document.getElementById('watermarkUnderline');
 const watermarkColorEl = document.getElementById('watermarkColor');
 const watermarkSizeEl = document.getElementById('watermarkSize');
 const watermarkPlacementEl = document.getElementById('watermarkPlacement');
+const watermarkCustomRowEl = document.getElementById('watermarkCustomRow');
+const watermarkCustomXEl = document.getElementById('watermarkCustomX');
+const watermarkCustomYEl = document.getElementById('watermarkCustomY');
+const watermarkCustomZEl = document.getElementById('watermarkCustomZ');
 const clearWatermarkBtn = document.getElementById('clearWatermark');
 const recordAspectEl = document.getElementById('recordAspect');
 const autoAssembleOnRecordEl = document.getElementById('autoAssembleOnRecord');
@@ -59,9 +89,19 @@ const modelChoicesEl = document.getElementById('modelChoices');
 const panelEl = document.getElementById('panel');
 const collapseToggleEl = document.getElementById('collapseToggle');
 
+const SKY_RADIUS = 12000;
+
 // --- Scene setup ---
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(STUDIO_COLOR);
+
+// A real lit/tone-mapped sphere instead of a flat scene.background Color: a plain
+// Color background bypasses tone mapping entirely, so even with the exact same hex
+// value it renders visibly lighter/darker than the tone-mapped, lit ground plane —
+// looking like two different "wall vs sky" colors. Routing the backdrop through the
+// same MeshBasicMaterial + toneMapped pipeline makes it match the floor seamlessly.
+const skyMat = new THREE.MeshBasicMaterial({ color: STUDIO_COLOR, side: THREE.BackSide, toneMapped: true });
+const skySphere = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, 32, 16), skyMat);
+scene.add(skySphere);
 
 const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 5000);
 camera.position.set(150, 150, 250);
@@ -88,22 +128,61 @@ controls.enableDamping = true;
 
 renderer.toneMappingExposure = 0.85;
 
+const LIGHT_DIR = new THREE.Vector3(200, 300, 200).normalize();
+
 const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
-dirLight.position.set(200, 300, 200);
+dirLight.position.copy(LIGHT_DIR).multiplyScalar(500);
 dirLight.castShadow = true;
 dirLight.shadow.mapSize.set(1024, 1024);
-dirLight.shadow.camera.left = -400;
-dirLight.shadow.camera.right = 400;
-dirLight.shadow.camera.top = 400;
-dirLight.shadow.camera.bottom = -400;
 scene.add(dirLight);
 
-const groundMat = new THREE.MeshStandardMaterial({ color: STUDIO_COLOR, roughness: 1, metalness: 0 });
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), groundMat);
+// The shadow camera's frustum/near/far were previously fixed constants tuned for a
+// "typical" model scale — for a bigger model the ground plane can end up beyond the
+// shadow camera's far plane entirely (no shadow ever renders there), and for a small
+// model the fixed ±400 frustum is way oversized, wasting shadow-map resolution. Scale
+// all of it to modelMaxDim instead, called whenever that changes (frameModel).
+function updateLightForModelScale() {
+  const lightDist = Math.max(modelMaxDim * 1.5, 50);
+  dirLight.position.copy(LIGHT_DIR).multiplyScalar(lightDist);
+  const frustumSize = Math.max(modelMaxDim * 1.5, 50);
+  dirLight.shadow.camera.left = -frustumSize;
+  dirLight.shadow.camera.right = frustumSize;
+  dirLight.shadow.camera.top = frustumSize;
+  dirLight.shadow.camera.bottom = -frustumSize;
+  dirLight.shadow.camera.near = Math.max(0.1, lightDist - modelMaxDim * 3);
+  dirLight.shadow.camera.far = lightDist + modelMaxDim * 3;
+  dirLight.shadow.camera.updateProjectionMatrix();
+  renderer.shadowMap.needsUpdate = true;
+}
+
+// Unlit, same as skyMat above: a MeshStandardMaterial ground picks up ambient/env
+// light and reflections, so even the identical hex renders visibly lighter/tinted
+// compared to the flat unlit sky — breaking the "one seamless studio color" look.
+// Routing the floor through the same unlit MeshBasicMaterial pipeline as the sky
+// guarantees an exact match, photo-studio-cove style.
+const groundMat = new THREE.MeshBasicMaterial({ color: STUDIO_COLOR, toneMapped: true });
+// comfortably larger than SKY_RADIUS so the ground's own edge is never inside the
+// camera frustum, ruling out any visible seam between the floor and the sky sphere
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3), groundMat);
 ground.rotation.x = -Math.PI / 2;
-ground.receiveShadow = true;
 ground.visible = false;
 scene.add(ground);
+
+// groundMat is unlit so it can't darken under a part's shadow on its own — layer a
+// paper-thin transparent shadow-only plane just above it (as a child, so it inherits
+// ground's position/visibility automatically) to catch shadows without breaking the
+// exact color match with the sky. polygonOffset is the actual fix for the z-fighting
+// this produces between two near-coincident planes — the tiny position gap alone
+// isn't reliable at typical camera distances and flickered as the camera orbited.
+const shadowCatcherMat = new THREE.ShadowMaterial({
+  opacity: 0.35,
+  polygonOffset: true,
+  polygonOffsetFactor: -4,
+  polygonOffsetUnits: -4,
+});
+const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3), shadowCatcherMat);
+shadowCatcher.receiveShadow = true;
+ground.add(shadowCatcher);
 
 const rotationPivot = new THREE.Group();
 scene.add(rotationPivot);
@@ -119,6 +198,7 @@ let perPartDuration = parseFloat(pieceSpeedEl.value);
 let currentAspectKey = 'window';
 let ldrawColorPalette = [];
 let audioCtx = null;
+const customSounds = new Map(); // optionValue -> decoded AudioBuffer, session-only
 let currentRoughness = parseFloat(materialRoughnessEl.value);
 
 const selectedParts = new Set();
@@ -153,8 +233,11 @@ function frameCameraToBox(box) {
   const dir = new THREE.Vector3(1, 0.7, 1).normalize();
   camera.position.copy(center).addScaledVector(dir, dist);
   camera.near = Math.max(0.01, maxDim / 100);
-  camera.far = maxDim * 20;
+  camera.far = Math.max(maxDim * 20, SKY_RADIUS * 1.2);
   camera.updateProjectionMatrix();
+  // keep the user from zooming closer than the near plane can safely render —
+  // otherwise nearby bricks visibly clip/cut off instead of just filling the view
+  controls.minDistance = camera.near * 4;
   controls.target.copy(center);
   controls.update();
 }
@@ -176,7 +259,7 @@ function frameCameraToBoxAroundAnchor(box, anchor) {
   const dir = new THREE.Vector3(1, 0.7, 1).normalize();
   camera.position.copy(anchor).addScaledVector(dir, dist);
   camera.near = Math.max(0.01, dist / 100);
-  camera.far = dist * 20;
+  camera.far = Math.max(dist * 20, SKY_RADIUS * 1.2);
   camera.updateProjectionMatrix();
   controls.target.copy(anchor);
   controls.update();
@@ -192,17 +275,40 @@ function frameModel(object) {
 
   const size = box.getSize(new THREE.Vector3());
   modelMaxDim = Math.max(size.x, size.y, size.z) || 1;
+  updateLightForModelScale();
 
   frameCameraToBox(box);
 
   ground.position.y = box.min.y - modelMaxDim * 0.01;
   ground.visible = true;
+  // local +Z on `ground` maps to world +Y (up) after its -90° X rotation — nudges the
+  // shadow catcher just off the base plane, scaled to model size to dodge z-fighting
+  // whether the model is tiny or huge.
+  shadowCatcher.position.z = Math.max(modelMaxDim * 0.0004, 0.01);
 }
 
+function isNestedPart(part) {
+  let node = part.parent;
+  while (node) {
+    if (node.userData && node.userData.type === 'Part') return true;
+    node = node.parent;
+  }
+  return false;
+}
+
+// Only TOP-LEVEL parts are independently scattered/assembled. A Part nested inside
+// another Part (e.g. a printed decal glued to its base, or a minifig leg welded to
+// its hip) is a rigid sub-component, not an independently-movable brick — scattering
+// it separately computes its placement relative to its parent's transform at that
+// instant, but the parent (also being scattered in the same batch) hasn't been moved
+// to its own final scattered pose yet, so the nested child ends up dragged to whatever
+// height the parent's LATER move implies, not the one actually validated against the
+// floor. Excluding nested parts here means they simply keep their existing local
+// transform and ride along for free, perfectly rigidly, with their container.
 function collectParts(root) {
   const parts = [];
   root.traverse((node) => {
-    if (node.userData && node.userData.type === 'Part') parts.push(node);
+    if (node.userData && node.userData.type === 'Part' && !isNestedPart(node)) parts.push(node);
   });
   return parts;
 }
@@ -329,9 +435,21 @@ function updateWatermark() {
 
   if (watermarkPlacementEl.value === 'floor') {
     watermarkMesh.rotation.x = -Math.PI / 2;
-    watermarkMesh.position.set(0, ground.position.y + modelMaxDim * 0.005, modelMaxDim * 0.9);
+    // kept close to the model's own footprint instead of far out in open space —
+    // easy to lose track of (or land in the middle of the scattered "before" pile)
+    watermarkMesh.position.set(0, ground.position.y + modelMaxDim * 0.005, modelMaxDim * 0.5);
+  } else if (watermarkPlacementEl.value === 'front') {
+    // an upright "sign" standing at floor level in front of the model, with enough
+    // clearance to read as a separate object rather than crowding the model itself
+    watermarkMesh.position.set(0, ground.position.y + height / 2 + modelMaxDim * 0.01, modelMaxDim * 1.0);
+  } else if (watermarkPlacementEl.value === 'custom') {
+    watermarkMesh.position.set(
+      parseFloat(watermarkCustomXEl.value) * modelMaxDim,
+      ground.position.y + parseFloat(watermarkCustomYEl.value) * modelMaxDim,
+      parseFloat(watermarkCustomZEl.value) * modelMaxDim
+    );
   } else {
-    watermarkMesh.position.set(0, modelMaxDim * 1.15, 0);
+    watermarkMesh.position.set(0, modelMaxDim * 0.7, 0);
   }
   scene.add(watermarkMesh);
 }
@@ -466,7 +584,8 @@ function sortByBuildStep(parts) {
   });
 }
 
-function prepareAssembly(root, parts = null) {
+function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
+  revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
   root.updateMatrixWorld(true);
   const targetParts = parts || collectParts(root);
   currentAssemblyScope = parts;
@@ -496,16 +615,30 @@ function prepareAssembly(root, parts = null) {
 
   const minAllowedY = ground.position.y + modelMaxDim * 0.01;
 
+  const parentWorldPos = new THREE.Vector3();
+  const parentWorldQuat = new THREE.Quaternion();
+  const parentWorldScale = new THREE.Vector3();
+
   explodeParts = targetParts.map((part, i) => {
     const { pos: scatteredWorldPos, quat: fromQuat } = layout[i];
 
-    const lowestPointY = scatteredWorldPos.y + getLowestPointOffset(part, fromQuat);
+    part.parent.updateWorldMatrix(true, false);
+
+    // getLowestPointOffset needs the part's FULL WORLD orientation, not just its new
+    // local `fromQuat` — every part's ancestor chain carries its own rotation too (at
+    // minimum the whole-model LDraw Y-down flip, often more for nested submodels like
+    // minifigs), so checking "lowest point" against local rotation alone silently
+    // ignores however that ancestor rotation reorients the part, letting the true
+    // low point sink well below the floor without the clamp ever noticing.
+    part.parent.matrixWorld.decompose(parentWorldPos, parentWorldQuat, parentWorldScale);
+    const worldQuat = parentWorldQuat.clone().multiply(fromQuat);
+
+    const lowestPointY = scatteredWorldPos.y + getLowestPointOffset(part, worldQuat);
     if (lowestPointY < minAllowedY) {
       scatteredWorldPos.y += minAllowedY - lowestPointY;
     }
     combinedBox.expandByPoint(scatteredWorldPos);
 
-    part.parent.updateWorldMatrix(true, false);
     const invParent = new THREE.Matrix4().copy(part.parent.matrixWorld).invert();
     const scatteredLocalPos = scatteredWorldPos.clone().applyMatrix4(invParent);
 
@@ -522,7 +655,7 @@ function prepareAssembly(root, parts = null) {
 
   const entryByPart = new Map(explodeParts.map((e) => [e.part, e]));
   sortByBuildStep(targetParts).forEach((part, i) => {
-    entryByPart.get(part).delay = i * (perPartDuration - SEQUENTIAL_OVERLAP);
+    entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
   });
 
   explodeParts.forEach((e) => {
@@ -533,32 +666,61 @@ function prepareAssembly(root, parts = null) {
   explodeState = { elapsed: 0 };
   assemblyPhase = 'ready';
   updatePlayPauseButton();
-  frameCameraToBoxAroundAnchor(combinedBox, center);
+  if (reframeCamera) {
+    frameCameraToBoxAroundAnchor(combinedBox, center);
+  }
+  // parts just moved to their new scattered pose — shadowMap.autoUpdate is off for
+  // performance, so without this the shadow map keeps whatever stale shadows were
+  // baked from wherever parts used to be (e.g. a previous run's assembled position),
+  // leaving disconnected "ghost" shadow patches floating where a brick no longer is.
+  renderer.shadowMap.needsUpdate = true;
 
   if (cameraFollowEl.checked) {
-    followViewDir.copy(camera.position).sub(controls.target).normalize();
-    // a stable "typical part size" for this run, so the follow-cam's zoom/near-plane
-    // hold steady instead of re-tightening every time a different-sized part becomes active
-    let smallestPartDim = Infinity;
-    targetParts.forEach((part) => {
-      const box = getLocalBoundingBox(part);
-      if (!box.isEmpty()) {
-        const s = box.getSize(new THREE.Vector3());
-        smallestPartDim = Math.min(smallestPartDim, Math.max(s.x, s.y, s.z));
-      }
-    });
-    const typicalPartDim = Number.isFinite(smallestPartDim) ? smallestPartDim : modelMaxDim * 0.05;
-    followNear = Math.max(0.01, typicalPartDim * 0.05);
-    followCloseDistance = Math.max(modelMaxDim * 0.35, typicalPartDim * 6);
-    followSmoothedInit = false;
+    refreshFollowParams();
   }
+}
+
+// A stable "typical part size" for this run, so the follow-cam's zoom/near-plane hold
+// steady instead of re-tightening every time a different-sized part becomes active.
+// Recomputed fresh right before actually playing (not just at prepare-time), so the
+// zoom slider still takes effect even when a model auto-scattered on load before the
+// user ever touched the follow checkbox/slider — otherwise the very first play would
+// keep whatever stale value (or hardcoded fallback) was baked in back at prepare-time.
+// Also recomputes the assembly's own center, used to dynamically ORBIT the camera
+// around the model toward whichever side the active part is on (see stepSimulation) —
+// a fixed viewing angle can't show a "back" part without the model's own bulk
+// occluding it, since the camera would just translate instead of swinging around.
+function refreshFollowParams() {
+  if (!explodeParts.length) return;
+  let smallestPartDim = Infinity;
+  const worldPos = new THREE.Vector3();
+  followCenterWorld.set(0, 0, 0);
+  explodeParts.forEach((e) => {
+    getRestWorldPosition(e.part, worldPos);
+    followCenterWorld.add(worldPos);
+    const box = getLocalBoundingBox(e.part);
+    if (!box.isEmpty()) {
+      const s = box.getSize(new THREE.Vector3());
+      smallestPartDim = Math.min(smallestPartDim, Math.max(s.x, s.y, s.z));
+    }
+  });
+  followCenterWorld.divideScalar(explodeParts.length);
+  followViewDirInit = false;
+
+  const typicalPartDim = Number.isFinite(smallestPartDim) ? smallestPartDim : modelMaxDim * 0.05;
+  followNear = Math.max(0.01, typicalPartDim * 0.05);
+  followCloseDistance = Math.max(modelMaxDim * 0.6, typicalPartDim * 12) * parseFloat(followZoomEl.value);
+  followSmoothedInit = false;
 }
 
 // --- Playback transport (play / pause / restart / stop) ---
 function playAssembly() {
   if (!model || !explodeParts.length) return;
   if (assemblyPhase === 'done' || assemblyPhase === 'idle') {
-    prepareAssembly(model, currentAssemblyScope);
+    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  }
+  if (cameraFollowEl.checked) {
+    refreshFollowParams();
   }
   assemblyPhase = 'playing';
   updatePlayPauseButton();
@@ -579,6 +741,7 @@ function stopAssembly() {
     e.part.quaternion.copy(e.fromQuat);
     e.landed = false;
   });
+  renderer.shadowMap.needsUpdate = true; // parts snapped back — refresh, same reason as above
   assemblyPhase = 'ready';
   updatePlayPauseButton();
   setStatus('Dihentikan. Tekan "Mulai rakit" untuk merakit lagi.', 'ready');
@@ -588,9 +751,22 @@ function updatePlayPauseButton() {
   playPauseBtn.textContent = assemblyPhase === 'playing' ? 'Jeda' : 'Mulai rakit';
 }
 
-// --- Procedurally synthesized "brick snap" sound effect (Web Audio API, no external audio file) ---
+// --- Procedurally synthesized sound effects (Web Audio API, no external audio file) ---
+// `masterGain` fans out to BOTH the user's speakers (ctx.destination) AND a
+// MediaStreamAudioDestinationNode that gets merged into the recorded MediaStream —
+// canvas.captureStream() only ever produces video, so without this, none of these
+// sounds would ever make it into a recorded video no matter how loud they play locally.
+let audioDestination = null;
+let masterGain = null;
+
 function getAudioContext() {
-  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    audioDestination = audioCtx.createMediaStreamDestination();
+    masterGain = audioCtx.createGain();
+    masterGain.connect(audioCtx.destination);
+    masterGain.connect(audioDestination);
+  }
   return audioCtx;
 }
 
@@ -599,10 +775,49 @@ function ensureAudioUnlocked() {
   if (ctx.state === 'suspended') ctx.resume();
 }
 
+// Bundled sound files shipped with the app (audio/) — decoded once at startup into
+// `customSounds` (the same map playCustomSound() already reads from for uploads), so
+// they're available immediately with no upload step and no re-upload after a refresh.
+const BUILTIN_SOUNDS = {
+  pop1: 'audio/pop1.mp3',
+  pop2: 'audio/pop2.mp3',
+  pop3: 'audio/pop3.mp3',
+  fairydust: 'audio/Fairy Dust.mp3',
+  wow: 'audio/Wow.mp3',
+};
+Object.entries(BUILTIN_SOUNDS).forEach(([key, url]) => {
+  fetch(encodeURI(url))
+    .then((res) => res.arrayBuffer())
+    .then((data) => getAudioContext().decodeAudioData(data))
+    .then((buffer) => customSounds.set(key, buffer))
+    .catch((err) => console.warn(`Gagal memuat suara bawaan "${key}":`, err));
+});
+
+function playCustomSound(ctx, choiceValue) {
+  // "variasi" per-piece option: a different bundled pop each hit, like real bricks
+  // clicking together, instead of one identical sound repeated for every part
+  let key = choiceValue;
+  if (key === 'pop-mix') {
+    const pool = ['pop1', 'pop2', 'pop3'].filter((k) => customSounds.has(k));
+    if (!pool.length) return false;
+    key = pool[Math.floor(Math.random() * pool.length)];
+  }
+  const buffer = customSounds.get(key);
+  if (!buffer) return false;
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.connect(masterGain);
+  source.start(ctx.currentTime);
+  return true;
+}
+
 function playSnapSound() {
   if (!soundEnabledEl.checked) return;
   const ctx = getAudioContext();
   if (ctx.state === 'suspended') return; // not unlocked by a user gesture yet
+
+  if (soundChoiceEl.value !== 'synth' && playCustomSound(ctx, soundChoiceEl.value)) return;
+
   const now = ctx.currentTime;
 
   // short decaying noise burst filtered to a narrow band = the percussive "click"
@@ -625,7 +840,7 @@ function playSnapSound() {
   noiseGain.gain.setValueAtTime(0.5, now);
   noiseGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
-  noise.connect(bandpass).connect(noiseGain).connect(ctx.destination);
+  noise.connect(bandpass).connect(noiseGain).connect(masterGain);
   noise.start(now);
   noise.stop(now + duration);
 
@@ -637,9 +852,35 @@ function playSnapSound() {
   const oscGain = ctx.createGain();
   oscGain.gain.setValueAtTime(0.3, now);
   oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-  osc.connect(oscGain).connect(ctx.destination);
+  osc.connect(oscGain).connect(masterGain);
   osc.start(now);
   osc.stop(now + 0.05);
+}
+
+function playCompletionSound() {
+  if (!soundEnabledEl.checked) return;
+  if (completionSoundChoiceEl.value === 'none') return;
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') return;
+
+  if (completionSoundChoiceEl.value !== 'synth' && playCustomSound(ctx, completionSoundChoiceEl.value)) return;
+
+  // a short ascending three-note chime — deliberately distinct from the percussive
+  // per-part "click", signaling the whole build is finished
+  const now = ctx.currentTime;
+  [523.25, 659.25, 783.99].forEach((freq, i) => {
+    const t0 = now + i * 0.09;
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(freq, t0);
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0, t0);
+    gain.gain.linearRampToValueAtTime(0.35, t0 + 0.02);
+    gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.5);
+    osc.connect(gain).connect(masterGain);
+    osc.start(t0);
+    osc.stop(t0 + 0.5);
+  });
 }
 
 function getActiveAssemblyPart(elapsed) {
@@ -694,20 +935,45 @@ function pickPartAtPointer(clientX, clientY) {
   while (node && !(node.userData && node.userData.type === 'Part')) {
     node = node.parent;
   }
-  return node;
+  if (!node) return null;
+  // resolve to the OUTERMOST Part — a nested sub-part (decal, welded sub-assembly)
+  // always moves rigidly with its container, so selection should target that
+  // container, matching what collectParts() treats as an independently-movable brick
+  let outer = node;
+  let ancestor = node.parent;
+  while (ancestor) {
+    if (ancestor.userData && ancestor.userData.type === 'Part') outer = ancestor;
+    ancestor = ancestor.parent;
+  }
+  return outer;
 }
 
 // --- Recolor ---
+// perceptive luminance, not a straight RGB average — picks readable black/white
+// option text against each color swatch's actual background
+function contrastTextColor(hex) {
+  const c = new THREE.Color(hex);
+  const luminance = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b;
+  return luminance > 0.55 ? '#000' : '#fff';
+}
+
 function populateColorSelect(list) {
   colorSelectEl.innerHTML = '';
-  list.forEach(({ code, name }) => {
+  const defaultOpt = document.createElement('option');
+  defaultOpt.value = 'default';
+  defaultOpt.textContent = 'Warna asli';
+  defaultOpt.selected = true;
+  colorSelectEl.appendChild(defaultOpt);
+  list.forEach(({ code, name, hex }) => {
     const opt = document.createElement('option');
     opt.value = code;
     opt.textContent = name;
+    // shows the actual color directly in the list instead of just its name
+    opt.style.backgroundColor = hex;
+    opt.style.color = contrastTextColor(hex);
     colorSelectEl.appendChild(opt);
   });
   colorSelectEl.disabled = false;
-  applyColorBtn.disabled = false;
 }
 
 function applyColorToPart(partNode, hex) {
@@ -731,17 +997,41 @@ function applyColorToPart(partNode, hex) {
   setPartHighlighted(partNode, selectedParts.has(partNode));
 }
 
+function resetPartColorToOriginal(partNode) {
+  getSelectableMeshes(partNode).forEach((mesh) => {
+    if (mesh.userData.originalMaterial) {
+      mesh.userData.baseMaterial = mesh.userData.originalMaterial;
+      mesh.userData.materialIsPersonal = false;
+    }
+  });
+  setPartHighlighted(partNode, selectedParts.has(partNode));
+}
+
 // --- Color themes: recompute from each part's ORIGINAL color via HSL, so switching
 // themes is a non-destructive "mode switch" rather than stacking edits ---
 const COLOR_THEMES = {
-  'mono-white': (hsl) => ({ h: hsl.h, s: 0.04, l: THREE.MathUtils.clamp(hsl.l * 0.4 + 0.6, 0.55, 0.97) }),
-  'mono-black': (hsl) => ({ h: hsl.h, s: 0.04, l: THREE.MathUtils.clamp(hsl.l * 0.35 + 0.05, 0.06, 0.32) }),
-  pastel: (hsl) => ({
-    h: hsl.h,
-    s: THREE.MathUtils.clamp(hsl.s * 0.35 + 0.15, 0.1, 0.55),
-    l: THREE.MathUtils.clamp(hsl.l * 0.3 + 0.68, 0.55, 0.92),
-  }),
   vibrant: (hsl) => ({ h: hsl.h, s: THREE.MathUtils.clamp(hsl.s * 1.3 + 0.15, 0, 1), l: THREE.MathUtils.clamp(hsl.l, 0.35, 0.65) }),
+  // keeps each part's original hue but stretches light/dark parts further apart —
+  // punchier separation between parts instead of flattening them toward one look
+  contrast: (hsl) => ({
+    h: hsl.h,
+    s: THREE.MathUtils.clamp(hsl.s * 1.5 + 0.2, 0, 1),
+    l: THREE.MathUtils.clamp((hsl.l - 0.5) * 1.45 + 0.5, 0.1, 0.9),
+  }),
+  // keeps original hue, deepens + saturates toward a jewel-tone "premium showroom" look
+  rich: (hsl) => ({
+    h: hsl.h,
+    s: THREE.MathUtils.clamp(hsl.s * 1.15 + 0.3, 0, 1),
+    l: THREE.MathUtils.clamp(hsl.l * 0.7 + 0.1, 0.12, 0.55),
+  }),
+  // recolors toward a single chosen hue while keeping each part's ORIGINAL lightness —
+  // so the model still reads as a "combination" (light/dark contrast intact), just
+  // shifted to a new color family, instead of flattening everything to one flat shade
+  custom: (hsl, customHsl) => ({
+    h: customHsl.h,
+    s: THREE.MathUtils.clamp(customHsl.s * 0.8 + hsl.s * 0.2, 0.15, 1),
+    l: hsl.l,
+  }),
 };
 
 function resetColorsToDefault(root) {
@@ -764,6 +1054,11 @@ function applyColorTheme(root, themeKey) {
   const transform = COLOR_THEMES[themeKey];
   if (!transform) return;
 
+  const customHsl = { h: 0, s: 0, l: 0 };
+  if (themeKey === 'custom') {
+    new THREE.Color(colorThemeCustomEl.value).getHSL(customHsl);
+  }
+
   const hsl = { h: 0, s: 0, l: 0 };
   collectParts(root).forEach((part) => {
     getSelectableMeshes(part).forEach((mesh) => {
@@ -774,7 +1069,7 @@ function applyColorTheme(root, themeKey) {
 
       const newMats = origMats.map((m) => {
         m.color.getHSL(hsl);
-        const themed = transform(hsl);
+        const themed = transform(hsl, customHsl);
         const clone = m.clone();
         clone.color.setHSL(themed.h, themed.s, themed.l);
         if ('roughness' in clone) clone.roughness = currentRoughness;
@@ -835,7 +1130,9 @@ function loadLDrawText(text) {
 
           setEdgesVisible(group, showEdgesEl.checked);
           applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
+          if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
           frameModel(group);
+          updateWatermark(); // rescale/reposition a persisted watermark to this model's actual size
           collectParts(group).forEach((part) => {
             part.userData.restPosition = part.position.clone();
             part.userData.restQuaternion = part.quaternion.clone();
@@ -898,7 +1195,7 @@ function buildReorderedText(analysis, chosenName) {
 }
 
 function displayModelName(name) {
-  return name.replace(/\.(ldr|mpd|dat)$/i, '').replace(/[_-]+/g, ' ').trim() || name;
+  return name.replace(/\.(ldr|mpd|dat|l3b)$/i, '').replace(/[_-]+/g, ' ').trim() || name;
 }
 
 function showModelChooser(analysis, onChoose) {
@@ -964,6 +1261,12 @@ function applyAspectPreset(key) {
     const { w, h } = ASPECT_PRESETS[key];
     renderer.setPixelRatio(1);
     renderer.setSize(w, h, false);
+    // "window" mode's setSize call (updateStyle defaults to true there) can leave a
+    // stale absolute-pixel inline style on the canvas from before — being inline, it
+    // overrides the "100%" stylesheet rule below and stretches/squashes the image to
+    // whatever size that leftover style still says, instead of filling #canvasFrame
+    renderer.domElement.style.width = '';
+    renderer.domElement.style.height = '';
     camera.aspect = w / h;
   }
   camera.updateProjectionMatrix();
@@ -998,7 +1301,7 @@ function updateRecordTimer() {
 function triggerConfiguredAssembly() {
   if (!model) return;
   ensureAudioUnlocked();
-  prepareAssembly(model, selectedParts.size > 0 ? Array.from(selectedParts) : null);
+  prepareAssembly(model, selectedParts.size > 0 ? Array.from(selectedParts) : null, { reframeCamera: false });
   playAssembly();
 }
 
@@ -1016,12 +1319,42 @@ function finalizeRecording(mimeType) {
   setStatus(`Rekaman selesai (${ext.toUpperCase()}). File terunduh.`, 'ready');
 }
 
+// 20fps was chosen back when the render loop and encoder were fighting over the same
+// CPU/GPU time (shadow pass every frame + an unconstrained bitrate). Both of those are
+// now fixed (shadow throttling, capped bitrate, and recording no longer competes with
+// a full-rate live render loop at all — see animate()), so there's headroom for a
+// visibly smoother 30fps without reintroducing the original stutter.
+const CAPTURE_FPS = 30;
+let captureFrameInterval = null;
+
 function startRecording() {
-  const stream = renderer.domElement.captureStream(24);
+  // captureStream(fps) only *hints* at a target rate — the browser can still deliver
+  // frames at uneven real-world intervals even when the average comes out fine, and
+  // that unevenness is what actually reads as "patah-patah" once encoded and played
+  // back (especially after a platform re-encodes it to constant frame rate on upload).
+  // captureStream(0) puts the track in manual mode; we then request frames ourselves
+  // on a fixed timer for a genuinely even, constant-frame-rate capture cadence.
+  const canvasStream = renderer.domElement.captureStream(0);
+  const captureTrack = canvasStream.getVideoTracks()[0];
   const mimeType = pickSupportedMimeType();
 
+  // canvas.captureStream() only ever produces a VIDEO track — the sound effects play
+  // through the Web Audio API entirely separately, so without explicitly merging in
+  // the audio destination's track here, a recorded video would always be silent
+  // regardless of how audible the sounds are locally
+  ensureAudioUnlocked();
+  const audioTracks = audioDestination ? audioDestination.stream.getAudioTracks() : [];
+  const combinedStream = new MediaStream([captureTrack, ...audioTracks]);
+
   try {
-    mediaRecorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    // an explicit, moderate bitrate keeps the encoder's workload predictable — the
+    // browser's unconstrained default can push for a much higher bitrate than a
+    // casual social-video clip needs, competing harder with the render loop for the
+    // same CPU and making playback choppier than it needs to be
+    mediaRecorder = new MediaRecorder(combinedStream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: 5_000_000,
+    });
   } catch (err) {
     console.error(err);
     setStatus('Gagal memulai rekaman di browser ini.', 'error');
@@ -1035,9 +1368,20 @@ function startRecording() {
   mediaRecorder.onstop = () => finalizeRecording(mediaRecorder.mimeType || mimeType);
   mediaRecorder.start();
 
+  // deterministic capture: advance the timeline by an exact fixed virtual step and
+  // render+capture that exact instant — the encoder never sees whatever irregular
+  // cadence real requestAnimationFrame timing happened to produce
+  const virtualDt = 1 / CAPTURE_FPS;
+  captureFrameInterval = setInterval(() => {
+    stepSimulation(virtualDt, true);
+    renderFrame();
+    captureTrack.requestFrame();
+  }, 1000 / CAPTURE_FPS);
+
   recordStartTime = performance.now();
   recordIndicatorEl.style.display = 'flex';
   recordTimerInterval = setInterval(updateRecordTimer, 250);
+  recordToggleBtn.textContent = 'Berhenti rekam';
   setStatus('Merekam...', 'recording');
 
   if (autoAssembleOnRecordEl.checked) triggerConfiguredAssembly();
@@ -1045,8 +1389,11 @@ function startRecording() {
 
 function stopRecording() {
   if (mediaRecorder && mediaRecorder.state !== 'inactive') mediaRecorder.stop();
+  clearInterval(captureFrameInterval);
+  captureFrameInterval = null;
   clearInterval(recordTimerInterval);
   recordIndicatorEl.style.display = 'none';
+  recordToggleBtn.textContent = 'Mulai rekam';
 }
 
 // --- Event wiring ---
@@ -1073,7 +1420,7 @@ resetViewBtn.addEventListener('click', () => {
 
 prepareAllBtn.addEventListener('click', () => {
   if (!model) return;
-  prepareAssembly(model);
+  prepareAssembly(model, null, { reframeCamera: false });
   setStatus('Siap dirakit. Tekan "Mulai rakit".', 'ready');
 });
 
@@ -1083,7 +1430,7 @@ prepareSelectedBtn.addEventListener('click', () => {
     setStatus('Pilih minimal satu part dulu.', 'error');
     return;
   }
-  prepareAssembly(model, Array.from(selectedParts));
+  prepareAssembly(model, Array.from(selectedParts), { reframeCamera: false });
   setStatus(`Siap merakit ${selectedParts.size} bagian terpilih.`, 'ready');
 });
 
@@ -1096,8 +1443,12 @@ playPauseBtn.addEventListener('click', () => {
   if (assemblyPhase === 'playing') {
     pauseAssembly();
     setStatus('Dijeda.', 'ready');
+  } else if (autoAssembleOnRecordEl.checked && (!mediaRecorder || mediaRecorder.state === 'inactive')) {
+    // linked behavior: pressing play while this option is on also starts recording
+    // (mirrors the record button already auto-starting assembly when checked)
+    startRecording();
   } else {
-    if (assemblyPhase === 'idle') prepareAssembly(model, currentAssemblyScope);
+    if (assemblyPhase === 'idle') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
     playAssembly();
     setStatus('Merakit...', 'loading');
   }
@@ -1105,13 +1456,13 @@ playPauseBtn.addEventListener('click', () => {
 
 restartBtn.addEventListener('click', () => {
   if (!model) return;
-  prepareAssembly(model, currentAssemblyScope);
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   setStatus('Disiapkan ulang. Tekan "Mulai rakit".', 'ready');
 });
 
 scatterLayoutEl.addEventListener('change', () => {
   if (!model) return;
-  prepareAssembly(model, currentAssemblyScope);
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   setStatus('Susunan diperbarui. Tekan "Mulai rakit".', 'ready');
 });
 
@@ -1125,21 +1476,24 @@ clearSelectionBtn.addEventListener('click', () => {
   updateSelectionCount();
 });
 
-applyColorBtn.addEventListener('click', () => {
+colorSelectEl.addEventListener('change', () => {
   if (!model) {
     setStatus('Muat model dulu sebelum ganti warna.', 'error');
     return;
   }
+  const scope = selectedParts.size > 0 ? Array.from(selectedParts) : collectParts(model);
+  const scopeLabel = selectedParts.size > 0 ? `${selectedParts.size} bagian terpilih` : 'seluruh model';
+
+  if (colorSelectEl.value === 'default') {
+    scope.forEach((part) => resetPartColorToOriginal(part));
+    setStatus(`Warna ${scopeLabel} dikembalikan ke asli.`, 'ready');
+    return;
+  }
+
   const chosen = ldrawColorPalette.find((c) => c.code === colorSelectEl.value);
   if (!chosen) return;
-
-  if (selectedParts.size > 0) {
-    selectedParts.forEach((part) => applyColorToPart(part, chosen.hex));
-    setStatus(`Warna diterapkan ke ${selectedParts.size} bagian terpilih.`, 'ready');
-  } else {
-    collectParts(model).forEach((part) => applyColorToPart(part, chosen.hex));
-    setStatus('Warna diterapkan ke seluruh model.', 'ready');
-  }
+  scope.forEach((part) => applyColorToPart(part, chosen.hex));
+  setStatus(`Warna diterapkan ke ${scopeLabel}.`, 'ready');
 });
 
 showEdgesEl.addEventListener('change', () => {
@@ -1155,6 +1509,39 @@ exposureEl.addEventListener('input', () => {
   renderer.toneMappingExposure = parseFloat(exposureEl.value);
 });
 
+soundUploadBtn.addEventListener('click', () => soundUploadEl.click());
+soundUploadEl.addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  setStatus(`Memuat suara ${file.name}...`, 'loading');
+  const reader = new FileReader();
+  reader.onload = () => {
+    getAudioContext()
+      .decodeAudioData(reader.result)
+      .then((buffer) => {
+        const optionValue = `custom-${Date.now()}`;
+        customSounds.set(optionValue, buffer);
+        const label = file.name.replace(/\.[^.]+$/, '');
+        // available to both dropdowns — the upload only auto-selects itself for the
+        // per-part sound, since that's the button the user pressed from
+        [soundChoiceEl, completionSoundChoiceEl].forEach((selectEl) => {
+          const opt = document.createElement('option');
+          opt.value = optionValue;
+          opt.textContent = label;
+          selectEl.appendChild(opt);
+        });
+        soundChoiceEl.value = optionValue;
+        setStatus(`Suara "${file.name}" siap dipakai.`, 'ready');
+      })
+      .catch((err) => {
+        console.error(err);
+        setStatus('Gagal memuat file suara ini.', 'error');
+      });
+  };
+  reader.onerror = () => setStatus('Gagal membaca file suara.', 'error');
+  reader.readAsArrayBuffer(file);
+});
+
 document.querySelectorAll('.tabBtn').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tabBtn').forEach((b) => b.classList.remove('active'));
@@ -1164,12 +1551,24 @@ document.querySelectorAll('.tabBtn').forEach((btn) => {
   });
 });
 
-[watermarkTextEl, watermarkFontEl, watermarkColorEl, watermarkSizeEl, watermarkPlacementEl].forEach((el) => {
+[
+  watermarkTextEl,
+  watermarkFontEl,
+  watermarkColorEl,
+  watermarkSizeEl,
+  watermarkPlacementEl,
+  watermarkCustomXEl,
+  watermarkCustomYEl,
+  watermarkCustomZEl,
+].forEach((el) => {
   el.addEventListener('input', updateWatermark);
   el.addEventListener('change', updateWatermark);
 });
 [watermarkBoldEl, watermarkItalicEl, watermarkUnderlineEl].forEach((el) => {
   el.addEventListener('change', updateWatermark);
+});
+watermarkPlacementEl.addEventListener('change', () => {
+  watermarkCustomRowEl.style.display = watermarkPlacementEl.value === 'custom' ? 'block' : 'none';
 });
 clearWatermarkBtn.addEventListener('click', () => {
   watermarkTextEl.value = '';
@@ -1177,9 +1576,15 @@ clearWatermarkBtn.addEventListener('click', () => {
 });
 
 colorThemeEl.addEventListener('change', () => {
+  colorThemeCustomRowEl.style.display = colorThemeEl.value === 'custom' ? 'flex' : 'none';
   if (!model) return;
   applyColorTheme(model, colorThemeEl.value);
   setStatus(colorThemeEl.value === 'default' ? 'Warna dikembalikan ke default.' : 'Tema warna diterapkan.', 'ready');
+});
+
+colorThemeCustomEl.addEventListener('input', () => {
+  if (!model || colorThemeEl.value !== 'custom') return;
+  applyColorTheme(model, 'custom');
 });
 
 function applyGroundLock() {
@@ -1190,7 +1595,7 @@ applyGroundLock();
 
 backgroundColorPickerEl.addEventListener('input', () => {
   const hex = backgroundColorPickerEl.value;
-  scene.background = new THREE.Color(hex);
+  skyMat.color.set(hex);
   groundMat.color.set(hex);
 });
 
@@ -1204,8 +1609,33 @@ pieceSpeedEl.addEventListener('input', () => {
       .filter((e) => e.delay > elapsed)
       .sort((a, b) => a.delay - b.delay)
       .forEach((e, i) => {
-        e.delay = elapsed + (i + 1) * (perPartDuration - SEQUENTIAL_OVERLAP);
+        e.delay = elapsed + (i + 1) * (perPartDuration - sequentialOverlap);
       });
+  }
+});
+
+followZoomEl.addEventListener('input', () => {
+  // previously only took effect at the START of the next play session — dragging it
+  // mid-assembly visibly did nothing, since followCloseDistance was never re-read
+  // from the slider while already playing
+  if (cameraFollowEl.checked) refreshFollowParams();
+});
+
+buildStyleEl.addEventListener('change', () => {
+  const preset = BUILD_STYLE_PRESETS[buildStyleEl.value];
+  if (!preset) return;
+  sequentialOverlap = preset.overlap;
+  pieceSpeedEl.value = preset.pieceSpeed;
+  pieceSpeedEl.dispatchEvent(new Event('input', { bubbles: true }));
+  if (preset.cameraFollow !== undefined) {
+    cameraFollowEl.checked = preset.cameraFollow;
+    cameraFollowEl.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  if (model) {
+    ensureAudioUnlocked();
+    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    playAssembly(); // auto-play so the chosen style's difference is immediately visible
+    setStatus(`Gaya rakit diterapkan: ${buildStyleEl.selectedOptions[0].textContent}.`, 'loading');
   }
 });
 
@@ -1218,10 +1648,8 @@ recordToggleBtn.addEventListener('click', () => {
   }
   if (!mediaRecorder || mediaRecorder.state === 'inactive') {
     startRecording();
-    recordToggleBtn.textContent = 'Berhenti rekam';
   } else {
     stopRecording();
-    recordToggleBtn.textContent = 'Mulai rekam';
   }
 });
 
@@ -1262,6 +1690,67 @@ window.addEventListener('resize', () => {
   layoutCanvasFrame();
 });
 
+// --- Persist panel settings across reloads (localStorage, current browser/device
+// only — the loaded model FILE itself is not saved, only these preferences) ---
+const SETTINGS_KEY = 'brickViewerSettings_v1';
+
+function getPersistableControls() {
+  return Array.from(document.querySelectorAll('#panel input, #panel select')).filter(
+    (el) => el.type !== 'file'
+  );
+}
+
+function saveSettings() {
+  const data = {};
+  getPersistableControls().forEach((el) => {
+    if (!el.id) return;
+    data[el.id] = el.type === 'checkbox' ? el.checked : el.value;
+  });
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(data));
+  } catch (err) {
+    console.warn('Gagal menyimpan pengaturan:', err);
+  }
+}
+
+function loadSettings() {
+  let data;
+  try {
+    data = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null');
+  } catch {
+    data = null;
+  }
+  if (!data) return;
+
+  getPersistableControls().forEach((el) => {
+    if (!(el.id in data)) return;
+    // a previously-uploaded custom sound doesn't survive a reload (no audio data is
+    // persisted, unlike the bundled built-in sounds which are refetched every load) —
+    // skip restoring a selection that would now point at nothing. Upload option values
+    // are always the `custom-<timestamp>` pattern set in the upload handler below.
+    if (
+      (el.id === 'soundChoice' || el.id === 'completionSoundChoice') &&
+      typeof data[el.id] === 'string' &&
+      data[el.id].startsWith('custom-')
+    ) {
+      return;
+    }
+    if (el.type === 'checkbox') {
+      el.checked = data[el.id];
+    } else {
+      el.value = data[el.id];
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+loadSettings();
+getPersistableControls().forEach((el) => {
+  el.addEventListener('input', saveSettings);
+  el.addEventListener('change', saveSettings);
+});
+
 layoutCanvasFrame();
 
 // --- TEMP TEST HOOK (read-only introspection for automated verification; no behavior change) ---
@@ -1275,50 +1764,194 @@ window.__debug = {
 };
 
 // --- Render loop ---
+// The assembly timeline is deterministic: given `explodeState.elapsed`, every part's
+// position/quaternion is fully determined by its (fromPos, toPos, fromQuat, toQuat,
+// delay, duration) — there is no hidden state. Live preview advances that elapsed time
+// by real wall-clock delta (via requestAnimationFrame) so it feels responsive to watch.
+// Recording instead advances it by an exact FIXED virtual step per captured frame,
+// completely decoupled from real-time/rAF jitter — so a hiccup in the browser can never
+// leak into the recorded motion, and the preview shown *during* recording is pixel- and
+// timing-identical to what ends up in the file, because it's the very same render call.
 const clock = new THREE.Clock();
+let shadowFrameCounter = 0;
 const followWorldPos = new THREE.Vector3();
 const followViewDir = new THREE.Vector3(1, 0.7, 1).normalize();
+const followViewDirTarget = new THREE.Vector3();
+let followViewDirInit = false;
+const followCenterWorld = new THREE.Vector3();
 const followSmoothed = new THREE.Vector3();
 let followSmoothedInit = false;
 let followNear = 0.1;
 let followCloseDistance = 50;
 
-function animate() {
-  requestAnimationFrame(animate);
-  const delta = clock.getDelta();
+// --- "Makeover" reveal: a scripted multi-angle sweep around the FINISHED model,
+// triggered automatically the instant assembly completes. It runs through
+// stepSimulation() like everything else, so it plays identically live and while
+// recording (and since recording no longer auto-stops on completion, this reveal
+// gets captured automatically too, for free).
+const REVEAL_STOP_DURATION = 1.1; // seconds per angle
+const REVEAL_ANGLES = [
+  new THREE.Vector3(1, 0.6, 1),
+  new THREE.Vector3(-1, 0.5, 1),
+  new THREE.Vector3(-1, 0.8, -1),
+  new THREE.Vector3(1, 0.5, -1),
+  new THREE.Vector3(1, 0.6, 1), // loop back to the start for a clean finish
+].map((v) => v.normalize());
+let revealActive = false;
+let revealElapsed = 0;
+let revealDistance = 50;
+
+function startRevealSequence() {
+  if (!revealEnabledEl.checked || !model) return;
+  revealActive = true;
+  revealElapsed = 0;
+  // keep whatever camera distance/zoom the follow-cam (or the user's own manual
+  // framing) left us at during assembly, instead of resetting to a fixed wide
+  // "auto-fit" distance — a close cinematic follow shouldn't suddenly zoom out just
+  // because the reveal sweep started
+  const center = new THREE.Box3().setFromObject(model).getCenter(new THREE.Vector3());
+  revealDistance = Math.max(camera.position.distanceTo(center), modelMaxDim * 0.15);
+}
+
+const revealDir = new THREE.Vector3();
+function stepReveal(dt) {
+  if (!revealActive) return;
+  revealElapsed += dt;
+  const totalDuration = REVEAL_STOP_DURATION * (REVEAL_ANGLES.length - 1);
+  const center = new THREE.Box3().setFromObject(model).getCenter(new THREE.Vector3());
+
+  if (revealElapsed >= totalDuration) {
+    revealActive = false;
+    // settle at the SAME distance the sweep used — calling the generic auto-fit
+    // framing here would undo the whole point by zooming right at the very end
+    camera.position.copy(center).addScaledVector(REVEAL_ANGLES[0], revealDistance);
+    controls.target.copy(center);
+    controls.update();
+    return;
+  }
+
+  const segment = revealElapsed / REVEAL_STOP_DURATION;
+  const idx = Math.min(Math.floor(segment), REVEAL_ANGLES.length - 2);
+  const localT = THREE.MathUtils.clamp(segment - idx, 0, 1);
+  const eased = easeAssembly(localT);
+  revealDir.lerpVectors(REVEAL_ANGLES[idx], REVEAL_ANGLES[idx + 1], eased).normalize();
+
+  camera.position.copy(center).addScaledVector(revealDir, revealDistance);
+  controls.target.copy(center);
+}
+
+const BOUNCE_DURATION = 0.18; // seconds; kept short + low-amplitude so it reads as a
+const BOUNCE_AMPLITUDE_FACTOR = 0.02; // subtle "settle", not a cartoonish jiggle
+
+function applyLandingBounce(e) {
+  if (e.bounceDir === undefined) {
+    const dir = e.toPos.clone().sub(e.fromPos);
+    e.bounceDir = dir.lengthSq() > 1e-6 ? dir.normalize() : new THREE.Vector3(0, 1, 0);
+    const box = getLocalBoundingBox(e.part);
+    // using the box DIAGONAL blew up for large/flat parts (e.g. a big baseplate),
+    // producing a bounce large enough to look like the part visibly jumping/glitching
+    // instead of a subtle settle. Use the SMALLEST dimension instead (closer to how
+    // far a real part can realistically "give" when it clicks into place), and cap it
+    // relative to the whole model's scale so no single part's wobble ever reads as a
+    // separate, distracting motion in the shot.
+    const dims = box.isEmpty() ? null : box.getSize(new THREE.Vector3());
+    const typicalDim = dims ? Math.min(dims.x, dims.y, dims.z) || Math.max(dims.x, dims.y, dims.z) : modelMaxDim * 0.05;
+    e.bounceAmplitude = Math.min(typicalDim * BOUNCE_AMPLITUDE_FACTOR * 3, modelMaxDim * 0.006);
+  }
+  const bounceElapsed = explodeState.elapsed - e.landTime;
+  if (bounceElapsed >= BOUNCE_DURATION) return;
+  const bp = bounceElapsed / BOUNCE_DURATION;
+  // a quick decaying oscillation layered on top of the already-landed position — the
+  // main lerp/slerp already put the part exactly at rest; this is pure polish on top
+  const wobble = Math.sin(bp * Math.PI * 2.4) * (1 - bp) * e.bounceAmplitude;
+  e.part.position.addScaledVector(e.bounceDir, wobble);
+}
+
+function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
 
   if (assemblyPhase === 'playing') {
-    explodeState.elapsed += delta;
+    explodeState.elapsed += dt;
     let allDone = true;
     explodeParts.forEach((e) => {
       const t = THREE.MathUtils.clamp((explodeState.elapsed - e.delay) / perPartDuration, 0, 1);
       if (t < 1) allDone = false;
       if (t >= 1 && !e.landed) {
         e.landed = true;
+        e.landTime = explodeState.elapsed;
         playSnapSound();
       }
-      const eased = t * t * (3 - 2 * t);
+      const eased = easeAssembly(t);
       e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, eased);
+      if (e.landed) applyLandingBounce(e);
     });
 
     if (cameraFollowEl.checked) {
       const activePart = getActiveAssemblyPart(explodeState.elapsed);
       if (activePart) {
-        activePart.getWorldPosition(followWorldPos);
+        // follow the brick's DESTINATION (where it's being placed), not its live
+        // mid-flight position — tracking the flight itself is disorienting since it
+        // starts back at the scattered pile, and could dip near/under the floor
+        getRestWorldPosition(activePart, followWorldPos);
+
+        // Different people notice/tolerate fast camera swings very differently — this
+        // has been reported as uncomfortable across multiple models even after
+        // tightening the built-in caps, so it's exposed as a direct user control
+        // (#followSmoothness) rather than another guessed constant. It scales every
+        // rate below; lower = gentler/slower, at the cost of the camera settling less
+        // completely before the next brick becomes active.
+        const smoothness = parseFloat(followSmoothnessEl.value);
 
         if (!followSmoothedInit) {
           followSmoothed.copy(followWorldPos);
           followSmoothedInit = true;
         } else {
-          // broadcast-camera-style easing: the tracked point drifts smoothly toward
-          // whichever brick is active instead of snapping straight to it every switch
-          followSmoothed.lerp(followWorldPos, Math.min(1, delta * 1.2));
+          // broadcast-camera-style easing for NEARBY switches (e.g. adjacent studs on
+          // the same brick) — but a slow pan can't cover a big spatial jump (e.g. the
+          // left wheel to the right wheel of a car) before the next part becomes
+          // active. Speed scales CONTINUOUSLY with jump distance (no sudden on/off
+          // jump in speed, which itself read as a jarring whip-pan) and is capped
+          // low enough to stay comfortable.
+          const jumpDist = followSmoothed.distanceTo(followWorldPos);
+          const posRate = THREE.MathUtils.lerp(1, 2.2, THREE.MathUtils.clamp(jumpDist / (followCloseDistance * 2), 0, 1));
+          followSmoothed.lerp(followWorldPos, Math.min(1, dt * posRate * smoothness));
+        }
+
+        // Orbit the camera dynamically instead of translating along a fixed viewing
+        // direction — a "front" part and a "back" part both need the camera on THEIR
+        // side of the model to be visible at all, otherwise the model's own bulk
+        // blocks the view. Direction points from the assembly's center outward toward
+        // whichever part is active, with a consistent upward tilt blended in.
+        followViewDirTarget.copy(followWorldPos).sub(followCenterWorld);
+        if (followViewDirTarget.lengthSq() < 1e-6) {
+          followViewDirTarget.set(1, 0.7, 1);
+        } else {
+          followViewDirTarget.normalize();
+          followViewDirTarget.y += 0.6;
+        }
+        followViewDirTarget.normalize();
+
+        if (!followViewDirInit) {
+          followViewDir.copy(followViewDirTarget);
+          followViewDirInit = true;
+        } else {
+          const angleDiff = followViewDir.angleTo(followViewDirTarget);
+          const orbitRate = THREE.MathUtils.lerp(1, 2, THREE.MathUtils.clamp(angleDiff / Math.PI, 0, 1));
+          followViewDir.lerp(followViewDirTarget, Math.min(1, dt * orbitRate * smoothness)).normalize();
         }
 
         const desiredCamPos = followSmoothed.clone().addScaledVector(followViewDir, followCloseDistance);
-        const followLerp = Math.min(1, delta * 1.8);
+        if (lockGroundOrbitEl.checked) {
+          desiredCamPos.y = Math.max(desiredCamPos.y, ground.position.y + modelMaxDim * 0.03);
+        }
+        // Faster than the target-point easing above (which is what gives the smooth
+        // "broadcast camera" panning between bricks). If the camera's distance from
+        // that point converged this slowly too, it would rarely catch up to
+        // `followCloseDistance` before the next brick becomes active (each stays
+        // "active" for well under a second) — making the zoom slider look like it does
+        // nothing, since the camera was always still mid-transition, never settled.
+        const followLerp = Math.min(1, dt * 4);
         controls.target.lerp(followSmoothed, followLerp);
         camera.position.lerp(desiredCamPos, followLerp);
 
@@ -1330,28 +1963,80 @@ function animate() {
     if (allDone) {
       assemblyPhase = 'done';
       updatePlayPauseButton();
-      if (cameraFollowEl.checked) {
+      playCompletionSound();
+      if (cameraFollowEl.checked && !revealEnabledEl.checked) {
+        // only snap to a wide auto-fit view here when there's no reveal sweep about
+        // to take over right after — otherwise this fires an instant zoom-out the
+        // moment assembly finishes, then the reveal sweep captures THAT (already
+        // changed) distance, defeating the point of preserving the follow-cam's zoom
         frameCameraToBox(new THREE.Box3().setFromObject(model));
-      } else {
-        controls.target.set(0, 0, 0);
       }
-      setStatus('Model dimuat. Siap direkam.', 'ready');
+      // else: no camera adjustment needed — prepareAssembly() already anchored
+      // controls.target correctly (whole model or selected subset) at the start of
+      // this run, and it hasn't moved since; forcing it back to world origin here
+      // used to cause a jarring snap, especially for a partial ("Rakit yang dipilih")
+      // assembly whose true center isn't at the origin.
+      if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+        // recording keeps going on purpose — the user may want a few extra seconds of
+        // the finished model (e.g. a slow rotate) before manually pressing "Berhenti
+        // rekam" themselves, instead of the take getting cut the instant the last
+        // brick lands
+        setStatus('Rakitan selesai. Rekaman masih berjalan — tekan "Berhenti rekam" kalau sudah cukup.', 'recording');
+      } else {
+        setStatus('Model dimuat. Siap direkam.', 'ready');
+      }
+
+      startRevealSequence(); // "makeover" showcase — sweeps around the finished model
     }
   }
 
-  if (autoRotateEl.checked && !isFollowing) {
-    rotationPivot.rotation.y += delta * parseFloat(speedEl.value);
+  stepReveal(dt);
+
+  if (autoRotateEl.checked && !isFollowing && !revealActive) {
+    rotationPivot.rotation.y += dt * parseFloat(speedEl.value);
   }
 
-  if (assemblyPhase === 'playing' || (autoRotateEl.checked && !isFollowing)) {
+  if (assemblyPhase === 'playing' || isRecordingStep) {
+    // parts are actively moving into place every frame here (and/or the camera-follow
+    // is orbiting alongside them) — throttling the shadow pass to every OTHER frame
+    // made it visibly lag a frame behind the moving geometry, reading as a flicker in
+    // the model's own shadow. Always refresh while anything is actually moving.
     renderer.shadowMap.needsUpdate = true;
+  } else if (autoRotateEl.checked && !isFollowing) {
+    // idle auto-rotate only: the whole model spins rigidly with nothing else moving —
+    // refreshing every other frame is cheap and has no perceptible lag here
+    shadowFrameCounter++;
+    if (shadowFrameCounter % 2 === 0) {
+      renderer.shadowMap.needsUpdate = true;
+    }
   }
 
-  if (watermarkMesh && watermarkMesh.userData.placement !== 'floor') {
+  // frozen during the reveal sweep on purpose: the camera swings through several
+  // very different angles there, and a billboard chasing it every frame would make
+  // the watermark spin/reorient distractingly along with the showcase instead of
+  // just sitting still like a normal part of the scene
+  if (watermarkMesh && watermarkMesh.userData.placement !== 'floor' && !revealActive) {
     watermarkMesh.quaternion.copy(camera.quaternion);
   }
+}
 
+function renderFrame() {
   controls.update();
   renderer.render(scene, camera);
+}
+
+function animate() {
+  requestAnimationFrame(animate);
+  const delta = clock.getDelta();
+
+  // while a recording is active, the fixed-interval capture loop (see startRecording)
+  // is the one advancing the timeline and rendering, in exact even virtual steps —
+  // skipping it here avoids double-stepping/double-rendering, and means the on-screen
+  // preview during recording is drawn from literally the same calls the video captures
+  const isRecording = mediaRecorder && mediaRecorder.state === 'recording';
+  if (!isRecording) {
+    stepSimulation(delta, false);
+    renderFrame();
+  }
 }
 animate();

@@ -155,11 +155,20 @@
       </div>
 
       <div class="tabPanel" data-tabpanel="model">
-        <div id="drop">Klik atau seret file .ldr / .mpd di sini</div>
-        <input id="fileInput" type="file" accept=".ldr,.mpd,.dat" style="display:none" />
+        <div id="drop">Klik atau seret file .ldr / .mpd / .l3b di sini</div>
+        <input id="fileInput" type="file" accept=".ldr,.mpd,.dat,.l3b" style="display:none" />
       </div>
 
       <div class="tabPanel" data-tabpanel="rakit" hidden>
+        <div class="field-row">
+          <span>Gaya rakit</span>
+          <select id="buildStyle" style="width:auto;">
+            <option value="smooth" selected>Smooth Build</option>
+            <option value="fast">Fast Build</option>
+            <option value="cinematic">Cinematic Build</option>
+            <option value="stepbystep">Step by Step</option>
+          </select>
+        </div>
         <div class="field-row">
           <span>Susunan awal</span>
           <select id="scatterLayout" style="width:auto;">
@@ -171,7 +180,11 @@
         <label class="row">Kecepatan rakit/keping <input id="pieceSpeed" type="range" min="0.2" max="1.5" step="0.05" value="0.6" /></label>
         <label class="row">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
         <label class="row">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
-        <label class="row">Kamera ikuti part yang dipasang <input id="cameraFollow" type="checkbox" /></label>
+        <label class="row">Kamera ikuti part yang dipasang (Cinematic Camera) <input id="cameraFollow" type="checkbox" checked /></label>
+        <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="2.5" /></label>
+        <label class="row">Kelembutan kamera follow <input id="followSmoothness" type="range" min="0.3" max="1.5" step="0.1" value="0.6" /></label>
+        <label class="row">Reveal multi-sudut setelah selesai <input id="revealEnabled" type="checkbox" checked /></label>
+        <div class="hint">Tip: tekan "Mulai rakit" dulu untuk pratinjau — apa yang terlihat di layar persis sama dengan yang akan terekam</div>
         <div class="btn-row">
           <button id="prepareAll" class="btn-secondary">Siapkan semua</button>
           <button id="prepareSelected" class="btn-secondary">Siapkan yang dipilih</button>
@@ -195,15 +208,19 @@
           <span>Tema warna</span>
           <select id="colorTheme" style="width:auto;">
             <option value="default" selected>Warna asli</option>
-            <option value="mono-white">Monokrom Putih</option>
-            <option value="mono-black">Monokrom Hitam</option>
-            <option value="pastel">Pastel</option>
             <option value="vibrant">Vibrant</option>
+            <option value="contrast">Kontras</option>
+            <option value="rich">Premium</option>
+            <option value="custom">Kustom</option>
           </select>
         </div>
+        <div class="field-row" id="colorThemeCustomRow" style="display:none;">
+          <span>Warna dasar tema</span>
+          <input id="colorThemeCustom" type="color" value="#3b82f6" />
+        </div>
+        <div class="hint">Tema tetap mempertahankan variasi terang/gelap part asli, cuma warnanya yang bergeser</div>
         <select id="colorSelect" disabled></select>
-        <button id="applyColor" class="btn-secondary" disabled>Terapkan warna</button>
-        <div class="hint">Tanpa seleksi = berlaku ke semua part</div>
+        <div class="hint">Warna langsung diterapkan begitu dipilih. Tanpa seleksi = berlaku ke semua part</div>
       </div>
 
       <div class="tabPanel" data-tabpanel="watermark" hidden>
@@ -228,7 +245,14 @@
           <select id="watermarkPlacement" style="width:auto;">
             <option value="floating" selected>Melayang</option>
             <option value="floor">Di lantai</option>
+            <option value="front">Di depan objek</option>
+            <option value="custom">Kustom (atur sendiri)</option>
           </select>
+        </div>
+        <div id="watermarkCustomRow" style="display:none;">
+          <label class="row">Geser kiri/kanan <input id="watermarkCustomX" type="range" min="-1.5" max="1.5" step="0.05" value="0" /></label>
+          <label class="row">Tinggi <input id="watermarkCustomY" type="range" min="0" max="1.5" step="0.05" value="0.7" /></label>
+          <label class="row">Maju/mundur <input id="watermarkCustomZ" type="range" min="-1.5" max="1.5" step="0.05" value="0.6" /></label>
         </div>
         <button id="clearWatermark" class="btn-secondary">Hapus watermark</button>
       </div>
@@ -246,11 +270,33 @@
           <span>Terang</span>
         </div>
         <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
-        <label class="row">Warna latar <input id="backgroundColorPicker" type="color" value="#deebed" /></label>
+        <label class="row">Warna latar <input id="backgroundColorPicker" type="color" value="#c1d4d7" /></label>
       </div>
 
       <div class="tabPanel" data-tabpanel="suara" hidden>
         <label class="row">Efek suara rakit <input id="soundEnabled" type="checkbox" checked /></label>
+        <div class="field-row">
+          <span>Suara per-keping</span>
+          <select id="soundChoice" style="width:auto;">
+            <option value="synth" selected>Klik sintetis (bawaan)</option>
+            <option value="pop-mix">Pop variasi 1-3 (bawaan)</option>
+            <option value="pop1">Pop 1 (bawaan)</option>
+            <option value="pop2">Pop 2 (bawaan)</option>
+            <option value="pop3">Pop 3 (bawaan)</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <span>Suara selesai rakit</span>
+          <select id="completionSoundChoice" style="width:auto;">
+            <option value="synth" selected>Fanfare sintetis (bawaan)</option>
+            <option value="fairydust">Fairy Dust (bawaan)</option>
+            <option value="wow">Wow (bawaan)</option>
+            <option value="none">Tidak ada suara</option>
+          </select>
+        </div>
+        <input id="soundUpload" type="file" accept="audio/*" style="display:none" />
+        <button id="soundUploadBtn" class="btn-secondary">Unggah suara (mp3/wav)...</button>
+        <div class="hint">Suara yang diunggah cuma tersimpan selama sesi ini (hilang kalau halaman di-refresh), dan tersedia untuk kedua pilihan di atas</div>
       </div>
 
       <div class="tabPanel" data-tabpanel="rekam" hidden>
