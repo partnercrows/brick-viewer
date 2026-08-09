@@ -292,10 +292,17 @@ function makeBackgroundPatternTexture(pattern) {
 
 function updateBackgroundPattern() {
   const oldMap = groundMat.map;
-  groundMat.map = makeBackgroundPatternTexture(backgroundPatternEl.value);
-  groundMat.color.set(backgroundPatternEl.value === 'none' ? backgroundColorPickerEl.value : '#ffffff');
+  const patternMap = makeBackgroundPatternTexture(backgroundPatternEl.value);
+  // Keep the floor and the curved studio wall as one continuous backdrop. A
+  // pattern selected for the floor should not leave the wall in the old color.
+  groundMat.map = patternMap;
+  skyMat.map = patternMap;
+  const backdropColor = backgroundPatternEl.value === 'none' ? backgroundColorPickerEl.value : '#ffffff';
+  groundMat.color.set(backdropColor);
+  skyMat.color.set(backdropColor);
   groundMat.needsUpdate = true;
-  oldMap?.dispose();
+  skyMat.needsUpdate = true;
+  if (oldMap && oldMap !== patternMap) oldMap.dispose();
 }
 
 const rotationPivot = new THREE.Group();
@@ -952,20 +959,28 @@ function updatePlayPauseButton() {
 }
 
 // --- Procedurally synthesized sound effects (Web Audio API, no external audio file) ---
-// `masterGain` fans out to BOTH the user's speakers (ctx.destination) AND a
-// MediaStreamAudioDestinationNode that gets merged into the recorded MediaStream —
-// canvas.captureStream() only ever produces video, so without this, none of these
-// sounds would ever make it into a recorded video no matter how loud they play locally.
+// Use separate outputs for live monitoring and the MediaRecorder audio track. This
+// lets recording compensate for canvas/encoder latency without making the sound the
+// user hears from the speakers feel late.
 let audioDestination = null;
-let masterGain = null;
+let monitorGain = null;
+let recordingGain = null;
+// Events found while stepping a recording frame are held until AFTER that frame is
+// rendered and submitted. This stops Web Audio entering the muxer before the pose.
+const recordingAudioQueue = [];
+// Chromium's canvas/video pipeline commonly trails Web Audio. Keep recorded audio
+// behind the visual event by a small, explicit amount. This applies only to the
+// recording track; the sound heard while previewing remains immediate.
+const RECORDING_AUDIO_DELAY_SECONDS = 0.35;
 
 function getAudioContext() {
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
     audioDestination = audioCtx.createMediaStreamDestination();
-    masterGain = audioCtx.createGain();
-    masterGain.connect(audioCtx.destination);
-    masterGain.connect(audioDestination);
+    monitorGain = audioCtx.createGain();
+    monitorGain.connect(audioCtx.destination);
+    recordingGain = audioCtx.createGain();
+    recordingGain.connect(audioDestination);
   }
   return audioCtx;
 }
@@ -993,7 +1008,7 @@ Object.entries(BUILTIN_SOUNDS).forEach(([key, url]) => {
     .catch((err) => console.warn(`Gagal memuat suara bawaan "${key}":`, err));
 });
 
-function playCustomSound(ctx, choiceValue) {
+function playCustomSound(ctx, choiceValue, startTime = ctx.currentTime, output = monitorGain) {
   // "variasi" per-piece option: a different bundled pop each hit, like real bricks
   // clicking together, instead of one identical sound repeated for every part
   let key = choiceValue;
@@ -1006,19 +1021,13 @@ function playCustomSound(ctx, choiceValue) {
   if (!buffer) return false;
   const source = ctx.createBufferSource();
   source.buffer = buffer;
-  source.connect(masterGain);
-  source.start(ctx.currentTime);
+  source.connect(output);
+  source.start(startTime);
   return true;
 }
 
-function playSnapSound() {
-  if (!soundEnabledEl.checked) return;
-  const ctx = getAudioContext();
-  if (ctx.state === 'suspended') return; // not unlocked by a user gesture yet
-
-  if (soundChoiceEl.value !== 'synth' && playCustomSound(ctx, soundChoiceEl.value)) return;
-
-  const now = ctx.currentTime;
+function emitSnapSound(ctx, choiceValue, now, output = monitorGain) {
+  if (choiceValue !== 'synth' && playCustomSound(ctx, choiceValue, now, output)) return;
 
   // short decaying noise burst filtered to a narrow band = the percussive "click"
   const duration = 0.06;
@@ -1040,7 +1049,7 @@ function playSnapSound() {
   noiseGain.gain.setValueAtTime(0.5, now);
   noiseGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
 
-  noise.connect(bandpass).connect(noiseGain).connect(masterGain);
+  noise.connect(bandpass).connect(noiseGain).connect(output);
   noise.start(now);
   noise.stop(now + duration);
 
@@ -1052,22 +1061,26 @@ function playSnapSound() {
   const oscGain = ctx.createGain();
   oscGain.gain.setValueAtTime(0.3, now);
   oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
-  osc.connect(oscGain).connect(masterGain);
+  osc.connect(oscGain).connect(output);
   osc.start(now);
   osc.stop(now + 0.05);
 }
 
-function playCompletionSound() {
+function playSnapSound() {
   if (!soundEnabledEl.checked) return;
-  if (completionSoundChoiceEl.value === 'none') return;
   const ctx = getAudioContext();
   if (ctx.state === 'suspended') return;
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    emitSnapSound(ctx, soundChoiceEl.value, ctx.currentTime, monitorGain);
+    recordingAudioQueue.push({ type: 'snap', choice: soundChoiceEl.value });
+    return;
+  }
+  emitSnapSound(ctx, soundChoiceEl.value, ctx.currentTime, monitorGain);
+}
 
-  if (completionSoundChoiceEl.value !== 'synth' && playCustomSound(ctx, completionSoundChoiceEl.value)) return;
+function emitCompletionSound(ctx, choiceValue, now, output = monitorGain) {
+  if (choiceValue !== 'synth' && playCustomSound(ctx, choiceValue, now, output)) return;
 
-  // a short ascending three-note chime — deliberately distinct from the percussive
-  // per-part "click", signaling the whole build is finished
-  const now = ctx.currentTime;
   [523.25, 659.25, 783.99].forEach((freq, i) => {
     const t0 = now + i * 0.09;
     const osc = ctx.createOscillator();
@@ -1077,9 +1090,31 @@ function playCompletionSound() {
     gain.gain.setValueAtTime(0, t0);
     gain.gain.linearRampToValueAtTime(0.35, t0 + 0.02);
     gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.5);
-    osc.connect(gain).connect(masterGain);
+    osc.connect(gain).connect(output);
     osc.start(t0);
     osc.stop(t0 + 0.5);
+  });
+}
+
+function playCompletionSound() {
+  if (!soundEnabledEl.checked) return;
+  if (completionSoundChoiceEl.value === 'none') return;
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') return;
+  if (mediaRecorder && mediaRecorder.state === 'recording') {
+    emitCompletionSound(ctx, completionSoundChoiceEl.value, ctx.currentTime, monitorGain);
+    recordingAudioQueue.push({ type: 'completion', choice: completionSoundChoiceEl.value });
+    return;
+  }
+  emitCompletionSound(ctx, completionSoundChoiceEl.value, ctx.currentTime, monitorGain);
+}
+
+function flushRecordingAudioQueue() {
+  if (!recordingAudioQueue.length || !audioCtx || audioCtx.state === 'suspended') return;
+  const startTime = audioCtx.currentTime + RECORDING_AUDIO_DELAY_SECONDS;
+  recordingAudioQueue.splice(0).forEach((event) => {
+    if (event.type === 'snap') emitSnapSound(audioCtx, event.choice, startTime, recordingGain);
+    else emitCompletionSound(audioCtx, event.choice, startTime, recordingGain);
   });
 }
 
@@ -1535,6 +1570,7 @@ function startRecording() {
   // back (especially after a platform re-encodes it to constant frame rate on upload).
   // captureStream(0) puts the track in manual mode; we then request frames ourselves
   // on a fixed timer for a genuinely even, constant-frame-rate capture cadence.
+  recordingAudioQueue.length = 0;
   const canvasStream = renderer.domElement.captureStream(0);
   const captureTrack = canvasStream.getVideoTracks()[0];
   const mimeType = pickSupportedMimeType();
@@ -1570,10 +1606,8 @@ function startRecording() {
   mediaRecorder.start();
 
   // Keep the animation timeline on the same wall clock as MediaRecorder/Web Audio.
-  // A fixed virtual step makes the graph advance 1/30 s even when the browser cannot
-  // deliver callbacks at 30 Hz. Audio keeps advancing in real time in that situation,
-  // so the audio ends up ahead of the recorded animation. Real elapsed time prevents
-  // that drift; the timer still requests frames at the target cadence when possible.
+  // A fixed virtual step makes the picture fall behind real-time audio whenever a
+  // callback is late, so advance by actual elapsed time instead.
   captureLastTime = performance.now();
   captureFrameInterval = setInterval(() => {
     const now = performance.now();
@@ -1582,6 +1616,8 @@ function startRecording() {
     stepSimulation(dt, true);
     renderFrame();
     captureTrack.requestFrame();
+    // Release audio only after its corresponding landed frame is in the video track.
+    flushRecordingAudioQueue();
   }, 1000 / CAPTURE_FPS);
 
   recordStartTime = performance.now();
@@ -1598,6 +1634,7 @@ function stopRecording() {
   clearInterval(captureFrameInterval);
   captureFrameInterval = null;
   captureLastTime = 0;
+  recordingAudioQueue.length = 0;
   clearInterval(recordTimerInterval);
   recordIndicatorEl.style.display = 'none';
   recordToggleBtn.textContent = 'Mulai rekam';
@@ -1856,9 +1893,10 @@ lockGroundOrbitEl.addEventListener('change', applyGroundLock);
 applyGroundLock();
 
 backgroundColorPickerEl.addEventListener('input', () => {
+  if (backgroundPatternEl.value !== 'none') return;
   const hex = backgroundColorPickerEl.value;
   skyMat.color.set(hex);
-  if (backgroundPatternEl.value === 'none') groundMat.color.set(hex);
+  groundMat.color.set(hex);
 });
 backgroundPatternEl.addEventListener('change', updateBackgroundPattern);
 updateBackgroundPattern();
