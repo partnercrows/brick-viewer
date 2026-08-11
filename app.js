@@ -31,7 +31,7 @@ function easeAssembly(t) {
 const BUILD_STYLE_PRESETS = {
   // "Smooth Build" is the neutral baseline — it deliberately leaves cameraFollow
   // untouched (the checkbox's own default, checked, already gives it Cinematic Camera)
-  smooth: { pieceSpeed: 0.6, overlap: 0.15 },
+  smooth: { pieceSpeed: 0.6, overlap: 0.15, spinInTransit: true },
   // fast + static wide shot: a lingering per-part dolly would fight the snappy pace
   fast: { pieceSpeed: 0.25, overlap: 0.05, cameraFollow: false },
   // slower and deliberately dramatic, with the camera dollying to each brick
@@ -39,6 +39,12 @@ const BUILD_STYLE_PRESETS = {
   // one piece fully lands before the next starts (no overlap), camera close on each
   // step — reads like following along a real instruction booklet
   stepbystep: { pieceSpeed: 1.2, overlap: 0, cameraFollow: true },
+  // parts fall straight down from above their own resting spot instead of scattering
+  // outward on the ground, bottom-of-the-model first up to the top — like rain, and
+  // it also means gravity order actually makes physical sense (nothing lands on top
+  // of empty air). A wide static-ish shot reads the overall shower better than a
+  // tight per-part dolly, so cameraFollow stays off.
+  rain: { pieceSpeed: 0.5, overlap: 0.1, cameraFollow: false, scatterLayout: 'rain', orderBy: 'height' },
 };
 
 // --- DOM refs ---
@@ -107,6 +113,11 @@ const recordTimerEl = document.getElementById('recordTimer');
 const canvasFrameEl = document.getElementById('canvasFrame');
 const modelChooserEl = document.getElementById('modelChooser');
 const modelChoicesEl = document.getElementById('modelChoices');
+const importPreviewBarEl = document.getElementById('importPreviewBar');
+const importPreviewNameEl = document.getElementById('importPreviewName');
+const importPreviewMetaEl = document.getElementById('importPreviewMeta');
+const confirmImportBtn = document.getElementById('confirmImport');
+const cancelImportBtn = document.getElementById('cancelImport');
 const panelEl = document.getElementById('panel');
 const collapseToggleEl = document.getElementById('collapseToggle');
 
@@ -152,6 +163,48 @@ pmremGenerator.dispose();
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
+
+// OrbitControls' native wheel-zoom applies its distance change in a single, un-damped
+// update() call — enableDamping only smooths rotate/pan (via sphericalDelta decay),
+// not zoom (its internal _scale factor resets right after being applied once), so
+// mouse-wheel zoom always felt like an instant step compared to the smooth drag-orbit.
+// Replacing it with our own target-distance + per-frame lerp gives zoom the same
+// smooth, damped feel as orbiting.
+controls.enableZoom = false;
+let targetZoomDistance = null; // null until first wheel input; then tracks the desired distance
+const ZOOM_LERP = 0.18;
+const zoomDollyVec = new THREE.Vector3();
+
+renderer.domElement.addEventListener(
+  'wheel',
+  (e) => {
+    e.preventDefault();
+    const currentDistance = camera.position.distanceTo(controls.target);
+    if (targetZoomDistance === null) targetZoomDistance = currentDistance;
+    // matches OrbitControls' own _getZoomScale formula (negated: deltaY<0 means
+    // scroll-up/zoom-in, which should SHRINK distance, i.e. a multiplier below 1)
+    const zoomScale = Math.pow(0.95, -e.deltaY * 0.01);
+    targetZoomDistance = THREE.MathUtils.clamp(
+      targetZoomDistance * zoomScale,
+      controls.minDistance,
+      controls.maxDistance
+    );
+  },
+  { passive: false }
+);
+
+function applySmoothedZoom() {
+  if (targetZoomDistance === null) return;
+  // don't fight the camera-follow orbit or the post-assembly reveal sweep — both
+  // drive camera.position themselves every frame with their own distance logic
+  if (revealActive) return;
+  if (cameraFollowEl.checked && assemblyPhase === 'playing') return;
+  const currentDistance = camera.position.distanceTo(controls.target);
+  if (Math.abs(currentDistance - targetZoomDistance) < 1e-4) return;
+  const newDistance = THREE.MathUtils.lerp(currentDistance, targetZoomDistance, ZOOM_LERP);
+  zoomDollyVec.copy(camera.position).sub(controls.target).setLength(newDistance);
+  camera.position.copy(controls.target).add(zoomDollyVec);
+}
 
 renderer.toneMappingExposure = 0.85;
 
@@ -322,6 +375,8 @@ let ldrawColorPalette = [];
 let audioCtx = null;
 const customSounds = new Map(); // optionValue -> decoded AudioBuffer, session-only
 let currentRoughness = parseFloat(materialRoughnessEl.value);
+let currentModelFileName = 'brick-model'; // used to name recordings after the imported file
+let pendingImport = null; // { group, fileLabel } — parsed but not yet confirmed by the user
 
 const selectedParts = new Set();
 const raycaster = new THREE.Raycaster();
@@ -363,6 +418,9 @@ function frameCameraToBox(box) {
   controls.minDistance = camera.near * 4;
   controls.target.copy(center);
   controls.update();
+  // a stale target from a previous manual zoom shouldn't pull the camera away from
+  // this fresh reframe on the very next render — start smoothed zoom clean from here
+  targetZoomDistance = null;
 }
 
 function frameCameraToBoxAroundAnchor(box, anchor) {
@@ -386,6 +444,7 @@ function frameCameraToBoxAroundAnchor(box, anchor) {
   camera.updateProjectionMatrix();
   controls.target.copy(anchor);
   controls.update();
+  targetZoomDistance = null;
 }
 
 function frameModel(object) {
@@ -737,7 +796,22 @@ function computeCircleLayout(parts, center, clearRadius) {
   });
 }
 
-const LAYOUT_FNS = { grid: computeGridLayout, circle: computeCircleLayout, random: computeRandomLayout };
+// Each part drops straight down from directly above its own final resting spot,
+// instead of scattering outward — paired with the "rain" build style's bottom-to-top
+// ordering (sortByHeight), so nothing ever falls through where a lower part hasn't
+// landed yet. A randomized extra height per part staggers arrival slightly, reading
+// more like natural rainfall than a perfectly synchronized drop.
+function computeRainLayout(parts, center, clearRadius) {
+  const worldPos = new THREE.Vector3();
+  return parts.map((part) => {
+    getRestWorldPosition(part, worldPos);
+    const dropHeight = modelMaxDim * (1.2 + Math.random() * 0.6);
+    const pos = new THREE.Vector3(worldPos.x, worldPos.y + dropHeight, worldPos.z);
+    return { pos, quat: new THREE.Quaternion() };
+  });
+}
+
+const LAYOUT_FNS = { grid: computeGridLayout, circle: computeCircleLayout, random: computeRandomLayout, rain: computeRainLayout };
 
 function resolveLayoutOverlaps(parts, layout, iterations = 8) {
   const radii = parts.map((part) => {
@@ -780,6 +854,18 @@ function sortByBuildStep(parts) {
   });
 }
 
+// bottom-of-the-model first, for the "rain" build style — precompute each part's rest
+// height once rather than re-walking the ancestor chain on every comparator call
+function sortByHeight(parts) {
+  const worldPos = new THREE.Vector3();
+  const heights = new Map();
+  parts.forEach((part) => {
+    getRestWorldPosition(part, worldPos);
+    heights.set(part, worldPos.y);
+  });
+  return [...parts].sort((a, b) => heights.get(a) - heights.get(b));
+}
+
 function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
   root.updateMatrixWorld(true);
@@ -805,9 +891,20 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   const footprintSize = combinedBox.getSize(new THREE.Vector3());
   const clearRadius = Math.max(footprintSize.x, footprintSize.z) / 2 + modelMaxDim * 0.15;
 
-  const layoutFn = LAYOUT_FNS[scatterLayoutEl.value] || computeCircleLayout;
+  // the "rain" build style forces its own drop layout regardless of whatever the
+  // scatterLayout dropdown currently shows — it's not a normal user-facing scatter
+  // choice, just an internal override, so switching build styles away from Rain
+  // doesn't need to remember/restore the dropdown's previous value
+  const activePreset = BUILD_STYLE_PRESETS[buildStyleEl.value];
+  const layoutKey = (activePreset && activePreset.scatterLayout) || scatterLayoutEl.value;
+  const layoutFn = LAYOUT_FNS[layoutKey] || computeCircleLayout;
   const layout = layoutFn(targetParts, center, clearRadius);
-  resolveLayoutOverlaps(targetParts, layout);
+  // rain drops already start directly above their own landing spot — horizontally
+  // resolving "overlaps" here would shove stacked parts (same X/Z, different Y, very
+  // common in real models) sideways off their intended drop column
+  if (layoutKey !== 'rain') {
+    resolveLayoutOverlaps(targetParts, layout);
+  }
 
   const minAllowedY = ground.position.y + modelMaxDim * 0.01;
 
@@ -850,7 +947,8 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   });
 
   const entryByPart = new Map(explodeParts.map((e) => [e.part, e]));
-  sortByBuildStep(targetParts).forEach((part, i) => {
+  const orderFn = activePreset && activePreset.orderBy === 'height' ? sortByHeight : sortByBuildStep;
+  orderFn(targetParts).forEach((part, i) => {
     entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
   });
 
@@ -1319,7 +1417,7 @@ function applyColorTheme(root, themeKey) {
 }
 
 // --- Loading ---
-function loadLDrawText(text) {
+function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
   setStatus('Memuat model...', 'loading');
 
   const loader = new LDrawLoader(ldrawLoadingManager);
@@ -1349,32 +1447,14 @@ function loadLDrawText(text) {
       loader.parse(
         text,
         (group) => {
-          if (model) {
-            rotationPivot.remove(model);
-          }
-
-          selectedParts.clear();
-          updateSelectionCount();
-
           group.rotation.x = Math.PI; // LDraw uses Y-down; flip for a natural upright view
           group.traverse((node) => {
             if (node.isMesh) node.castShadow = true;
           });
-          rotationPivot.add(group);
-          model = group;
-
-          setEdgesVisible(group, showEdgesEl.checked);
-          applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
-          if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
-          frameModel(group);
-          updateWatermark(); // rescale/reposition a persisted watermark to this model's actual size
-          collectParts(group).forEach((part) => {
-            part.userData.restPosition = part.position.clone();
-            part.userData.restQuaternion = part.quaternion.clone();
-          });
-          renderer.shadowMap.needsUpdate = true;
-          prepareAssembly(group);
-          setStatus('Model dimuat. Tekan "Mulai rakit" untuk merakit.', 'ready');
+          presentImportPreview(group, fileLabel || 'Model', recordingBaseName || fileLabel || 'brick-model', text);
+          // restoring the last session's model after a refresh is not a "new import"
+          // the user needs to re-confirm — they already confirmed it once before
+          if (opts.skipPreview) commitPendingImport();
         },
         (err) => {
           console.error(err);
@@ -1387,6 +1467,117 @@ function loadLDrawText(text) {
       setStatus('Gagal memuat parts library. Cek koneksi internet.', 'error');
     });
 }
+
+// Shows the freshly-parsed, fully-assembled model live in the main viewport (so the
+// user can actually orbit/inspect it — not just a static thumbnail) before it
+// replaces whatever's currently loaded, gated behind a non-blocking confirm bar
+// rather than the modelChooser's full darkening overlay (which would hide the preview).
+function presentImportPreview(group, fileLabel, recordingBaseName, text) {
+  if (pendingImport) {
+    rotationPivot.remove(pendingImport.group);
+    disposeObjectResources(pendingImport.group);
+  }
+  pendingImport = { group, fileLabel, recordingBaseName, text };
+
+  if (model) rotationPivot.remove(model);
+  rotationPivot.add(group);
+
+  const box = new THREE.Box3().setFromObject(group);
+  frameCameraToBox(box);
+  renderer.shadowMap.needsUpdate = true;
+
+  const partCount = collectParts(group).length;
+  importPreviewNameEl.textContent = fileLabel;
+  importPreviewMetaEl.textContent = `${partCount} bagian`;
+  importPreviewBarEl.style.display = 'flex';
+  setStatus('Pratinjau model. Konfirmasi untuk mengimpor.', 'loading');
+}
+
+function disposeObjectResources(root) {
+  root.traverse((node) => {
+    if (node.isMesh || node.isLineSegments) {
+      node.geometry?.dispose();
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      mats.forEach((m) => m?.dispose());
+    }
+  });
+}
+
+function commitPendingImport() {
+  if (!pendingImport) return;
+  const { group, fileLabel, recordingBaseName, text } = pendingImport;
+  pendingImport = null;
+  importPreviewBarEl.style.display = 'none';
+
+  currentModelFileName = recordingBaseName;
+  selectedParts.clear();
+  updateSelectionCount();
+  model = group;
+
+  setEdgesVisible(group, showEdgesEl.checked);
+  applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
+  if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
+  frameModel(group);
+  updateWatermark(); // rescale/reposition a persisted watermark to this model's actual size
+  collectParts(group).forEach((part) => {
+    part.userData.restPosition = part.position.clone();
+    part.userData.restQuaternion = part.quaternion.clone();
+  });
+  renderer.shadowMap.needsUpdate = true;
+  prepareAssembly(group);
+  setStatus('Model dimuat. Tekan "Mulai rakit" untuk merakit.', 'ready');
+  if (text) persistLastModel(text, fileLabel, recordingBaseName);
+}
+
+// A hard refresh used to drop the user right back to an empty workspace, forcing them
+// to re-pick the same file — persist the raw LDraw text so it can auto-reload on the
+// next visit (skipping the confirm-preview step, since they already confirmed it once)
+const LAST_MODEL_KEY = 'brickViewerLastModel_v1';
+
+function persistLastModel(text, fileLabel, recordingBaseName) {
+  try {
+    localStorage.setItem(LAST_MODEL_KEY, JSON.stringify({ text, fileLabel, recordingBaseName }));
+  } catch (err) {
+    // localStorage has a small (~5-10MB) quota — a big official set can exceed it;
+    // fail silently and just fall back to the normal empty-workspace-on-refresh
+    // behavior rather than breaking the import that just succeeded
+    console.warn('Model terlalu besar untuk disimpan otomatis:', err);
+  }
+}
+
+function restoreLastModel() {
+  let saved;
+  try {
+    saved = JSON.parse(localStorage.getItem(LAST_MODEL_KEY) || 'null');
+  } catch {
+    saved = null;
+  }
+  if (!saved || !saved.text) return;
+  loadLDrawText(saved.text, saved.fileLabel, saved.recordingBaseName, { skipPreview: true });
+}
+
+function cancelPendingImport() {
+  if (!pendingImport) return;
+  const { group } = pendingImport;
+  pendingImport = null;
+  importPreviewBarEl.style.display = 'none';
+
+  rotationPivot.remove(group);
+  disposeObjectResources(group);
+
+  if (model) {
+    rotationPivot.add(model);
+    frameModel(model);
+    renderer.shadowMap.needsUpdate = true;
+    setStatus('Impor dibatalkan. Model sebelumnya tetap dipakai.', 'ready');
+  } else {
+    ground.visible = false;
+    setStatus('Impor dibatalkan.', 'ready');
+  }
+}
+
+confirmImportBtn.addEventListener('click', commitPendingImport);
+cancelImportBtn.addEventListener('click', cancelPendingImport);
 
 // --- Multi-model MPD detection (e.g. Main Model + Alternate B/C builds in one file) ---
 function analyzeMultiModel(text) {
@@ -1450,6 +1641,9 @@ function showModelChooser(analysis, onChoose) {
 function handleFile(file) {
   if (!file) return;
   setStatus(`Membaca ${file.name}...`, 'loading');
+  // the raw uploaded file's own name (not the prettified display label, and not a
+  // sub-model name in a multi-model file) is what recordings get named after
+  const recordingBaseName = file.name.replace(/\.(ldr|mpd|dat|l3b)$/i, '') || 'brick-model';
   const reader = new FileReader();
   reader.onload = () => {
     const text = reader.result;
@@ -1457,10 +1651,10 @@ function handleFile(file) {
     if (analysis.rootNames.length > 1) {
       setStatus(`Ditemukan ${analysis.rootNames.length} model dalam file ini.`, 'loading');
       showModelChooser(analysis, (chosenName) => {
-        loadLDrawText(buildReorderedText(analysis, chosenName));
+        loadLDrawText(buildReorderedText(analysis, chosenName), displayModelName(chosenName), recordingBaseName);
       });
     } else {
-      loadLDrawText(text);
+      loadLDrawText(text, displayModelName(file.name), recordingBaseName);
     }
   };
   reader.onerror = () => setStatus('Gagal membaca file.', 'error');
@@ -1546,7 +1740,7 @@ function finalizeRecording(mimeType) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = `brick-recording-${Date.now()}.${ext}`;
+  a.download = `${currentModelFileName}-${Date.now()}.${ext}`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -2062,6 +2256,7 @@ getPersistableControls().forEach((el) => {
 });
 
 layoutCanvasFrame();
+restoreLastModel();
 
 // --- TEMP TEST HOOK (read-only introspection for automated verification; no behavior change) ---
 window.__debug = {
@@ -2151,6 +2346,14 @@ function stepReveal(dt) {
   controls.target.copy(center);
 }
 
+// "Smooth Build" only: an extra tumble layered on top of the base fromQuat->toQuat
+// slerp while a part is in flight, decaying to exactly zero as it lands (so it never
+// overshoots its correct final orientation) — reads as a nice floaty spin instead of
+// a flat straight-line glide, without needing every scatter layout to itself assign
+// a random starting rotation just to get some motion.
+const SPIN_TRANSIT_TURNS = 1.5;
+const spinTransitQuat = new THREE.Quaternion();
+
 const BOUNCE_DURATION = 0.18; // seconds; kept short + low-amplitude so it reads as a
 const BOUNCE_AMPLITUDE_FACTOR = 0.02; // subtle "settle", not a cartoonish jiggle
 
@@ -2180,6 +2383,8 @@ function applyLandingBounce(e) {
 
 function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
+  const activeBuildPreset = BUILD_STYLE_PRESETS[buildStyleEl.value];
+  const spinInTransit = !!(activeBuildPreset && activeBuildPreset.spinInTransit);
 
   if (assemblyPhase === 'playing') {
     explodeState.elapsed += dt;
@@ -2195,6 +2400,14 @@ function stepSimulation(dt, isRecordingStep) {
       const eased = easeAssembly(t);
       e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, eased);
+      if (spinInTransit && t < 1) {
+        if (e.spinAxis === undefined) {
+          e.spinAxis = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
+        }
+        const spinAngle = (1 - eased) * Math.PI * 2 * SPIN_TRANSIT_TURNS;
+        spinTransitQuat.setFromAxisAngle(e.spinAxis, spinAngle);
+        e.part.quaternion.multiply(spinTransitQuat);
+      }
       if (e.landed) applyLandingBounce(e);
     });
 
@@ -2316,6 +2529,7 @@ function stepSimulation(dt, isRecordingStep) {
 }
 
 function renderFrame() {
+  applySmoothedZoom();
   controls.update();
   renderer.render(scene, camera);
 }
