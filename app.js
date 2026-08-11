@@ -28,6 +28,17 @@ function easeAssembly(t) {
   return t * t * (3 - 2 * t); // smoothstep
 }
 
+// Per-build-style easing for the main position/orientation tween. Everything but
+// "rain" keeps the original smoothstep (symmetric ease-in/ease-out — reads as a
+// deliberate, controlled placement). "Rain" uses a pure quadratic ease-IN instead:
+// real falling objects accelerate the whole way down, they don't decelerate into
+// place, so sharing smoothstep with the other styles made drops look like they were
+// floating down rather than actually falling.
+const EASING_FNS = {
+  smoothstep: easeAssembly,
+  gravity: (t) => t * t,
+};
+
 const BUILD_STYLE_PRESETS = {
   // "Smooth Build" is the neutral baseline — it deliberately leaves cameraFollow
   // untouched (the checkbox's own default, checked, already gives it Cinematic Camera)
@@ -44,7 +55,7 @@ const BUILD_STYLE_PRESETS = {
   // it also means gravity order actually makes physical sense (nothing lands on top
   // of empty air). A wide static-ish shot reads the overall shower better than a
   // tight per-part dolly, so cameraFollow stays off.
-  rain: { pieceSpeed: 0.5, overlap: 0.1, cameraFollow: false, scatterLayout: 'rain', orderBy: 'height' },
+  rain: { pieceSpeed: 0.5, overlap: 0.1, cameraFollow: false, scatterLayout: 'rain', orderBy: 'height', easing: 'gravity' },
 };
 
 // --- DOM refs ---
@@ -60,6 +71,9 @@ const followSmoothnessEl = document.getElementById('followSmoothness');
 const revealEnabledEl = document.getElementById('revealEnabled');
 const buildStyleEl = document.getElementById('buildStyle');
 const pieceSpeedEl = document.getElementById('pieceSpeed');
+const autoTargetDurationEl = document.getElementById('autoTargetDuration');
+const targetDurationSecondsEl = document.getElementById('targetDurationSeconds');
+const targetDurationReadoutEl = document.getElementById('targetDurationReadout');
 const scatterLayoutEl = document.getElementById('scatterLayout');
 const resetViewBtn = document.getElementById('resetView');
 const prepareAllBtn = document.getElementById('prepareAll');
@@ -72,6 +86,10 @@ const soundChoiceEl = document.getElementById('soundChoice');
 const completionSoundChoiceEl = document.getElementById('completionSoundChoice');
 const soundUploadEl = document.getElementById('soundUpload');
 const soundUploadBtn = document.getElementById('soundUploadBtn');
+const musicChoiceEl = document.getElementById('musicChoice');
+const musicVolumeEl = document.getElementById('musicVolume');
+const musicUploadEl = document.getElementById('musicUpload');
+const musicUploadBtn = document.getElementById('musicUploadBtn');
 const clearSelectionBtn = document.getElementById('clearSelection');
 const selectionCountEl = document.getElementById('selectionCount');
 const colorSelectEl = document.getElementById('colorSelect');
@@ -84,6 +102,9 @@ const materialRoughnessEl = document.getElementById('materialRoughness');
 const exposureEl = document.getElementById('exposure');
 const backgroundColorPickerEl = document.getElementById('backgroundColorPicker');
 const backgroundPatternEl = document.getElementById('backgroundPattern');
+const gradientColorsRowEl = document.getElementById('gradientColorsRow');
+const gradientColorCenterEl = document.getElementById('gradientColorCenter');
+const gradientColorEdgeEl = document.getElementById('gradientColorEdge');
 const watermarkTypeEl = document.getElementById('watermarkType');
 const watermarkTextControlsEl = document.getElementById('watermarkTextControls');
 const watermarkTextEl = document.getElementById('watermarkText');
@@ -142,6 +163,12 @@ const renderer = new THREE.WebGLRenderer({
   antialias: true,
   preserveDrawingBuffer: true, // required for smooth canvas.captureStream() recording — avoids extra internal readback copies
   powerPreference: 'high-performance',
+  // Tried `logarithmicDepthBuffer: true` here to fix a rare hairline seam on the huge
+  // ground plane (see the plane subdivision below, which handles that on its own) —
+  // reverted because it introduced a WORSE regression: visible flicker at the touching
+  // seams between adjacent bricks during assembly. Logarithmic depth buffers are known
+  // to reduce near-camera precision for exactly this kind of small, close, coincident
+  // geometry, especially with this scene's very large camera.far. Not worth the trade.
 });
 renderer.setPixelRatio(window.devicePixelRatio);
 renderer.setSize(window.innerWidth, window.innerHeight);
@@ -226,16 +253,23 @@ scene.add(dirLight);
 // shadow camera's far plane entirely (no shadow ever renders there), and for a small
 // model the fixed ±400 frustum is way oversized, wasting shadow-map resolution. Scale
 // all of it to modelMaxDim instead, called whenever that changes (frameModel).
-function updateLightForModelScale() {
-  const lightDist = Math.max(modelMaxDim * 1.5, 50);
+// `scaleOverride` lets a caller size the frustum for something bigger than the
+// assembled model itself — namely the SCATTERED layout, which for a many-part model
+// (circle layout's radius grows with sqrt(n)) can spread well beyond modelMaxDim.
+// Sizing the frustum only for the assembled footprint left scattered parts outside
+// (or straddling the edge of) shadow coverage, which showed up as a faint dashed
+// line of shadow-map clipping artifacts roughly along the scatter ring.
+function updateLightForModelScale(scaleOverride) {
+  const scale = scaleOverride || modelMaxDim;
+  const lightDist = Math.max(scale * 1.5, 50);
   dirLight.position.copy(LIGHT_DIR).multiplyScalar(lightDist);
-  const frustumSize = Math.max(modelMaxDim * 1.5, 50);
+  const frustumSize = Math.max(scale * 1.5, 50);
   dirLight.shadow.camera.left = -frustumSize;
   dirLight.shadow.camera.right = frustumSize;
   dirLight.shadow.camera.top = frustumSize;
   dirLight.shadow.camera.bottom = -frustumSize;
-  dirLight.shadow.camera.near = Math.max(0.1, lightDist - modelMaxDim * 3);
-  dirLight.shadow.camera.far = lightDist + modelMaxDim * 3;
+  dirLight.shadow.camera.near = Math.max(0.1, lightDist - scale * 3);
+  dirLight.shadow.camera.far = lightDist + scale * 3;
   dirLight.shadow.camera.updateProjectionMatrix();
   renderer.shadowMap.needsUpdate = true;
 }
@@ -247,8 +281,11 @@ function updateLightForModelScale() {
 // guarantees an exact match, photo-studio-cove style.
 const groundMat = new THREE.MeshBasicMaterial({ color: STUDIO_COLOR, toneMapped: true });
 // comfortably larger than SKY_RADIUS so the ground's own edge is never inside the
-// camera frustum, ruling out any visible seam between the floor and the sky sphere
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3), groundMat);
+// camera frustum, ruling out any visible seam between the floor and the sky sphere.
+// Subdivided (not a bare 2-triangle quad) so any residual depth-precision noise at
+// this scale is spread across many small edges instead of one long, very visible
+// diagonal seam running across the whole plane.
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3, 64, 64), groundMat);
 ground.rotation.x = -Math.PI / 2;
 ground.visible = false;
 scene.add(ground);
@@ -266,7 +303,7 @@ const shadowCatcherMat = new THREE.ShadowMaterial({
   polygonOffsetFactor: -4,
   polygonOffsetUnits: -4,
 });
-const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3), shadowCatcherMat);
+const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3, 64, 64), shadowCatcherMat);
 shadowCatcher.receiveShadow = true;
 ground.add(shadowCatcher);
 
@@ -343,8 +380,83 @@ function makeBackgroundPatternTexture(pattern) {
   return texture;
 }
 
+// "Gradasi" is deliberately NOT a UV-mapped texture like the patterns above — a flat
+// 2D image mapped independently onto the flat ground plane vs. the curved sky sphere
+// would never line up into one seamless gradient at the horizon where they meet.
+// Instead this paints actual per-vertex colors from each vertex's real world-space
+// horizontal distance `r` from the vertical (Y) axis, using `t = r / (r + falloffK)`
+// — NOT a linearly-clamped ratio. Both `ground` and `skySphere` are centered on that
+// same axis and geometrically meet at the exact same r = SKY_RADIUS (the ground
+// plane's implicit "horizon" radius equals the sphere's own equator radius), so
+// evaluating the IDENTICAL formula there on both surfaces gives an identical color —
+// guaranteed continuous at the boundary, however the falloff is tuned. A hyperbolic
+// falloff (vs. a plain linear clamp) is what makes this simultaneously possible AND
+// visible up close: it changes quickly near r=0 (so the glow around the model is
+// clearly visible) while still asymptotically approaching the same shared edge value
+// by the time r reaches SKY_RADIUS, instead of already sitting fully "maxed out" long
+// before then (which is what silently broke the seam in an earlier attempt — the
+// ground's OWN transition finished so close to the model that the entire rest of its
+// visible area sat at a flat max-edge color, not matching the sky's value at the
+// shared boundary).
+function applyRadialGradientColors(geometry, axisComponent, falloffK, nearColorHex, farColorHex) {
+  const pos = geometry.attributes.position;
+  const count = pos.count;
+  let colorAttr = geometry.getAttribute('color');
+  if (!colorAttr || colorAttr.count !== count) {
+    colorAttr = new THREE.BufferAttribute(new Float32Array(count * 3), 3);
+    geometry.setAttribute('color', colorAttr);
+  }
+  const nearColor = new THREE.Color(nearColorHex);
+  const farColor = new THREE.Color(farColorHex);
+  const mixed = new THREE.Color();
+  for (let i = 0; i < count; i++) {
+    const x = pos.getX(i);
+    const other = axisComponent === 'y' ? pos.getY(i) : pos.getZ(i);
+    const r = Math.sqrt(x * x + other * other);
+    const t = r / (r + falloffK);
+    mixed.copy(nearColor).lerp(farColor, t);
+    colorAttr.setXYZ(i, mixed.r, mixed.g, mixed.b);
+  }
+  colorAttr.needsUpdate = true;
+}
+
+function applyGradientBackground() {
+  const centerHex = gradientColorCenterEl.value;
+  const edgeHex = gradientColorEdgeEl.value;
+  const falloffK = Math.max(modelMaxDim * 3, 80);
+  // `ground`'s PlaneGeometry lies natively in local XY (rotated -90° on X onto the
+  // world floor as a mesh transform, not baked into the geometry) — local Y is the
+  // horizontal "world Z" axis here. `skySphere` sits unrotated at the same origin, so
+  // its local Z is directly the world horizontal axis. Same falloffK, same formula,
+  // same physical quantity (horizontal distance from the Y axis) on both — that's
+  // what guarantees they agree at the shared boundary.
+  applyRadialGradientColors(ground.geometry, 'y', falloffK, centerHex, edgeHex);
+  applyRadialGradientColors(skySphere.geometry, 'z', falloffK, centerHex, edgeHex);
+}
+
 function updateBackgroundPattern() {
+  const isGradient = backgroundPatternEl.value === 'gradient';
+  gradientColorsRowEl.style.display = isGradient ? 'block' : 'none';
   const oldMap = groundMat.map;
+
+  if (isGradient) {
+    groundMat.map = null;
+    skyMat.map = null;
+    // vertexColors is a shader-compile-time flag — flip it and mark for recompile
+    // rather than trying to fake it through .color/.map alone
+    groundMat.vertexColors = true;
+    skyMat.vertexColors = true;
+    groundMat.color.set('#ffffff');
+    skyMat.color.set('#ffffff');
+    applyGradientBackground();
+    groundMat.needsUpdate = true;
+    skyMat.needsUpdate = true;
+    if (oldMap) oldMap.dispose();
+    return;
+  }
+
+  groundMat.vertexColors = false;
+  skyMat.vertexColors = false;
   const patternMap = makeBackgroundPatternTexture(backgroundPatternEl.value);
   // Keep the floor and the curved studio wall as one continuous backdrop. A
   // pattern selected for the floor should not leave the wall in the old color.
@@ -471,8 +583,12 @@ function frameModel(object) {
   ground.visible = true;
   // local +Z on `ground` maps to world +Y (up) after its -90° X rotation — nudges the
   // shadow catcher just off the base plane, scaled to model size to dodge z-fighting
-  // whether the model is tiny or huge.
-  shadowCatcher.position.z = Math.max(modelMaxDim * 0.001, 0.02);
+  // whether the model is tiny or huge. Kept generous (not a paper-thin epsilon) since
+  // `polygonOffset` alone wasn't reliable enough at typical camera distances.
+  shadowCatcher.position.z = Math.max(modelMaxDim * 0.01, 0.5);
+  // the gradient background's falloff radius is scaled to modelMaxDim — rescale it
+  // for the newly-loaded model's size if the gradient pattern is currently active
+  if (backgroundPatternEl.value === 'gradient') applyGradientBackground();
 }
 
 function isNestedPart(part) {
@@ -796,6 +912,35 @@ function computeCircleLayout(parts, center, clearRadius) {
   });
 }
 
+// A tidy "parts inventory" look — several concentric rings hugging close around the
+// model's own footprint (like an official set's box-contents graphic), instead of
+// circle layout's single ring that gets pushed further out the more parts there are.
+// Each ring is filled based on its own circumference vs. a target spacing, so a
+// big part count adds more/bigger rings rather than stretching one ring thin and
+// far away.
+function computeNeatRingLayout(parts, center, clearRadius) {
+  const n = parts.length;
+  const baseY = ground.position.y;
+  const targetArcSpacing = modelMaxDim * 0.22;
+  const baseRadius = clearRadius + modelMaxDim * 0.1;
+  const ringStep = modelMaxDim * 0.16;
+
+  const positions = [];
+  let ringIndex = 0;
+  while (positions.length < n) {
+    const radius = baseRadius + ringIndex * ringStep;
+    const circumference = 2 * Math.PI * radius;
+    const countThisRing = Math.max(1, Math.min(n - positions.length, Math.floor(circumference / targetArcSpacing)));
+    for (let i = 0; i < countThisRing; i++) {
+      const angle = (i / countThisRing) * Math.PI * 2;
+      positions.push(new THREE.Vector3(center.x + Math.cos(angle) * radius, baseY, center.z + Math.sin(angle) * radius));
+    }
+    ringIndex++;
+  }
+
+  return parts.map((part, i) => ({ pos: positions[i], quat: new THREE.Quaternion() }));
+}
+
 // Each part drops straight down from directly above its own final resting spot,
 // instead of scattering outward — paired with the "rain" build style's bottom-to-top
 // ordering (sortByHeight), so nothing ever falls through where a lower part hasn't
@@ -811,7 +956,13 @@ function computeRainLayout(parts, center, clearRadius) {
   });
 }
 
-const LAYOUT_FNS = { grid: computeGridLayout, circle: computeCircleLayout, random: computeRandomLayout, rain: computeRainLayout };
+const LAYOUT_FNS = {
+  grid: computeGridLayout,
+  circle: computeCircleLayout,
+  random: computeRandomLayout,
+  rain: computeRainLayout,
+  neat: computeNeatRingLayout,
+};
 
 function resolveLayoutOverlaps(parts, layout, iterations = 8) {
   const radii = parts.map((part) => {
@@ -868,6 +1019,7 @@ function sortByHeight(parts) {
 
 function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
+  stopMusic(); // a fresh prepare is a fresh take — don't let a previous run's track keep playing under it
   root.updateMatrixWorld(true);
   const targetParts = parts || collectParts(root);
   currentAssemblyScope = parts;
@@ -876,6 +1028,24 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     explodeParts = [];
     assemblyPhase = 'idle';
     return;
+  }
+
+  // Auto target duration: rescale pacing to fit a requested total runtime instead of
+  // the fixed per-piece slider — essential for big official sets, where even the
+  // fastest manual pieceSpeed produces a multi-minute video, impractical for
+  // short-form content. Bypasses the slider element entirely (its own min/max would
+  // silently clamp a computed value meant for hundreds of parts) and instead mutates
+  // the same perPartDuration/sequentialOverlap the slider itself would otherwise
+  // drive, preserving whichever overlap RATIO is currently active so the chosen
+  // build style's "feel" carries through, just rescaled to hit the target duration.
+  if (autoTargetDurationEl.checked) {
+    const targetSeconds = Math.max(1, parseFloat(targetDurationSecondsEl.value) || 30);
+    const overlapRatio = perPartDuration > 0 ? THREE.MathUtils.clamp(sequentialOverlap / perPartDuration, 0, 0.9) : 0.2;
+    const n = targetParts.length;
+    const denom = n - (n - 1) * overlapRatio;
+    perPartDuration = Math.max(0.03, targetSeconds / Math.max(denom, 1));
+    sequentialOverlap = perPartDuration * overlapRatio;
+    targetDurationReadoutEl.textContent = `≈${perPartDuration.toFixed(3)} detik/keping untuk ${n} bagian dalam ${targetSeconds} detik`;
   }
 
   const center = new THREE.Vector3();
@@ -912,6 +1082,20 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   const parentWorldQuat = new THREE.Quaternion();
   const parentWorldScale = new THREE.Vector3();
 
+  // "Weight": bigger parts take a bit longer to fly in than small ones instead of
+  // every part — a huge baseplate and a single 1x1 stud alike — covering the exact
+  // same distance-independent duration, which reads as physically inconsistent.
+  // Relative to the group's own MEDIAN part size (not modelMaxDim) so this scales
+  // sensibly whether the whole model is tiny or huge.
+  const partMaxDims = targetParts.map((part) => {
+    const box = getLocalBoundingBox(part);
+    if (box.isEmpty()) return modelMaxDim * 0.05;
+    const s = box.getSize(new THREE.Vector3());
+    return Math.max(s.x, s.y, s.z);
+  });
+  const sortedDims = [...partMaxDims].sort((a, b) => a - b);
+  const medianDim = sortedDims[Math.floor(sortedDims.length / 2)] || modelMaxDim * 0.05;
+
   explodeParts = targetParts.map((part, i) => {
     const { pos: scatteredWorldPos, quat: fromQuat } = layout[i];
 
@@ -935,6 +1119,11 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     const invParent = new THREE.Matrix4().copy(part.parent.matrixWorld).invert();
     const scatteredLocalPos = scatteredWorldPos.clone().applyMatrix4(invParent);
 
+    // clamped so an extreme outlier (e.g. a giant single baseplate) can't dominate
+    // the choreography or make the timing feel erratic rather than just "weighted"
+    const sizeRatio = partMaxDims[i] / medianDim;
+    const durationScale = THREE.MathUtils.clamp(Math.pow(sizeRatio, 0.35), 0.75, 1.6);
+
     return {
       part,
       fromPos: scatteredLocalPos,
@@ -943,8 +1132,17 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       delay: 0,
       landed: false,
+      durationScale,
     };
   });
+
+  // Re-cover the shadow frustum for the SCATTERED extent, not just the assembled
+  // model — a many-part circular/grid scatter can spread well beyond modelMaxDim,
+  // and parts outside the frustum built for the assembled footprint alone showed up
+  // as a faint dashed line of shadow-clipping artifacts roughly along the scatter ring.
+  const scatterFootprint = combinedBox.getSize(new THREE.Vector3());
+  updateLightForModelScale(Math.max(scatterFootprint.x, scatterFootprint.z, modelMaxDim));
+  renderer.shadowMap.needsUpdate = true;
 
   const entryByPart = new Map(explodeParts.map((e) => [e.part, e]));
   const orderFn = activePreset && activePreset.orderBy === 'height' ? sortByHeight : sortByBuildStep;
@@ -982,7 +1180,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
 // direction while its target and position translate toward each active part.
 function refreshFollowParams() {
   if (!explodeParts.length) return;
-  let smallestPartDim = Infinity;
+  const partDims = [];
   const worldPos = new THREE.Vector3();
   followCenterWorld.set(0, 0, 0);
   explodeParts.forEach((e) => {
@@ -991,10 +1189,20 @@ function refreshFollowParams() {
     const box = getLocalBoundingBox(e.part);
     if (!box.isEmpty()) {
       const s = box.getSize(new THREE.Vector3());
-      smallestPartDim = Math.min(smallestPartDim, Math.max(s.x, s.y, s.z));
+      partDims.push(Math.max(s.x, s.y, s.z));
     }
   });
   followCenterWorld.divideScalar(explodeParts.length);
+  // 25th-percentile, not the true smallest — a single tiny outlier part (a 1x1 clip,
+  // say) shouldn't drag the whole follow-cam's distance/near-plane calibration down
+  // with it. Deliberately NOT the median: for a model mixing small clips/plates with
+  // large panels (e.g. a spread-out multi-sub-build set), the median can run 2x+
+  // higher than the smallest, which inflates this term enough to cancel out — or
+  // even reverse — the separate fix that reduced modelMaxDim's weight below, making
+  // the "tighter framing" fix net WIDER instead for exactly the models it targeted.
+  partDims.sort((a, b) => a - b);
+  const typicalDimIndex = Math.floor(partDims.length * 0.25);
+  const medianPartDim = partDims.length ? partDims[typicalDimIndex] : NaN;
   // Preserve the current camera side for the complete follow sequence.
   followViewDir.copy(camera.position).sub(followCenterWorld);
   if (followViewDir.lengthSq() < 1e-6) followViewDir.set(1, 0.7, 1);
@@ -1005,9 +1213,22 @@ function refreshFollowParams() {
   }
   followViewDir.normalize();
 
-  const typicalPartDim = Number.isFinite(smallestPartDim) ? smallestPartDim : modelMaxDim * 0.05;
+  const typicalPartDim = Number.isFinite(medianPartDim) ? medianPartDim : modelMaxDim * 0.05;
   followNear = Math.max(0.01, typicalPartDim * 0.05);
-  followCloseDistance = Math.max(modelMaxDim * 0.6, typicalPartDim * 12) * parseFloat(followZoomEl.value);
+  // Was `Math.max(modelMaxDim * 0.6, typicalPartDim * 12)` — for a model with
+  // sub-builds spread far apart (e.g. separate vehicle + stand + minifigs), the
+  // whole-model span dominated and forced a wide shot even while just one small
+  // local cluster was being worked on. Switched to `clamp` with an explicit CEILING
+  // (not just a lower floor) so the part-size term can never blow past a fraction of
+  // modelMaxDim either — a floor-only fix still let a heterogeneous part-size
+  // distribution (e.g. a model mixing tiny clips with large panels) inflate the
+  // part-based term past what the OLD formula produced, making it accidentally
+  // WIDER instead of tighter for exactly the spread-out models this targets.
+  followCloseDistance = THREE.MathUtils.clamp(
+    typicalPartDim * 12,
+    modelMaxDim * 0.15,
+    modelMaxDim * 0.35
+  ) * parseFloat(followZoomEl.value);
   followSmoothedInit = false;
 }
 
@@ -1027,6 +1248,9 @@ function playAssembly() {
   if (cameraFollowEl.checked) {
     refreshFollowParams();
   }
+  // only start a fresh track if one isn't already going — resuming from pause should
+  // pick the music back up mid-stream, not restart it from the beginning
+  if (!musicSourceNode) startMusic();
   assemblyPhase = 'playing';
   updatePlayPauseButton();
 }
@@ -1047,6 +1271,7 @@ function stopAssembly() {
     e.landed = false;
   });
   renderer.shadowMap.needsUpdate = true; // parts snapped back — refresh, same reason as above
+  stopMusic();
   assemblyPhase = 'ready';
   updatePlayPauseButton();
   setStatus('Dihentikan. Tekan "Mulai rakit" untuk merakit lagi.', 'ready');
@@ -1063,6 +1288,12 @@ function updatePlayPauseButton() {
 let audioDestination = null;
 let monitorGain = null;
 let recordingGain = null;
+// Background music is a continuous ambient bed, not a discrete event tied to a
+// specific landed frame — unlike snap/completion sounds it doesn't need the
+// recording-latency-compensating delay queue, so it connects straight to both
+// outputs like the simpler pre-latency-fix sound routing used to.
+let musicGain = null;
+let musicSourceNode = null;
 // Events found while stepping a recording frame are held until AFTER that frame is
 // rendered and submitted. This stops Web Audio entering the muxer before the pose.
 const recordingAudioQueue = [];
@@ -1079,6 +1310,10 @@ function getAudioContext() {
     monitorGain.connect(audioCtx.destination);
     recordingGain = audioCtx.createGain();
     recordingGain.connect(audioDestination);
+    musicGain = audioCtx.createGain();
+    musicGain.gain.value = parseFloat(musicVolumeEl.value);
+    musicGain.connect(audioCtx.destination);
+    musicGain.connect(audioDestination);
   }
   return audioCtx;
 }
@@ -1086,6 +1321,37 @@ function getAudioContext() {
 function ensureAudioUnlocked() {
   const ctx = getAudioContext();
   if (ctx.state === 'suspended') ctx.resume();
+}
+
+// --- Background music: optional, off by default ("Tidak ada musik"). No bundled
+// tracks ship yet (unlike the pop/completion sound effects) — add entries to
+// BUILTIN_SOUNDS-style fetches here once royalty-cleared tracks are available; for
+// now the only way in is the upload button, same session-only pattern as custom SFX.
+function stopMusic() {
+  if (musicSourceNode) {
+    try {
+      musicSourceNode.stop();
+    } catch {
+      // already stopped — AudioBufferSourceNode throws if stop() is called twice
+    }
+    musicSourceNode.disconnect();
+    musicSourceNode = null;
+  }
+}
+
+function startMusic() {
+  stopMusic();
+  if (musicChoiceEl.value === 'none') return;
+  const buffer = customSounds.get(musicChoiceEl.value);
+  if (!buffer) return;
+  const ctx = getAudioContext();
+  if (ctx.state === 'suspended') return; // not unlocked by a user gesture yet
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true; // keeps playing under builds longer than the track itself
+  source.connect(musicGain);
+  source.start(ctx.currentTime);
+  musicSourceNode = source;
 }
 
 // Bundled sound files shipped with the app (audio/) — decoded once at startup into
@@ -1980,6 +2246,46 @@ soundUploadEl.addEventListener('change', (e) => {
   reader.readAsArrayBuffer(file);
 });
 
+musicVolumeEl.addEventListener('input', () => {
+  if (musicGain) musicGain.gain.value = parseFloat(musicVolumeEl.value);
+});
+
+musicChoiceEl.addEventListener('change', () => {
+  // switch tracks live instead of waiting for the next play — picking a different
+  // song mid-build shouldn't require stopping and restarting the whole assembly
+  if (assemblyPhase === 'playing') startMusic();
+});
+
+musicUploadBtn.addEventListener('click', () => musicUploadEl.click());
+musicUploadEl.addEventListener('change', (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  setStatus(`Memuat musik ${file.name}...`, 'loading');
+  const reader = new FileReader();
+  reader.onload = () => {
+    getAudioContext()
+      .decodeAudioData(reader.result)
+      .then((buffer) => {
+        const optionValue = `custom-${Date.now()}`;
+        customSounds.set(optionValue, buffer);
+        const label = file.name.replace(/\.[^.]+$/, '');
+        const opt = document.createElement('option');
+        opt.value = optionValue;
+        opt.textContent = label;
+        musicChoiceEl.appendChild(opt);
+        musicChoiceEl.value = optionValue;
+        musicChoiceEl.dispatchEvent(new Event('change', { bubbles: true }));
+        setStatus(`Musik "${file.name}" siap dipakai.`, 'ready');
+      })
+      .catch((err) => {
+        console.error(err);
+        setStatus('Gagal memuat file musik ini.', 'error');
+      });
+  };
+  reader.onerror = () => setStatus('Gagal membaca file musik.', 'error');
+  reader.readAsArrayBuffer(file);
+});
+
 document.querySelectorAll('.tabBtn').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tabBtn').forEach((b) => b.classList.remove('active'));
@@ -2093,6 +2399,11 @@ backgroundColorPickerEl.addEventListener('input', () => {
   groundMat.color.set(hex);
 });
 backgroundPatternEl.addEventListener('change', updateBackgroundPattern);
+[gradientColorCenterEl, gradientColorEdgeEl].forEach((el) => {
+  el.addEventListener('input', () => {
+    if (backgroundPatternEl.value === 'gradient') updateBackgroundPattern();
+  });
+});
 updateBackgroundPattern();
 
 pieceSpeedEl.addEventListener('input', () => {
@@ -2115,6 +2426,19 @@ followZoomEl.addEventListener('input', () => {
   // mid-assembly visibly did nothing, since followCloseDistance was never re-read
   // from the slider while already playing
   if (cameraFollowEl.checked) refreshFollowParams();
+});
+
+const TARGET_DURATION_DEFAULT_HINT = targetDurationReadoutEl.textContent;
+autoTargetDurationEl.addEventListener('change', () => {
+  // the slider no longer reflects actual pacing while auto mode computes its own —
+  // disabling it (rather than leaving it silently ignored) avoids the confusing
+  // "I moved it but nothing changed" experience
+  pieceSpeedEl.disabled = autoTargetDurationEl.checked;
+  if (!autoTargetDurationEl.checked) {
+    targetDurationReadoutEl.textContent = TARGET_DURATION_DEFAULT_HINT;
+  } else if (model) {
+    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  }
 });
 
 cameraFollowModeEl.addEventListener('change', () => {
@@ -2233,7 +2557,7 @@ function loadSettings() {
     // skip restoring a selection that would now point at nothing. Upload option values
     // are always the `custom-<timestamp>` pattern set in the upload handler below.
     if (
-      (el.id === 'soundChoice' || el.id === 'completionSoundChoice') &&
+      (el.id === 'soundChoice' || el.id === 'completionSoundChoice' || el.id === 'musicChoice') &&
       typeof data[el.id] === 'string' &&
       data[el.id].startsWith('custom-')
     ) {
@@ -2266,6 +2590,11 @@ window.__debug = {
   get explodeParts() { return explodeParts; },
   get explodeState() { return explodeState; },
   get modelMaxDim() { return modelMaxDim; },
+  get perPartDuration() { return perPartDuration; },
+  get sequentialOverlap() { return sequentialOverlap; },
+  get musicSourceNode() { return musicSourceNode; },
+  get musicGain() { return musicGain; },
+  get pendingImport() { return pendingImport; },
 };
 
 // --- Render loop ---
@@ -2385,19 +2714,21 @@ function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
   const activeBuildPreset = BUILD_STYLE_PRESETS[buildStyleEl.value];
   const spinInTransit = !!(activeBuildPreset && activeBuildPreset.spinInTransit);
+  const easeFn = EASING_FNS[(activeBuildPreset && activeBuildPreset.easing) || 'smoothstep'] || easeAssembly;
 
   if (assemblyPhase === 'playing') {
     explodeState.elapsed += dt;
     let allDone = true;
     explodeParts.forEach((e) => {
-      const t = THREE.MathUtils.clamp((explodeState.elapsed - e.delay) / perPartDuration, 0, 1);
+      const partDuration = perPartDuration * (e.durationScale || 1);
+      const t = THREE.MathUtils.clamp((explodeState.elapsed - e.delay) / partDuration, 0, 1);
       if (t < 1) allDone = false;
       if (t >= 1 && !e.landed) {
         e.landed = true;
         e.landTime = explodeState.elapsed;
         playSnapSound();
       }
-      const eased = easeAssembly(t);
+      const eased = easeFn(t);
       e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, eased);
       if (spinInTransit && t < 1) {
@@ -2437,9 +2768,15 @@ function stepSimulation(dt, isRecordingStep) {
           );
         }
 
+        let justInitializedFollow = false;
         if (!followSmoothedInit) {
-          followSmoothed.copy(controls.target);
+          // Start already framed on the first active part instead of the stale
+          // pre-play `controls.target` (often the wide auto-fit establishing shot) —
+          // otherwise several parts install and land before the multi-second lerp
+          // below actually catches up, and they go by essentially unseen up close.
+          followSmoothed.copy(followFocusTarget);
           followSmoothedInit = true;
+          justInitializedFollow = true;
         } else {
           // Cap travel in world units per second. Exponential lerp alone moves faster
           // for a larger jump, which is exactly why distant part switches felt tricky.
@@ -2467,9 +2804,14 @@ function stepSimulation(dt, isRecordingStep) {
         // nothing, since the camera was always still mid-transition, never settled.
         // Frame-rate-independent damping keeps recordings and live preview equally
         // smooth. The target leads gently; the camera then settles behind it.
-        const followLerp = 1 - Math.exp(-dt * (isSoftFollow ? 2.2 : 3.2) * responsiveness);
-        controls.target.lerp(followSmoothed, followLerp);
-        camera.position.lerp(desiredCamPos, followLerp);
+        if (justInitializedFollow) {
+          controls.target.copy(followSmoothed);
+          camera.position.copy(desiredCamPos);
+        } else {
+          const followLerp = 1 - Math.exp(-dt * (isSoftFollow ? 2.2 : 3.2) * responsiveness);
+          controls.target.lerp(followSmoothed, followLerp);
+          camera.position.lerp(desiredCamPos, followLerp);
+        }
 
         camera.near = followNear;
         camera.updateProjectionMatrix();

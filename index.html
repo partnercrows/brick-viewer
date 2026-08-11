@@ -205,9 +205,16 @@
             <option value="circle" selected>Melingkar</option>
             <option value="grid">Baris rapi</option>
             <option value="random">Acak</option>
+            <option value="neat">Rapi dekat model</option>
           </select>
         </div>
         <label class="row">Kecepatan rakit/keping <input id="pieceSpeed" type="range" min="0.2" max="1.5" step="0.05" value="0.6" /></label>
+        <label class="row">Durasi target otomatis <input id="autoTargetDuration" type="checkbox" /></label>
+        <div class="field-row">
+          <span>Target durasi (detik)</span>
+          <input id="targetDurationSeconds" type="number" min="5" max="600" step="1" value="30" style="width:70px;" />
+        </div>
+        <div class="hint" id="targetDurationReadout">Aktifkan untuk model besar supaya videonya pas di durasi target — kecepatan per-keping dihitung otomatis dan menggantikan slider di atas selama aktif</div>
         <label class="row">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
         <label class="row">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
         <label class="row">Kamera ikuti part yang dipasang (Cinematic Camera) <input id="cameraFollow" type="checkbox" checked /></label>
@@ -348,9 +355,14 @@
             <option value="wood">Papan kayu</option>
             <option value="sand">Pasir</option>
             <option value="checker">Kotak-kotak</option>
+            <option value="gradient">Gradasi</option>
           </select>
         </div>
         <div class="hint">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
+        <div id="gradientColorsRow" style="display:none;">
+          <label class="row">Warna tengah (terang) <input id="gradientColorCenter" type="color" value="#ffffff" /></label>
+          <label class="row">Warna pinggir (gelap) <input id="gradientColorEdge" type="color" value="#6a3fd6" /></label>
+        </div>
       </div>
 
       <div class="tabPanel" data-tabpanel="suara" hidden>
@@ -377,6 +389,18 @@
         <input id="soundUpload" type="file" accept="audio/*" style="display:none" />
         <button id="soundUploadBtn" class="btn-secondary">Unggah suara (mp3/wav)...</button>
         <div class="hint">Suara yang diunggah cuma tersimpan selama sesi ini (hilang kalau halaman di-refresh), dan tersedia untuk kedua pilihan di atas</div>
+
+        <div class="hint" style="margin-top:14px;">Musik latar</div>
+        <div class="field-row">
+          <span>Pilih musik</span>
+          <select id="musicChoice" style="width:auto;">
+            <option value="none" selected>Tidak ada musik</option>
+          </select>
+        </div>
+        <label class="row">Volume musik <input id="musicVolume" type="range" min="0" max="1" step="0.05" value="0.5" /></label>
+        <input id="musicUpload" type="file" accept="audio/*" style="display:none" />
+        <button id="musicUploadBtn" class="btn-secondary">Unggah musik (mp3)...</button>
+        <div class="hint">Musik otomatis diulang mengikuti durasi rakit dan ikut masuk ke hasil rekaman. Unggahan hanya tersimpan selama sesi ini.</div>
       </div>
 
       <div class="tabPanel" data-tabpanel="rekam" hidden>
