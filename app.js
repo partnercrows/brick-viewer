@@ -143,6 +143,7 @@ const confirmImportBtn = document.getElementById('confirmImport');
 const cancelImportBtn = document.getElementById('cancelImport');
 const panelEl = document.getElementById('panel');
 const collapseToggleEl = document.getElementById('collapseToggle');
+const panelTransparencyEl = document.getElementById('panelTransparency');
 
 const SKY_RADIUS = 12000;
 
@@ -2627,6 +2628,13 @@ collapseToggleEl.addEventListener('click', (e) => {
   e.stopPropagation();
   panelEl.classList.toggle('collapsed');
   collapseToggleEl.textContent = panelEl.classList.contains('collapsed') ? '+' : '−';
+});
+
+// Lets the panel go much more see-through than the fixed 0.72 default — mainly for
+// mobile, where the panel takes up a much bigger share of a small screen, so a
+// setting change shouldn't fully block the view of the model behind it.
+panelTransparencyEl.addEventListener('input', () => {
+  panelEl.style.setProperty('--panel-bg-alpha', panelTransparencyEl.value);
 });
 
 renderer.domElement.addEventListener('pointerdown', (e) => {
