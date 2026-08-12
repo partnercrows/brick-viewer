@@ -63,6 +63,7 @@ const statusPillEl = document.getElementById('statusPill');
 const dropEl = document.getElementById('drop');
 const fileInput = document.getElementById('fileInput');
 const builtinModelSelectEl = document.getElementById('builtinModelSelect');
+const builtinModelDatalistEl = document.getElementById('builtinModelDatalist');
 const autoRotateEl = document.getElementById('autoRotate');
 const speedEl = document.getElementById('speed');
 const cameraFollowEl = document.getElementById('cameraFollow');
@@ -181,7 +182,11 @@ const renderer = new THREE.WebGLRenderer({
   // to reduce near-camera precision for exactly this kind of small, close, coincident
   // geometry, especially with this scene's very large camera.far. Not worth the trade.
 });
-renderer.setPixelRatio(window.devicePixelRatio);
+// Capped, not raw devicePixelRatio — many phones report 3 (or more), which renders
+// 9x the actual pixels for a barely-perceptible sharpness gain over 2x, at real cost
+// to frame rate on a mobile GPU. 2 stays visually sharp while protecting performance.
+const MAX_PIXEL_RATIO = 2;
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.shadowMap.enabled = true;
 // VSM filters the moving shadow continuously instead of switching between a small
@@ -229,6 +234,55 @@ renderer.domElement.addEventListener(
     );
   },
   { passive: false }
+);
+
+// Touch pinch-to-zoom — `controls.enableZoom = false` above also silently disabled
+// OrbitControls' own built-in two-finger pinch handling (it's the same flag for
+// both mouse-wheel and touch-pinch dolly), so mobile lost zoom entirely until this
+// was added. Runs independently alongside OrbitControls' own two-finger PAN
+// handling (untouched, still enabled) — one watches the pair's average position
+// (pan), this one watches the pair's separation distance (zoom), so both can react
+// to the same two-finger gesture without conflicting.
+let touchPinchLastDistance = null;
+function getTouchPinchDistance(touches) {
+  return Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+}
+renderer.domElement.addEventListener(
+  'touchstart',
+  (e) => {
+    if (e.touches.length === 2) touchPinchLastDistance = getTouchPinchDistance(e.touches);
+  },
+  { passive: true }
+);
+renderer.domElement.addEventListener(
+  'touchmove',
+  (e) => {
+    if (e.touches.length !== 2) return;
+    e.preventDefault(); // stop the browser's own native page-pinch-zoom from also firing
+    const dist = getTouchPinchDistance(e.touches);
+    if (touchPinchLastDistance === null) {
+      touchPinchLastDistance = dist;
+      return;
+    }
+    const currentDistance = camera.position.distanceTo(controls.target);
+    if (targetZoomDistance === null) targetZoomDistance = currentDistance;
+    // fingers spreading apart (dist growing) = zoom in = shrink distance
+    const zoomScale = touchPinchLastDistance / dist;
+    targetZoomDistance = THREE.MathUtils.clamp(
+      targetZoomDistance * zoomScale,
+      controls.minDistance,
+      controls.maxDistance
+    );
+    touchPinchLastDistance = dist;
+  },
+  { passive: false }
+);
+renderer.domElement.addEventListener(
+  'touchend',
+  (e) => {
+    if (e.touches.length < 2) touchPinchLastDistance = null;
+  },
+  { passive: true }
 );
 
 function applySmoothedZoom() {
@@ -1940,16 +1994,25 @@ function handleFile(file) {
 
 // --- Built-in model library (bundled .mpd/.ldr files under models/, fetched from
 // gkjohnson/ldraw-parts-library's own "models" folder — real, complete LEGO sets,
-// distinct from that repo's much larger part-shape library used for rendering) ---
+// distinct from that repo's much larger part-shape library used for rendering).
+// A plain <select> only jumps to the first option starting with the last-typed
+// letter, not a real filter-as-you-type search — used a text input + <datalist>
+// instead, which gives native substring search in every modern browser. The
+// datalist's own `value` is the human-readable display name (what's actually typed/
+// matched), so this map recovers the real filename to fetch once one is chosen.
+// 103 entries is trivially small for either approach — no pagination needed at
+// this or even a much larger scale.
+const builtinModelNameToFile = new Map();
 function populateBuiltinModelSelect() {
   fetch('models/manifest.json')
     .then((res) => res.json())
     .then((files) => {
       files.forEach((filename) => {
+        const label = displayModelName(filename);
+        builtinModelNameToFile.set(label, filename);
         const opt = document.createElement('option');
-        opt.value = filename;
-        opt.textContent = displayModelName(filename);
-        builtinModelSelectEl.appendChild(opt);
+        opt.value = label;
+        builtinModelDatalistEl.appendChild(opt);
       });
     })
     .catch((err) => console.warn('Gagal memuat daftar model bawaan:', err));
@@ -1982,8 +2045,20 @@ function loadBuiltinModel(filename) {
     });
 }
 
-builtinModelSelectEl.addEventListener('change', () => {
-  loadBuiltinModel(builtinModelSelectEl.value);
+// `input` (not `change`) — fires immediately and consistently across browsers the
+// instant a datalist suggestion is clicked, whereas `change`'s exact firing
+// conditions for <input list> are inconsistent enough that picking a SECOND
+// suggestion after an already-matching value sometimes silently failed to fire it
+// at all. Checked on every keystroke, but only acts on an exact match, so normal
+// typing is a harmless no-op until it lands on a real entry. Clearing the field
+// right after a pick guarantees the next interaction always starts from a known,
+// empty, definitely-not-stuck state.
+builtinModelSelectEl.addEventListener('input', () => {
+  const filename = builtinModelNameToFile.get(builtinModelSelectEl.value);
+  if (!filename) return;
+  loadBuiltinModel(filename);
+  builtinModelSelectEl.value = '';
+  builtinModelSelectEl.blur();
 });
 
 // --- Aspect ratio / recording canvas sizing ---
@@ -2008,7 +2083,7 @@ function layoutCanvasFrame() {
 function applyAspectPreset(key) {
   currentAspectKey = key;
   if (key === 'window') {
-    renderer.setPixelRatio(window.devicePixelRatio);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, MAX_PIXEL_RATIO));
     renderer.setSize(window.innerWidth, window.innerHeight);
     camera.aspect = window.innerWidth / window.innerHeight;
   } else {
@@ -2623,6 +2698,12 @@ function loadSettings() {
     // a reload would select an empty watermark source, so keep the HTML default text
     // mode until the user uploads a new logo for this session.
     if (el.id === 'watermarkType' && data[el.id] === 'logo') return;
+    // an action/lookup field, not a real preference — restoring old search text here
+    // has no benefit (the actual last-loaded model already restores separately via
+    // restoreLastModel), and could race the still-loading manifest fetch on a fast
+    // reload, wrongly reporting "model tidak ditemukan" for a value that's simply
+    // not in builtinModelNameToFile yet
+    if (el.id === 'builtinModelSelect') return;
     // a previously-uploaded custom sound doesn't survive a reload (no audio data is
     // persisted, unlike the bundled built-in sounds which are refetched every load) —
     // skip restoring a selection that would now point at nothing. Upload option values

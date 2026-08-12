@@ -2,6 +2,11 @@
 <html lang="id">
 <head>
   <meta charset="UTF-8" />
+  <!-- Without this, mobile browsers render at a fake "desktop" width and scale the
+       whole page down — wrong touch-coordinate mapping, blurry UI, incorrect canvas
+       resolution. user-scalable=no/maximum-scale=1 stop the browser's own native
+       page pinch-zoom from fighting with the app's own in-canvas pinch-to-zoom. -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Brick Viewer</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -15,7 +20,7 @@
       background: #0f1115;
     }
     #canvasFrame { position: relative; }
-    #canvasFrame canvas { display: block; width: 100%; height: 100%; }
+    #canvasFrame canvas { display: block; width: 100%; height: 100%; touch-action: none; }
 
     #panel {
       position: fixed; top: 12px; left: 12px; z-index: 10;
@@ -188,11 +193,10 @@
         <input id="fileInput" type="file" accept=".ldr,.mpd,.dat,.l3b" style="display:none" />
         <div class="field-row" style="margin-top:12px;">
           <span>Model bawaan</span>
-          <select id="builtinModelSelect" style="width:auto;">
-            <option value="" selected>Pilih model...</option>
-          </select>
+          <input id="builtinModelSelect" type="text" list="builtinModelDatalist" placeholder="Ketik untuk cari..." autocomplete="off" style="flex:1;" />
+          <datalist id="builtinModelDatalist"></datalist>
         </div>
-        <div class="hint">Kumpulan model set LEGO resmi dari LDraw parts library, tinggal pilih tanpa perlu unggah file sendiri.</div>
+        <div class="hint">Kumpulan model set LEGO resmi dari LDraw parts library (103 model) — ketik untuk cari, tinggal pilih tanpa perlu unggah file sendiri.</div>
       </div>
 
       <div class="tabPanel" data-tabpanel="rakit" hidden>
