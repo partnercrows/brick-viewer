@@ -62,6 +62,7 @@ const BUILD_STYLE_PRESETS = {
 const statusPillEl = document.getElementById('statusPill');
 const dropEl = document.getElementById('drop');
 const fileInput = document.getElementById('fileInput');
+const builtinModelSelectEl = document.getElementById('builtinModelSelect');
 const autoRotateEl = document.getElementById('autoRotate');
 const speedEl = document.getElementById('speed');
 const cameraFollowEl = document.getElementById('cameraFollow');
@@ -153,7 +154,17 @@ const scene = new THREE.Scene();
 // looking like two different "wall vs sky" colors. Routing the backdrop through the
 // same MeshBasicMaterial + toneMapped pipeline makes it match the floor seamlessly.
 const skyMat = new THREE.MeshBasicMaterial({ color: STUDIO_COLOR, side: THREE.BackSide, toneMapped: true });
+// Ground and sky sit at nearly the same depth precisely where they visually meet (the
+// horizon), which is exactly the kind of case a finite-precision depth buffer can't
+// perfectly resolve — no amount of subdivision/offset tuning fully eliminated the
+// resulting hairline/dashed seam some users kept hitting at particular angles.
+// Removing the competition entirely (standard skybox technique) instead of trying to
+// win it more precisely: the sky never writes depth and always renders first, so
+// ground (and everything else) simply paints over it — there is no longer any pixel
+// where the two are compared against each other in the depth buffer at all.
+skyMat.depthWrite = false;
 const skySphere = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, 32, 16), skyMat);
+skySphere.renderOrder = -1000;
 scene.add(skySphere);
 
 const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 5000);
@@ -1927,6 +1938,54 @@ function handleFile(file) {
   reader.readAsText(file);
 }
 
+// --- Built-in model library (bundled .mpd/.ldr files under models/, fetched from
+// gkjohnson/ldraw-parts-library's own "models" folder — real, complete LEGO sets,
+// distinct from that repo's much larger part-shape library used for rendering) ---
+function populateBuiltinModelSelect() {
+  fetch('models/manifest.json')
+    .then((res) => res.json())
+    .then((files) => {
+      files.forEach((filename) => {
+        const opt = document.createElement('option');
+        opt.value = filename;
+        opt.textContent = displayModelName(filename);
+        builtinModelSelectEl.appendChild(opt);
+      });
+    })
+    .catch((err) => console.warn('Gagal memuat daftar model bawaan:', err));
+}
+populateBuiltinModelSelect();
+
+function loadBuiltinModel(filename) {
+  if (!filename) return;
+  setStatus(`Memuat ${filename}...`, 'loading');
+  const recordingBaseName = filename.replace(/\.(ldr|mpd|dat|l3b)$/i, '') || 'brick-model';
+  fetch(`models/${encodeURIComponent(filename)}`)
+    .then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.text();
+    })
+    .then((text) => {
+      const analysis = analyzeMultiModel(text);
+      if (analysis.rootNames.length > 1) {
+        setStatus(`Ditemukan ${analysis.rootNames.length} model dalam file ini.`, 'loading');
+        showModelChooser(analysis, (chosenName) => {
+          loadLDrawText(buildReorderedText(analysis, chosenName), displayModelName(chosenName), recordingBaseName);
+        });
+      } else {
+        loadLDrawText(text, displayModelName(filename), recordingBaseName);
+      }
+    })
+    .catch((err) => {
+      console.error(err);
+      setStatus('Gagal memuat model bawaan ini.', 'error');
+    });
+}
+
+builtinModelSelectEl.addEventListener('change', () => {
+  loadBuiltinModel(builtinModelSelectEl.value);
+});
+
 // --- Aspect ratio / recording canvas sizing ---
 function layoutCanvasFrame() {
   if (currentAspectKey === 'window') {
@@ -2086,7 +2145,17 @@ function startRecording() {
   recordToggleBtn.textContent = 'Berhenti rekam';
   setStatus('Merekam...', 'recording');
 
-  if (autoAssembleOnRecordEl.checked) triggerConfiguredAssembly();
+  // Recording should never sit on a static frame while the user has to separately
+  // click "Mulai rakit" — that gap is exactly what showed up as dead/idle time at
+  // the start of a recorded video. Unconditional (not gated by
+  // autoAssembleOnRecordEl, which now only controls the OTHER direction: whether
+  // pressing play also starts a recording) — there's no case where leaving the
+  // model motionless at the start of a take is actually wanted.
+  if (assemblyPhase === 'paused') {
+    playAssembly(); // resume in place, don't discard progress with a fresh rescatter
+  } else if (assemblyPhase !== 'playing') {
+    triggerConfiguredAssembly();
+  }
 }
 
 function stopRecording() {
@@ -2148,8 +2217,10 @@ playPauseBtn.addEventListener('click', () => {
     pauseAssembly();
     setStatus('Dijeda.', 'ready');
   } else if (autoAssembleOnRecordEl.checked && (!mediaRecorder || mediaRecorder.state === 'inactive')) {
-    // linked behavior: pressing play while this option is on also starts recording
-    // (mirrors the record button already auto-starting assembly when checked)
+    // opt-in only: pressing play while this is checked also starts a recording.
+    // The reverse (recording auto-starting assembly) is unconditional now, in
+    // startRecording() — always ensuring there's no dead time at the start of a
+    // take, not just when this box happens to be checked.
     startRecording();
   } else {
     if (assemblyPhase === 'idle') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });

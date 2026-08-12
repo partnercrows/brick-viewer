@@ -186,6 +186,13 @@
       <div class="tabPanel" data-tabpanel="model">
         <div id="drop">Klik atau seret file .ldr / .mpd / .l3b di sini</div>
         <input id="fileInput" type="file" accept=".ldr,.mpd,.dat,.l3b" style="display:none" />
+        <div class="field-row" style="margin-top:12px;">
+          <span>Model bawaan</span>
+          <select id="builtinModelSelect" style="width:auto;">
+            <option value="" selected>Pilih model...</option>
+          </select>
+        </div>
+        <div class="hint">Kumpulan model set LEGO resmi dari LDraw parts library, tinggal pilih tanpa perlu unggah file sendiri.</div>
       </div>
 
       <div class="tabPanel" data-tabpanel="rakit" hidden>
@@ -414,7 +421,7 @@
             <option value="1:1">1:1 Persegi</option>
           </select>
         </div>
-        <label class="row"><input id="autoAssembleOnRecord" type="checkbox" /> Otomatis mulai rakit saat rekam</label>
+        <label class="row"><input id="autoAssembleOnRecord" type="checkbox" /> Tekan "Mulai rakit" juga langsung mulai rekam</label>
         <button id="recordToggle" class="btn-primary">Mulai rekam</button>
         <div id="recordIndicator"><span class="dot"></span><span id="recordTimer">00:00</span></div>
       </div>
