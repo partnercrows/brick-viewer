@@ -24,6 +24,116 @@ const ASPECT_PRESETS = {
   '1:1': { w: 1080, h: 1080 },
 };
 
+// --- AI model generation (Gemini) ---
+// Curated whitelist of common LDraw part filenames known to resolve against
+// PARTS_LIBRARY_PATH. Kept intentionally small and mostly brick/plate/tile/slope
+// shapes so the AI has a reliable, buildable vocabulary for furniture/vehicles
+// without risking hallucinated part filenames that would silently fail to load.
+// studsX/studsZ = footprint in studs (footprint LDU = studs * 20); heightLDU = the
+// part's own height along Y. Given explicitly so the AI can compute non-overlapping
+// bounding boxes and correct stacking offsets instead of guessing from a category name.
+const AI_PART_WHITELIST = [
+  { id: '3005.dat', name: 'Brick 1x1', category: 'brick', studsX: 1, studsZ: 1, heightLDU: 24 },
+  { id: '3004.dat', name: 'Brick 1x2', category: 'brick', studsX: 1, studsZ: 2, heightLDU: 24 },
+  { id: '3622.dat', name: 'Brick 1x3', category: 'brick', studsX: 1, studsZ: 3, heightLDU: 24 },
+  { id: '3010.dat', name: 'Brick 1x4', category: 'brick', studsX: 1, studsZ: 4, heightLDU: 24 },
+  { id: '3009.dat', name: 'Brick 1x6', category: 'brick', studsX: 1, studsZ: 6, heightLDU: 24 },
+  { id: '3008.dat', name: 'Brick 1x8', category: 'brick', studsX: 1, studsZ: 8, heightLDU: 24 },
+  { id: '3003.dat', name: 'Brick 2x2', category: 'brick', studsX: 2, studsZ: 2, heightLDU: 24 },
+  { id: '3002.dat', name: 'Brick 2x3', category: 'brick', studsX: 2, studsZ: 3, heightLDU: 24 },
+  { id: '3001.dat', name: 'Brick 2x4', category: 'brick', studsX: 2, studsZ: 4, heightLDU: 24 },
+  { id: '2456.dat', name: 'Brick 2x6', category: 'brick', studsX: 2, studsZ: 6, heightLDU: 24 },
+  { id: '3007.dat', name: 'Brick 2x8', category: 'brick', studsX: 2, studsZ: 8, heightLDU: 24 },
+  { id: '3062b.dat', name: 'Brick Round 1x1', category: 'brick', studsX: 1, studsZ: 1, heightLDU: 24 },
+  { id: '3941.dat', name: 'Brick Round 2x2', category: 'brick', studsX: 2, studsZ: 2, heightLDU: 24 },
+  { id: '3024.dat', name: 'Plate 1x1', category: 'plate', studsX: 1, studsZ: 1, heightLDU: 8 },
+  { id: '3023.dat', name: 'Plate 1x2', category: 'plate', studsX: 1, studsZ: 2, heightLDU: 8 },
+  { id: '3623.dat', name: 'Plate 1x3', category: 'plate', studsX: 1, studsZ: 3, heightLDU: 8 },
+  { id: '3710.dat', name: 'Plate 1x4', category: 'plate', studsX: 1, studsZ: 4, heightLDU: 8 },
+  { id: '3666.dat', name: 'Plate 1x6', category: 'plate', studsX: 1, studsZ: 6, heightLDU: 8 },
+  { id: '3022.dat', name: 'Plate 2x2', category: 'plate', studsX: 2, studsZ: 2, heightLDU: 8 },
+  { id: '3021.dat', name: 'Plate 2x3', category: 'plate', studsX: 2, studsZ: 3, heightLDU: 8 },
+  { id: '3020.dat', name: 'Plate 2x4', category: 'plate', studsX: 2, studsZ: 4, heightLDU: 8 },
+  { id: '3031.dat', name: 'Plate 4x4', category: 'plate', studsX: 4, studsZ: 4, heightLDU: 8 },
+  { id: '4073.dat', name: 'Plate Round 1x1', category: 'plate', studsX: 1, studsZ: 1, heightLDU: 8 },
+  { id: '3070b.dat', name: 'Tile 1x1', category: 'tile', studsX: 1, studsZ: 1, heightLDU: 8 },
+  { id: '3069b.dat', name: 'Tile 1x2', category: 'tile', studsX: 1, studsZ: 2, heightLDU: 8 },
+  { id: '3068b.dat', name: 'Tile 2x2', category: 'tile', studsX: 2, studsZ: 2, heightLDU: 8 },
+  { id: '3040.dat', name: 'Slope 45 2x1', category: 'slope', studsX: 1, studsZ: 2, heightLDU: 24 },
+  { id: '3039.dat', name: 'Slope 45 2x2', category: 'slope', studsX: 2, studsZ: 2, heightLDU: 24 },
+  { id: '3037.dat', name: 'Slope 45 4x2', category: 'slope', studsX: 2, studsZ: 4, heightLDU: 24 },
+  { id: '4589.dat', name: 'Cone 1x1', category: 'other', studsX: 1, studsZ: 1, heightLDU: 24 },
+  { id: '3958.dat', name: 'Plate 6x6', category: 'plate', studsX: 6, studsZ: 6, heightLDU: 8 },
+];
+const AI_PART_ID_SET = new Set(AI_PART_WHITELIST.map((p) => p.id));
+
+// Standard LDraw palette codes, labeled in Indonesian for the AI tab's UI/prompt.
+const AI_COLOR_TABLE = [
+  { code: '0', name: 'Hitam' },
+  { code: '1', name: 'Biru' },
+  { code: '2', name: 'Hijau' },
+  { code: '4', name: 'Merah' },
+  { code: '6', name: 'Coklat' },
+  { code: '7', name: 'Abu-abu terang' },
+  { code: '8', name: 'Abu-abu tua' },
+  { code: '14', name: 'Kuning' },
+  { code: '15', name: 'Putih' },
+  { code: '25', name: 'Oranye' },
+  { code: '27', name: 'Lime' },
+  { code: '71', name: 'Abu-abu kebiruan terang' },
+  { code: '72', name: 'Abu-abu kebiruan tua' },
+  { code: '191', name: 'Oranye terang' },
+  { code: '226', name: 'Kuning terang' },
+  { code: '320', name: 'Merah tua' },
+];
+const AI_COLOR_CODE_SET = new Set(AI_COLOR_TABLE.map((c) => c.code));
+
+// Row-major 3x3 rotation matrices for the fixed rotation presets exposed to the AI,
+// so it never has to emit raw (and easily-invalid) matrix floats itself.
+const ROTATION_MATRICES = {
+  IDENTITY: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+  ROT_X_90: [1, 0, 0, 0, 0, -1, 0, 1, 0],
+  ROT_X_180: [1, 0, 0, 0, -1, 0, 0, 0, -1],
+  ROT_X_270: [1, 0, 0, 0, 0, 1, 0, -1, 0],
+  ROT_Y_90: [0, 0, 1, 0, 1, 0, -1, 0, 0],
+  ROT_Y_180: [-1, 0, 0, 0, 1, 0, 0, 0, -1],
+  ROT_Y_270: [0, 0, -1, 0, 1, 0, 1, 0, 0],
+  ROT_Z_90: [0, -1, 0, 1, 0, 0, 0, 0, 1],
+  ROT_Z_180: [-1, 0, 0, 0, -1, 0, 0, 0, 1],
+  ROT_Z_270: [0, 1, 0, -1, 0, 0, 0, 0, 1],
+};
+
+const AI_PLAN_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    modelName: { type: 'STRING', description: 'Nama singkat model yang dibangun, dalam Bahasa Indonesia.' },
+    parts: {
+      type: 'ARRAY',
+      items: {
+        type: 'OBJECT',
+        properties: {
+          partId: { type: 'STRING', enum: AI_PART_WHITELIST.map((p) => p.id) },
+          color: { type: 'STRING', enum: AI_COLOR_TABLE.map((c) => c.code) },
+          position: {
+            type: 'OBJECT',
+            properties: {
+              x: { type: 'NUMBER' },
+              y: { type: 'NUMBER' },
+              z: { type: 'NUMBER' },
+            },
+            required: ['x', 'y', 'z'],
+          },
+          rotation: { type: 'STRING', enum: Object.keys(ROTATION_MATRICES) },
+        },
+        required: ['partId', 'color', 'position', 'rotation'],
+      },
+    },
+  },
+  required: ['modelName', 'parts'],
+};
+
+const AI_POSITION_LIMIT = 2000; // LDU — defensive clamp regardless of what the model returns
+
 function easeAssembly(t) {
   return t * t * (3 - 2 * t); // smoothstep
 }
@@ -144,6 +254,16 @@ const cancelImportBtn = document.getElementById('cancelImport');
 const panelEl = document.getElementById('panel');
 const collapseToggleEl = document.getElementById('collapseToggle');
 const panelTransparencyEl = document.getElementById('panelTransparency');
+const aiProviderSelectEl = document.getElementById('aiProviderSelect');
+const aiApiKeyInputEl = document.getElementById('aiApiKeyInput');
+const aiApiKeyToggleBtn = document.getElementById('aiApiKeyToggle');
+const aiTestConnectionBtn = document.getElementById('aiTestConnectionBtn');
+const aiConnectionStatusEl = document.getElementById('aiConnectionStatus');
+const aiModelSelectEl = document.getElementById('aiModelSelect');
+const aiReloadModelsBtn = document.getElementById('aiReloadModelsBtn');
+const aiPromptEl = document.getElementById('aiPrompt');
+const aiGenerateBtn = document.getElementById('aiGenerateBtn');
+const aiGenerateStatusEl = document.getElementById('aiGenerateStatus');
 
 const SKY_RADIUS = 12000;
 
@@ -1911,6 +2031,207 @@ function cancelPendingImport() {
 confirmImportBtn.addEventListener('click', commitPendingImport);
 cancelImportBtn.addEventListener('click', cancelPendingImport);
 
+// --- AI model generation (Gemini) ---
+const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
+
+function classifyAIFetchError(err, status) {
+  if (status === 400 || status === 403) return { kind: 'invalid_key', message: 'API key tidak valid.' };
+  if (status === 429) return { kind: 'quota', message: 'Kuota API habis, coba lagi nanti.' };
+  if (status) return { kind: 'unknown', message: `Permintaan ke API gagal (status ${status}).` };
+  return { kind: 'network', message: 'Gagal terhubung — cek koneksi internet.' };
+}
+
+async function fetchAIModelList(apiKey) {
+  let res;
+  try {
+    res = await fetch(`${GEMINI_API_BASE}/models?key=${encodeURIComponent(apiKey)}`);
+  } catch (err) {
+    throw classifyAIFetchError(err);
+  }
+  if (!res.ok) throw classifyAIFetchError(null, res.status);
+  const data = await res.json();
+  return (data.models || [])
+    .filter((m) => Array.isArray(m.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+    .map((m) => ({ id: (m.name || '').replace(/^models\//, ''), displayName: m.displayName || m.name }));
+}
+
+async function testAIConnection() {
+  const apiKey = aiApiKeyInputEl.value.trim();
+  if (!apiKey) {
+    aiConnectionStatusEl.textContent = 'Isi API key dulu.';
+    return;
+  }
+  aiConnectionStatusEl.textContent = 'Menguji koneksi...';
+  try {
+    const models = await fetchAIModelList(apiKey);
+    aiConnectionStatusEl.textContent = models.length
+      ? `Terhubung — ${models.length} model tersedia.`
+      : 'Terhubung, tapi tidak ada model yang mendukung generateContent.';
+  } catch (err) {
+    aiConnectionStatusEl.textContent = err.message || 'Gagal menguji koneksi.';
+  }
+}
+
+async function loadAIModels() {
+  const apiKey = aiApiKeyInputEl.value.trim();
+  if (!apiKey) {
+    aiConnectionStatusEl.textContent = 'Isi API key dulu.';
+    return;
+  }
+  const previousValue = aiModelSelectEl.value;
+  aiConnectionStatusEl.textContent = 'Memuat daftar model...';
+  try {
+    const models = await fetchAIModelList(apiKey);
+    if (models.length) {
+      aiModelSelectEl.innerHTML = '';
+      models.forEach((m) => {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        opt.textContent = m.displayName || m.id;
+        aiModelSelectEl.appendChild(opt);
+      });
+      const stillPresent = models.some((m) => m.id === previousValue);
+      aiModelSelectEl.value = stillPresent ? previousValue : models[0].id;
+    }
+    aiConnectionStatusEl.textContent = models.length
+      ? `Daftar model dimuat ulang (${models.length} model).`
+      : 'Tidak ada model yang mendukung generateContent.';
+  } catch (err) {
+    aiConnectionStatusEl.textContent = err.message || 'Gagal memuat daftar model.';
+  }
+}
+
+function buildAISystemInstruction() {
+  const partTable = AI_PART_WHITELIST.map(
+    (p) => `${p.id} = ${p.name} (lebar ${p.studsX * 20} LDU x panjang ${p.studsZ * 20} LDU, tinggi ${p.heightLDU} LDU)`
+  ).join('\n');
+  const colorList = AI_COLOR_TABLE.map((c) => `${c.code}=${c.name}`).join(', ');
+  const rotationList = Object.keys(ROTATION_MATRICES).join(', ');
+  return [
+    'Kamu adalah generator model LEGO untuk aplikasi Brick Viewer. Tugasmu: mengubah permintaan pengguna menjadi susunan brick LDraw dalam format JSON terstruktur, dengan setiap part benar-benar bersentuhan/mengunci rapi tanpa celah dan tanpa tembus satu sama lain.',
+    'Aturan satuan (LDraw Units / LDU):',
+    '- 1 jarak antar stud (horizontal, sumbu X/Z) = 20 LDU.',
+    '- Posisi (x, y, z) setiap part adalah titik acuan tepat di tengah ALAS part tersebut (bottom-center), sebelum rotasi diterapkan. Part memanjang ke arah -Y (ke atas) sejauh nilai "tinggi" pada tabel part di bawah.',
+    '- Sumbu Y terbalik: nilai Y semakin KECIL (negatif) berarti semakin ke ATAS. Lantai berada di y = 0.',
+    '- WAJIB hitung Y secara kumulatif per tumpukan: jika part A (tinggi hA) diletakkan pada y = yA, dan part B ditumpuk TEPAT DI ATAS part A pada footprint X/Z yang sama, maka yB = yA - hA. Jangan menebak Y — hitung selangkah demi selangkah dari lantai (y=0) ke atas untuk setiap tumpukan.',
+    '- X dan Z adalah bidang horizontal. Gunakan tabel lebar/panjang (dalam LDU) di bawah untuk memastikan bounding box antar part BERSEBELAHAN atau BERTUMPUK PERSIS, tidak tumpang tindih dan tidak ada celah/melayang.',
+    'Contoh perhitungan (ikuti pola ini): meletakkan Plate 4x4 (3031.dat, tinggi 8) di lantai pada posisi {x:0,y:0,z:0}, rotasi IDENTITY. Menumpuk Brick 2x4 (3001.dat, tinggi 24) tepat di atasnya pada footprint yang sama: y = 0 - 8 = -8, jadi posisi {x:0,y:-8,z:0}. Menumpuk Plate 1x2 (3023.dat, tinggi 8) di atas brick tadi: y = -8 - 24 = -32, posisi {x:0,y:-32,z:0}. Untuk part di sebelahnya (bukan di atas) pada Z yang sama, geser X sejauh lebar part tersebut, misal +20 atau +40 LDU sesuai lebarnya, agar bertumpuk/bersebelahan tanpa celah maupun tembus.',
+    `Tabel part yang boleh dipakai (partId = nama, lebar x panjang, tinggi), JANGAN gunakan partId di luar daftar ini:\n${partTable}`,
+    `Hanya gunakan kode warna berikut: ${colorList}.`,
+    `Hanya gunakan salah satu preset rotasi berikut: ${rotationList}.`,
+    'Jaga jumlah part tetap wajar, sekitar 10-60 part, kecuali permintaan pengguna secara eksplisit meminta model yang lebih besar.',
+    'Urutan array parts akan dipakai sebagai urutan perakitan — taruh bagian struktural/fondasi (alas, kaki, rangka) di awal, bagian dekoratif/atas di akhir.',
+  ].join('\n');
+}
+
+function validateAIPlan(plan) {
+  if (!plan || !Array.isArray(plan.parts) || plan.parts.length === 0) {
+    return { ok: false, error: 'AI tidak mengembalikan bagian (parts) apa pun.' };
+  }
+  for (let i = 0; i < plan.parts.length; i++) {
+    const p = plan.parts[i];
+    if (!p || !AI_PART_ID_SET.has(p.partId)) {
+      return { ok: false, error: `AI memilih part tidak dikenal: ${p && p.partId}` };
+    }
+    if (!AI_COLOR_CODE_SET.has(String(p.color))) {
+      return { ok: false, error: `AI memilih warna tidak dikenal: ${p && p.color}` };
+    }
+    if (!ROTATION_MATRICES[p.rotation]) {
+      return { ok: false, error: `AI memilih rotasi tidak dikenal: ${p && p.rotation}` };
+    }
+    const pos = p.position || {};
+    if (![pos.x, pos.y, pos.z].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+      return { ok: false, error: `Posisi part tidak valid pada bagian ke-${i + 1}.` };
+    }
+  }
+  return { ok: true };
+}
+
+function assembleLDrawFromPlan(plan) {
+  const clamp = (n) => Math.max(-AI_POSITION_LIMIT, Math.min(AI_POSITION_LIMIT, n));
+  const lines = [];
+  lines.push(`0 Name: ${(plan.modelName || 'Model AI').replace(/[\r\n]+/g, ' ')}`);
+  lines.push('0 Author: AI Generated (Gemini)');
+  lines.push('');
+  plan.parts.forEach((p, i) => {
+    const m = ROTATION_MATRICES[p.rotation];
+    const x = clamp(p.position.x);
+    const y = clamp(p.position.y);
+    const z = clamp(p.position.z);
+    lines.push(`1 ${p.color} ${x} ${y} ${z} ${m.join(' ')} ${p.partId}`);
+    if ((i + 1) % 5 === 0) lines.push('0 STEP');
+  });
+  return lines.join('\n');
+}
+
+async function generateModelFromPrompt(promptText) {
+  const apiKey = aiApiKeyInputEl.value.trim();
+  if (!apiKey) {
+    aiGenerateStatusEl.textContent = 'Isi API key dulu.';
+    return;
+  }
+  if (!promptText) {
+    aiGenerateStatusEl.textContent = 'Tulis dulu apa yang ingin dibuat.';
+    return;
+  }
+  const modelId = aiModelSelectEl.value || 'gemini-flash-latest';
+  aiGenerateBtn.disabled = true;
+  aiGenerateStatusEl.textContent = 'Membuat model...';
+  try {
+    let res;
+    try {
+      res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          system_instruction: { parts: [{ text: buildAISystemInstruction() }] },
+          contents: [{ role: 'user', parts: [{ text: promptText }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            responseSchema: AI_PLAN_SCHEMA,
+          },
+        }),
+      });
+    } catch (err) {
+      throw classifyAIFetchError(err);
+    }
+    if (!res.ok) throw classifyAIFetchError(null, res.status);
+    const data = await res.json();
+    const candidate = data.candidates && data.candidates[0];
+    if (!candidate || candidate.finishReason !== 'STOP') {
+      throw { message: `AI tidak menyelesaikan permintaan (${(candidate && candidate.finishReason) || 'tidak diketahui'}).` };
+    }
+    const rawText = candidate.content && candidate.content.parts && candidate.content.parts[0] && candidate.content.parts[0].text;
+    let plan;
+    try {
+      plan = JSON.parse(rawText);
+    } catch (err) {
+      throw { message: 'Respons AI tidak valid, coba generate ulang.' };
+    }
+    const validation = validateAIPlan(plan);
+    if (!validation.ok) {
+      throw { message: validation.error };
+    }
+    const ldrawText = assembleLDrawFromPlan(plan);
+    const slug = promptText.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'ai-model';
+    aiGenerateStatusEl.textContent = 'Model dibuat — periksa pratinjau di viewport.';
+    loadLDrawText(ldrawText, plan.modelName || 'Model AI', slug);
+  } catch (err) {
+    aiGenerateStatusEl.textContent = (err && err.message) || 'Gagal membuat model.';
+  } finally {
+    aiGenerateBtn.disabled = false;
+  }
+}
+
+aiApiKeyToggleBtn.addEventListener('click', () => {
+  const showing = aiApiKeyInputEl.type === 'text';
+  aiApiKeyInputEl.type = showing ? 'password' : 'text';
+  aiApiKeyToggleBtn.textContent = showing ? '👁' : '🙈';
+});
+aiTestConnectionBtn.addEventListener('click', testAIConnection);
+aiReloadModelsBtn.addEventListener('click', loadAIModels);
+aiGenerateBtn.addEventListener('click', () => generateModelFromPrompt(aiPromptEl.value.trim()));
+
 // --- Multi-model MPD detection (e.g. Main Model + Alternate B/C builds in one file) ---
 function analyzeMultiModel(text) {
   const lines = text.split(/\r?\n/);
@@ -2334,6 +2655,12 @@ colorSelectEl.addEventListener('change', () => {
   }
   const scope = selectedParts.size > 0 ? Array.from(selectedParts) : collectParts(model);
   const scopeLabel = selectedParts.size > 0 ? `${selectedParts.size} bagian terpilih` : 'seluruh model';
+
+  // Recoloring finishes the selection's job — leaving parts selected kept them
+  // tinted orange afterward (masking the actual chosen color) and silently
+  // scoped the next assemble/record action down to just these leftover parts.
+  selectedParts.clear();
+  updateSelectionCount();
 
   if (colorSelectEl.value === 'default') {
     scope.forEach((part) => resetPartColorToOriginal(part));

@@ -83,10 +83,11 @@
     }
     #drop.dragover { border-color: #2f7dd8; color: #2f7dd8; background: rgba(47, 125, 216, 0.08); }
 
-    select, input[type=file] {
+    select, input[type=file], input[type=text], input[type=password], textarea {
       width: 100%; padding: 5px 6px; border-radius: 6px; border: 1px solid #c7cfd8;
       background: #fff; color: #1c2430; font-size: 12.5px;
     }
+    textarea { resize: vertical; font-family: inherit; }
 
     button {
       cursor: pointer; border-radius: 7px; padding: 7px 10px; font-size: 12.5px;
@@ -189,6 +190,7 @@
         <button class="tabBtn" data-tab="tampilan">Tampilan</button>
         <button class="tabBtn" data-tab="suara">Suara</button>
         <button class="tabBtn" data-tab="rekam">Rekam</button>
+        <button class="tabBtn" data-tab="ai">AI</button>
       </div>
 
       <div class="tabPanel" data-tabpanel="model">
@@ -431,6 +433,36 @@
         <label class="row"><input id="autoAssembleOnRecord" type="checkbox" /> Tekan "Mulai rakit" juga langsung mulai rekam</label>
         <button id="recordToggle" class="btn-primary">Mulai rekam</button>
         <div id="recordIndicator"><span class="dot"></span><span id="recordTimer">00:00</span></div>
+      </div>
+
+      <div class="tabPanel" data-tabpanel="ai" hidden>
+        <div class="field-row">
+          <span>Provider</span>
+          <select id="aiProviderSelect" style="width:auto;">
+            <option value="gemini" selected>Gemini</option>
+          </select>
+        </div>
+        <div class="field-row">
+          <span>API Key</span>
+          <input id="aiApiKeyInput" type="password" placeholder="Masukkan API key Gemini..." style="flex:1;" autocomplete="off" />
+          <button id="aiApiKeyToggle" class="btn-secondary" type="button" title="Tampilkan/sembunyikan API key">👁</button>
+        </div>
+        <div class="hint">Disimpan di perangkat ini saja (localStorage), belum di secure storage OS.</div>
+        <button id="aiTestConnectionBtn" class="btn-secondary" type="button">Tes Koneksi AI</button>
+        <div id="aiConnectionStatus" class="hint">Belum diuji.</div>
+
+        <div class="field-row">
+          <span>Model AI</span>
+          <select id="aiModelSelect" style="flex:1;">
+            <option value="gemini-flash-latest" selected>gemini-flash-latest</option>
+          </select>
+          <button id="aiReloadModelsBtn" class="btn-secondary" type="button" title="Muat ulang daftar model">↻</button>
+        </div>
+
+        <textarea id="aiPrompt" rows="3" placeholder="Contoh: buatkan meja sederhana"></textarea>
+        <button id="aiGenerateBtn" class="btn-primary" type="button">Generate</button>
+        <div id="aiGenerateStatus" class="hint">-</div>
+        <div class="hint">Model yang dihasilkan AI akan tampil sebagai pratinjau seperti impor file biasa — konfirmasi untuk memakainya.</div>
       </div>
 
       <div id="statusPill">Menunggu file model...</div>
