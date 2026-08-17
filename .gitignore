@@ -1,3 +1,5 @@
 .claude/
 samples/ldrawunf/
 samples/Result/
+scripts/.catalog-cache/
+scripts/.catalog-cache-log.txt

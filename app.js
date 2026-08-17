@@ -2,6 +2,9 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { parseColorIntent, describeColorDirective } from './ai-color-intent.js';
+import { selectFewShotExample } from './ai-fewshot.js';
+import { computeAABB, detectOverlaps, detectFloating, findRestingSurfaceY, xzOverlapFraction } from './ai-geometry.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 const STUDIO_COLOR = 0xc1d4d7;
@@ -65,8 +68,6 @@ const AI_PART_WHITELIST = [
   { id: '4589.dat', name: 'Cone 1x1', category: 'other', studsX: 1, studsZ: 1, heightLDU: 24 },
   { id: '3958.dat', name: 'Plate 6x6', category: 'plate', studsX: 6, studsZ: 6, heightLDU: 8 },
 ];
-const AI_PART_ID_SET = new Set(AI_PART_WHITELIST.map((p) => p.id));
-
 // Standard LDraw palette codes, labeled in Indonesian for the AI tab's UI/prompt.
 const AI_COLOR_TABLE = [
   { code: '0', name: 'Hitam' },
@@ -103,36 +104,156 @@ const ROTATION_MATRICES = {
   ROT_Z_270: [0, 1, 0, -1, 0, 0, 0, 0, 1],
 };
 
-const AI_PLAN_SCHEMA = {
-  type: 'OBJECT',
-  properties: {
-    modelName: { type: 'STRING', description: 'Nama singkat model yang dibangun, dalam Bahasa Indonesia.' },
-    parts: {
-      type: 'ARRAY',
-      items: {
-        type: 'OBJECT',
-        properties: {
-          partId: { type: 'STRING', enum: AI_PART_WHITELIST.map((p) => p.id) },
-          color: { type: 'STRING', enum: AI_COLOR_TABLE.map((c) => c.code) },
-          position: {
-            type: 'OBJECT',
-            properties: {
-              x: { type: 'NUMBER' },
-              y: { type: 'NUMBER' },
-              z: { type: 'NUMBER' },
+// Schema enum is built per-request from the retrieved candidate subset (see
+// selectCandidateParts below), never from the full multi-thousand-entry catalog — an
+// enum that large would blow up the request size and likely break structured output.
+function buildAIPlanSchema(candidateParts) {
+  return {
+    type: 'OBJECT',
+    properties: {
+      modelName: { type: 'STRING', description: 'Nama singkat model yang dibangun, dalam Bahasa Indonesia.' },
+      parts: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            partId: { type: 'STRING', enum: candidateParts.map((p) => p.id) },
+            color: { type: 'STRING', enum: AI_COLOR_TABLE.map((c) => c.code) },
+            position: {
+              type: 'OBJECT',
+              properties: {
+                x: { type: 'NUMBER' },
+                y: { type: 'NUMBER' },
+                z: { type: 'NUMBER' },
+              },
+              required: ['x', 'y', 'z'],
             },
-            required: ['x', 'y', 'z'],
+            rotation: { type: 'STRING', enum: Object.keys(ROTATION_MATRICES) },
           },
-          rotation: { type: 'STRING', enum: Object.keys(ROTATION_MATRICES) },
+          required: ['partId', 'color', 'position', 'rotation'],
         },
-        required: ['partId', 'color', 'position', 'rotation'],
       },
     },
-  },
-  required: ['modelName', 'parts'],
-};
+    required: ['modelName', 'parts'],
+  };
+}
 
 const AI_POSITION_LIMIT = 2000; // LDU — defensive clamp regardless of what the model returns
+
+// --- Real parts catalog (large, verified) + retrieval ---
+// Bundled once via scripts/generate-parts-catalog.mjs from the same LDraw parts library
+// PARTS_LIBRARY_PATH already fetches geometry from at runtime — thousands of real,
+// verified-to-exist part filenames, categorized with best-effort dimensions. Loaded once;
+// AI_PART_WHITELIST above stays as the always-included "core structural" subset (already
+// tested in the app) rather than being replaced outright.
+let PARTS_CATALOG = [];
+function loadPartsCatalog() {
+  return fetch('data/partsCatalog.json')
+    .then((res) => res.json())
+    .then((data) => { PARTS_CATALOG = data.parts || []; })
+    .catch((err) => { console.warn('Gagal memuat katalog part (fallback ke daftar inti):', err); PARTS_CATALOG = []; });
+}
+const partsCatalogReady = loadPartsCatalog();
+
+const AI_STOPWORDS = new Set([
+  'buatkan', 'buat', 'tolong', 'yang', 'dengan', 'dan', 'untuk', 'sebuah', 'ini', 'itu',
+  'saya', 'aku', 'ke', 'di', 'dari', 'the', 'a', 'an', 'of', 'for', 'to', 'me', 'please',
+]);
+
+// Bridges Indonesian/English furniture-and-object concepts to the English part-shape
+// vocabulary LDraw descriptions actually use ("meja"/"table" never literally appears in a
+// part description, but "plate"/"tile" does) — small and meant to grow over time.
+const AI_PROMPT_KEYWORD_MAP = {
+  meja: ['table', 'plate', 'tile'],
+  table: ['table', 'plate', 'tile'],
+  kursi: ['chair', 'seat'],
+  chair: ['chair', 'seat'],
+  mobil: ['car', 'wheel', 'window'],
+  car: ['car', 'wheel', 'window'],
+  roda: ['wheel', 'tyre', 'tire'],
+  jendela: ['window'],
+  window: ['window'],
+  pintu: ['door'],
+  door: ['door'],
+  atap: ['roof', 'slope'],
+  roof: ['roof', 'slope'],
+  rumah: ['door', 'window', 'roof', 'slope'],
+  house: ['door', 'window', 'roof', 'slope'],
+  pohon: ['plant', 'leaf', 'leaves'],
+  tree: ['plant', 'leaf', 'leaves'],
+};
+
+function tokenizeAIPrompt(text) {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length > 2 && !AI_STOPWORDS.has(w));
+}
+
+function expandAITokens(tokens) {
+  const expanded = new Set(tokens);
+  tokens.forEach((t) => (AI_PROMPT_KEYWORD_MAP[t] || []).forEach((s) => expanded.add(s)));
+  return expanded;
+}
+
+function getAIDefaultStarterSet(limitPerCategory = 15) {
+  const byCategory = new Map();
+  for (const p of PARTS_CATALOG) {
+    if (p.heightLDU == null || p.studsX == null || p.studsZ == null) continue;
+    const bucket = byCategory.get(p.category) || [];
+    if (bucket.length < limitPerCategory) {
+      bucket.push(p);
+      byCategory.set(p.category, bucket);
+    }
+  }
+  return [...byCategory.values()].flat();
+}
+
+// Simple keyword/category scorer over the catalog (not a real search engine — one linear
+// pass is plenty for a few-thousand-entry array run once per button click). Always unions
+// in the small, already-tested AI_PART_WHITELIST core so basic bricks/plates are available
+// regardless of what the prompt matches.
+function selectCandidateParts(promptText, { limit = 200, hardCap = 300 } = {}) {
+  const core = AI_PART_WHITELIST;
+  if (!PARTS_CATALOG.length) return core;
+
+  const expanded = expandAITokens(tokenizeAIPrompt(promptText));
+  const scored = [];
+  for (const p of PARTS_CATALOG) {
+    if (p.heightLDU == null || p.studsX == null || p.studsZ == null) continue;
+    let score = 0;
+    const descLower = p.desc.toLowerCase();
+    for (const term of expanded) {
+      if (p.category === term) score += 5;
+      if (descLower.includes(term)) score += 3;
+    }
+    if (p.dimsConfident && p.heightConfident) score += 1;
+    if (score > 0) scored.push({ p, score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  let candidates = scored.slice(0, limit).map((s) => s.p);
+  if (candidates.length === 0) candidates = getAIDefaultStarterSet();
+
+  const seen = new Set();
+  const merged = [...core, ...candidates].filter((p) => {
+    if (seen.has(p.id)) return false;
+    seen.add(p.id);
+    return true;
+  });
+  // Normalize shape: AI_PART_WHITELIST entries use `name` (hand-verified, always confident);
+  // catalog entries use `desc` and carry their own confidence flags from the generator script.
+  return merged.slice(0, hardCap).map((p) => ({
+    id: p.id,
+    name: p.name || p.desc,
+    category: p.category,
+    studsX: p.studsX,
+    studsZ: p.studsZ,
+    heightLDU: p.heightLDU,
+    dimsConfident: p.dimsConfident !== undefined ? p.dimsConfident : true,
+    heightConfident: p.heightConfident !== undefined ? p.heightConfident : true,
+  }));
+}
 
 function easeAssembly(t) {
   return t * t * (3 - 2 * t); // smoothstep
@@ -2101,14 +2222,35 @@ async function loadAIModels() {
   }
 }
 
-function buildAISystemInstruction() {
-  const partTable = AI_PART_WHITELIST.map(
-    (p) => `${p.id} = ${p.name} (lebar ${p.studsX * 20} LDU x panjang ${p.studsZ * 20} LDU, tinggi ${p.heightLDU} LDU)`
-  ).join('\n');
-  const colorList = AI_COLOR_TABLE.map((c) => `${c.code}=${c.name}`).join(', ');
+function buildAIPartTable(candidateParts) {
+  return candidateParts
+    .map((p) => `${p.id} = ${p.name} [${p.category}] (lebar ${p.studsX * 20} LDU x panjang ${p.studsZ * 20} LDU, tinggi ${p.heightLDU} LDU${p.dimsConfident ? '' : ', DIMENSI PERKIRAAN'})`)
+    .join('\n');
+}
+
+function buildStage1SystemInstruction(candidateParts, colorIntent) {
+  const partTable = buildAIPartTable(candidateParts);
+  return [
+    'Kamu adalah asisten desain LEGO. Tugasmu SEKARANG hanya BERPIKIR dalam teks biasa (BUKAN JSON) tentang bagaimana permintaan pengguna sebaiknya diwujudkan sebagai susunan brick LDraw. Jangan keluarkan JSON di tahap ini.',
+    'Jelaskan secara singkat dan konkret:',
+    '1) Sub-komponen fisik apa saja yang dibutuhkan objek ini (contoh: meja = permukaan datar + 4 kaki).',
+    '2) Ukuran wajar dalam stud untuk tiap sub-komponen.',
+    '3) partId SPESIFIK dari daftar candidate part di bawah untuk tiap sub-komponen — HANYA dari daftar ini, jangan mengarang partId lain.',
+    `4) Warna: ${describeColorDirective(colorIntent)}`,
+    '5) Perkiraan jumlah part total (biasanya 10-60).',
+    `Daftar candidate part yang boleh dipakai:\n${partTable}`,
+  ].join('\n');
+}
+
+function buildStage1UserMessage(promptText) {
+  return `Permintaan pengguna: "${promptText}". Jelaskan rencana strukturmu sesuai instruksi di atas.`;
+}
+
+function buildStage2SystemInstruction(candidateParts, colorIntent) {
+  const partTable = buildAIPartTable(candidateParts);
   const rotationList = Object.keys(ROTATION_MATRICES).join(', ');
   return [
-    'Kamu adalah generator model LEGO untuk aplikasi Brick Viewer. Tugasmu: mengubah permintaan pengguna menjadi susunan brick LDraw dalam format JSON terstruktur, dengan setiap part benar-benar bersentuhan/mengunci rapi tanpa celah dan tanpa tembus satu sama lain.',
+    'Kamu adalah generator model LEGO untuk aplikasi Brick Viewer. Tugasmu: mengubah rencana yang sudah dibuat (giliran "model" sebelumnya) menjadi susunan brick LDraw dalam format JSON terstruktur, dengan setiap part benar-benar bersentuhan/mengunci rapi tanpa celah dan tanpa tembus satu sama lain.',
     'Aturan satuan (LDraw Units / LDU):',
     '- 1 jarak antar stud (horizontal, sumbu X/Z) = 20 LDU.',
     '- Posisi (x, y, z) setiap part adalah titik acuan tepat di tengah ALAS part tersebut (bottom-center), sebelum rotasi diterapkan. Part memanjang ke arah -Y (ke atas) sejauh nilai "tinggi" pada tabel part di bawah.',
@@ -2116,21 +2258,112 @@ function buildAISystemInstruction() {
     '- WAJIB hitung Y secara kumulatif per tumpukan: jika part A (tinggi hA) diletakkan pada y = yA, dan part B ditumpuk TEPAT DI ATAS part A pada footprint X/Z yang sama, maka yB = yA - hA. Jangan menebak Y — hitung selangkah demi selangkah dari lantai (y=0) ke atas untuk setiap tumpukan.',
     '- X dan Z adalah bidang horizontal. Gunakan tabel lebar/panjang (dalam LDU) di bawah untuk memastikan bounding box antar part BERSEBELAHAN atau BERTUMPUK PERSIS, tidak tumpang tindih dan tidak ada celah/melayang.',
     'Contoh perhitungan (ikuti pola ini): meletakkan Plate 4x4 (3031.dat, tinggi 8) di lantai pada posisi {x:0,y:0,z:0}, rotasi IDENTITY. Menumpuk Brick 2x4 (3001.dat, tinggi 24) tepat di atasnya pada footprint yang sama: y = 0 - 8 = -8, jadi posisi {x:0,y:-8,z:0}. Menumpuk Plate 1x2 (3023.dat, tinggi 8) di atas brick tadi: y = -8 - 24 = -32, posisi {x:0,y:-32,z:0}. Untuk part di sebelahnya (bukan di atas) pada Z yang sama, geser X sejauh lebar part tersebut, misal +20 atau +40 LDU sesuai lebarnya, agar bertumpuk/bersebelahan tanpa celah maupun tembus.',
+    'Sebuah rencana (giliran "model" sebelumnya) sudah menjelaskan sub-komponen, ukuran, partId, dan warna yang harus dipakai. JANGAN mengubah pilihan part atau warna dari rencana tersebut — tugasmu HANYA menghitung posisi (x,y,z) dan rotasi presisi untuk setiap part sesuai aturan LDU/stacking di atas, lalu mengeluarkannya sebagai JSON sesuai schema.',
+    describeColorDirective(colorIntent),
     `Tabel part yang boleh dipakai (partId = nama, lebar x panjang, tinggi), JANGAN gunakan partId di luar daftar ini:\n${partTable}`,
-    `Hanya gunakan kode warna berikut: ${colorList}.`,
+    `Hanya gunakan kode warna berikut: ${AI_COLOR_TABLE.map((c) => `${c.code}=${c.name}`).join(', ')}.`,
     `Hanya gunakan salah satu preset rotasi berikut: ${rotationList}.`,
     'Jaga jumlah part tetap wajar, sekitar 10-60 part, kecuali permintaan pengguna secara eksplisit meminta model yang lebih besar.',
     'Urutan array parts akan dipakai sebagai urutan perakitan — taruh bagian struktural/fondasi (alas, kaki, rangka) di awal, bagian dekoratif/atas di akhir.',
   ].join('\n');
 }
 
-function validateAIPlan(plan) {
+async function callGeminiUnconstrained(modelId, apiKey, systemInstructionText, contents, generationConfig = {}) {
+  let res;
+  try {
+    res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemInstructionText }] },
+        contents,
+        generationConfig: { temperature: 0.5, maxOutputTokens: 700, ...generationConfig },
+      }),
+    });
+  } catch (err) {
+    throw classifyAIFetchError(err);
+  }
+  if (!res.ok) throw classifyAIFetchError(null, res.status);
+  const data = await res.json();
+  const candidate = data.candidates && data.candidates[0];
+  const finishReason = candidate && candidate.finishReason;
+  // Free-form reasoning tolerates MAX_TOKENS — partial prose is still usable context.
+  if (!candidate || (finishReason !== 'STOP' && finishReason !== 'MAX_TOKENS')) {
+    throw { message: `AI tidak menyelesaikan tahap perencanaan (${finishReason || 'tidak diketahui'}).` };
+  }
+  const text = (candidate.content && candidate.content.parts && candidate.content.parts[0] && candidate.content.parts[0].text) || '';
+  return text;
+}
+
+async function callGeminiStructured(modelId, apiKey, systemInstructionText, contents, schema, generationConfig = {}) {
+  let res;
+  try {
+    res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: systemInstructionText }] },
+        contents,
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: 4000,
+          responseMimeType: 'application/json',
+          responseSchema: schema,
+          ...generationConfig,
+        },
+      }),
+    });
+  } catch (err) {
+    throw classifyAIFetchError(err);
+  }
+  if (!res.ok) throw classifyAIFetchError(null, res.status);
+  const data = await res.json();
+  const candidate = data.candidates && data.candidates[0];
+  const finishReason = candidate && candidate.finishReason;
+  // Structured JSON output must be complete — MAX_TOKENS here means truncated/broken JSON.
+  if (!candidate || finishReason !== 'STOP') {
+    const msg = finishReason === 'MAX_TOKENS'
+      ? 'AI kehabisan token saat menyusun struktur, coba permintaan yang lebih sederhana.'
+      : `AI tidak menyelesaikan tahap struktur (${finishReason || 'tidak diketahui'}).`;
+    throw { message: msg };
+  }
+  const rawText = candidate.content && candidate.content.parts && candidate.content.parts[0] && candidate.content.parts[0].text;
+  try {
+    return JSON.parse(rawText);
+  } catch (err) {
+    throw { message: 'Respons AI tidak valid, coba generate ulang.' };
+  }
+}
+
+async function runStage1Reasoning(modelId, apiKey, promptText, candidateParts, colorIntent, example) {
+  const contents = [];
+  if (example) {
+    contents.push({ role: 'user', parts: [{ text: example.userPrompt }] });
+    contents.push({ role: 'model', parts: [{ text: example.stage1Reasoning }] });
+  }
+  contents.push({ role: 'user', parts: [{ text: buildStage1UserMessage(promptText) }] });
+  return callGeminiUnconstrained(modelId, apiKey, buildStage1SystemInstruction(candidateParts, colorIntent), contents);
+}
+
+async function runStage2Structuring(modelId, apiKey, promptText, stage1ReasoningText, candidateParts, colorIntent, example) {
+  const contents = [];
+  if (example) {
+    contents.push({ role: 'user', parts: [{ text: example.userPrompt }] });
+    contents.push({ role: 'model', parts: [{ text: JSON.stringify(example.stage2Plan) }] });
+  }
+  contents.push({ role: 'user', parts: [{ text: promptText }] });
+  contents.push({ role: 'model', parts: [{ text: stage1ReasoningText }] });
+  contents.push({ role: 'user', parts: [{ text: 'Sekarang ubah rencana di atas menjadi JSON sesuai schema, HANYA gunakan partId dari daftar candidate part yang diizinkan.' }] });
+  return callGeminiStructured(modelId, apiKey, buildStage2SystemInstruction(candidateParts, colorIntent), contents, buildAIPlanSchema(candidateParts));
+}
+
+function validateAIPlan(plan, candidateIdSet) {
   if (!plan || !Array.isArray(plan.parts) || plan.parts.length === 0) {
     return { ok: false, error: 'AI tidak mengembalikan bagian (parts) apa pun.' };
   }
   for (let i = 0; i < plan.parts.length; i++) {
     const p = plan.parts[i];
-    if (!p || !AI_PART_ID_SET.has(p.partId)) {
+    if (!p || !candidateIdSet.has(p.partId)) {
       return { ok: false, error: `AI memilih part tidak dikenal: ${p && p.partId}` };
     }
     if (!AI_COLOR_CODE_SET.has(String(p.color))) {
@@ -2145,6 +2378,85 @@ function validateAIPlan(plan) {
     }
   }
   return { ok: true };
+}
+
+// --- Geometric validation + auto-repair ---
+function computePlanBoxes(plan, catalogById) {
+  return plan.parts.map((p) => {
+    const meta = catalogById.get(p.partId);
+    const matrix = ROTATION_MATRICES[p.rotation];
+    return computeAABB(p.position, matrix, meta.studsX, meta.studsZ, meta.heightLDU);
+  });
+}
+
+function isLowConfidencePart(partId, catalogById) {
+  const meta = catalogById.get(partId);
+  return !meta || meta.dimsConfident === false || meta.heightConfident === false;
+}
+
+function autoRepairPass(plan, catalogById) {
+  let boxes = computePlanBoxes(plan, catalogById);
+  const floatingIdx = detectFloating(boxes, 0, 4);
+  let changed = false;
+  floatingIdx.forEach((i) => {
+    const targetY = findRestingSurfaceY(i, boxes, 0);
+    const delta = targetY - boxes[i].maxY;
+    if (Math.abs(delta) > 0.01) {
+      plan.parts[i].position.y += delta;
+      changed = true;
+    }
+  });
+  if (changed) boxes = computePlanBoxes(plan, catalogById);
+
+  const overlapPairs = detectOverlaps(boxes, 2);
+  const unresolvedOverlaps = overlapPairs.filter(({ i, j }) => {
+    const partIdA = plan.parts[i].partId;
+    const partIdB = plan.parts[j].partId;
+    // Low-confidence parts (approximate dims, e.g. slopes) get 3x wider tolerance and never
+    // escalate to a paid corrective round — likely catalog imprecision, not an AI mistake.
+    if (isLowConfidencePart(partIdA, catalogById) || isLowConfidencePart(partIdB, catalogById)) return false;
+    return xzOverlapFraction(boxes[i], boxes[j]) >= 0.5;
+  });
+
+  return {
+    changed,
+    unresolvedOverlaps: unresolvedOverlaps.map(({ i, j }) => ({ i, j, partIdA: plan.parts[i].partId, partIdB: plan.parts[j].partId })),
+  };
+}
+
+async function runCorrectiveRound(modelId, apiKey, promptText, plan, violations, candidateParts, colorIntent) {
+  const violationText = violations
+    .map((v) => `Part index ${v.i} (${v.partIdA}) tumpang tindih dengan part index ${v.j} (${v.partIdB}) pada X/Z.`)
+    .join('\n');
+  const contents = [
+    { role: 'user', parts: [{ text: promptText }] },
+    { role: 'model', parts: [{ text: JSON.stringify(plan) }] },
+    { role: 'user', parts: [{ text: `Rencana di atas punya masalah:\n${violationText}\nKembalikan array parts LENGKAP yang sama, tapi HANYA perbaiki posisi part-part yang disebutkan agar tidak tumpang tindih. Jangan ubah part lain.` }] },
+  ];
+  return callGeminiStructured(modelId, apiKey, buildStage2SystemInstruction(candidateParts, colorIntent), contents, buildAIPlanSchema(candidateParts));
+}
+
+const AI_MAX_DETERMINISTIC_REPAIR_PASSES = 2;
+const AI_MAX_CORRECTIVE_API_ROUNDS = 1;
+
+async function validateAndRepairPlan(modelId, apiKey, promptText, plan, catalogById, candidateParts, colorIntent) {
+  let correctiveRoundsUsed = 0;
+  for (let pass = 0; pass < AI_MAX_DETERMINISTIC_REPAIR_PASSES; pass++) {
+    const { changed, unresolvedOverlaps } = autoRepairPass(plan, catalogById);
+    if (!changed && unresolvedOverlaps.length === 0) return plan;
+    if (unresolvedOverlaps.length && correctiveRoundsUsed < AI_MAX_CORRECTIVE_API_ROUNDS) {
+      aiGenerateStatusEl.textContent = 'Meminta AI memperbaiki bagian yang bentrok...';
+      plan = await runCorrectiveRound(modelId, apiKey, promptText, plan, unresolvedOverlaps, candidateParts, colorIntent);
+      correctiveRoundsUsed++;
+    } else if (!unresolvedOverlaps.length) {
+      return plan; // only floating parts left, already auto-repaired above
+    } else {
+      break; // overlaps remain but corrective-round budget is spent
+    }
+  }
+  const finalCheck = autoRepairPass(plan, catalogById);
+  plan.__hadUnresolvedViolations = finalCheck.unresolvedOverlaps.length > 0;
+  return plan;
 }
 
 function assembleLDrawFromPlan(plan) {
@@ -2176,45 +2488,48 @@ async function generateModelFromPrompt(promptText) {
   }
   const modelId = aiModelSelectEl.value || 'gemini-flash-latest';
   aiGenerateBtn.disabled = true;
-  aiGenerateStatusEl.textContent = 'Membuat model...';
   try {
-    let res;
+    aiGenerateStatusEl.textContent = 'Mencari part yang relevan...';
+    await partsCatalogReady;
+    const candidateParts = selectCandidateParts(promptText);
+    if (!candidateParts.length) {
+      aiGenerateStatusEl.textContent = 'Tidak menemukan part yang cocok untuk permintaan ini.';
+      return;
+    }
+    const catalogById = new Map(candidateParts.map((p) => [p.id, p]));
+    const candidateIdSet = new Set(candidateParts.map((p) => p.id));
+    const colorIntent = parseColorIntent(promptText);
+    const example = selectFewShotExample(promptText);
+
+    let stage1Text;
     try {
-      res = await fetch(`${GEMINI_API_BASE}/models/${encodeURIComponent(modelId)}:generateContent?key=${encodeURIComponent(apiKey)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          system_instruction: { parts: [{ text: buildAISystemInstruction() }] },
-          contents: [{ role: 'user', parts: [{ text: promptText }] }],
-          generationConfig: {
-            responseMimeType: 'application/json',
-            responseSchema: AI_PLAN_SCHEMA,
-          },
-        }),
-      });
+      aiGenerateStatusEl.textContent = 'Menyusun rencana model...';
+      stage1Text = await runStage1Reasoning(modelId, apiKey, promptText, candidateParts, colorIntent, example);
     } catch (err) {
-      throw classifyAIFetchError(err);
+      throw { message: `Tahap 1: ${(err && err.message) || 'gagal menyusun rencana.'}` };
     }
-    if (!res.ok) throw classifyAIFetchError(null, res.status);
-    const data = await res.json();
-    const candidate = data.candidates && data.candidates[0];
-    if (!candidate || candidate.finishReason !== 'STOP') {
-      throw { message: `AI tidak menyelesaikan permintaan (${(candidate && candidate.finishReason) || 'tidak diketahui'}).` };
-    }
-    const rawText = candidate.content && candidate.content.parts && candidate.content.parts[0] && candidate.content.parts[0].text;
+
     let plan;
     try {
-      plan = JSON.parse(rawText);
+      aiGenerateStatusEl.textContent = 'Menyusun struktur JSON...';
+      plan = await runStage2Structuring(modelId, apiKey, promptText, stage1Text, candidateParts, colorIntent, example);
     } catch (err) {
-      throw { message: 'Respons AI tidak valid, coba generate ulang.' };
+      throw { message: `Tahap 2: ${(err && err.message) || 'gagal menyusun struktur.'}` };
     }
-    const validation = validateAIPlan(plan);
+
+    const validation = validateAIPlan(plan, candidateIdSet);
     if (!validation.ok) {
-      throw { message: validation.error };
+      throw { message: `Tahap 2: ${validation.error}` };
     }
+
+    aiGenerateStatusEl.textContent = 'Memeriksa geometri...';
+    plan = await validateAndRepairPlan(modelId, apiKey, promptText, plan, catalogById, candidateParts, colorIntent);
+
     const ldrawText = assembleLDrawFromPlan(plan);
     const slug = promptText.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'ai-model';
-    aiGenerateStatusEl.textContent = 'Model dibuat — periksa pratinjau di viewport.';
+    aiGenerateStatusEl.textContent = plan.__hadUnresolvedViolations
+      ? 'Model dibuat, tapi beberapa bagian mungkin kurang presisi — periksa pratinjau.'
+      : 'Model dibuat — periksa pratinjau di viewport.';
     loadLDrawText(ldrawText, plan.modelName || 'Model AI', slug);
   } catch (err) {
     aiGenerateStatusEl.textContent = (err && err.message) || 'Gagal membuat model.';
