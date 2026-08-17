@@ -385,6 +385,7 @@ const aiReloadModelsBtn = document.getElementById('aiReloadModelsBtn');
 const aiPromptEl = document.getElementById('aiPrompt');
 const aiGenerateBtn = document.getElementById('aiGenerateBtn');
 const aiGenerateStatusEl = document.getElementById('aiGenerateStatus');
+const aiExportBtn = document.getElementById('aiExportBtn');
 
 const SKY_RADIUS = 12000;
 
@@ -2436,6 +2437,8 @@ async function runCorrectiveRound(modelId, apiKey, promptText, plan, violations,
   return callGeminiStructured(modelId, apiKey, buildStage2SystemInstruction(candidateParts, colorIntent), contents, buildAIPlanSchema(candidateParts));
 }
 
+let lastAIExport = null; // { text, filename } for the most recently generated model, or null
+
 const AI_MAX_DETERMINISTIC_REPAIR_PASSES = 2;
 const AI_MAX_CORRECTIVE_API_ROUNDS = 1;
 
@@ -2488,6 +2491,7 @@ async function generateModelFromPrompt(promptText) {
   }
   const modelId = aiModelSelectEl.value || 'gemini-flash-latest';
   aiGenerateBtn.disabled = true;
+  aiExportBtn.style.display = 'none';
   try {
     aiGenerateStatusEl.textContent = 'Mencari part yang relevan...';
     await partsCatalogReady;
@@ -2530,6 +2534,8 @@ async function generateModelFromPrompt(promptText) {
     aiGenerateStatusEl.textContent = plan.__hadUnresolvedViolations
       ? 'Model dibuat, tapi beberapa bagian mungkin kurang presisi — periksa pratinjau.'
       : 'Model dibuat — periksa pratinjau di viewport.';
+    lastAIExport = { text: ldrawText, filename: `${slug}.ldr` };
+    aiExportBtn.style.display = '';
     loadLDrawText(ldrawText, plan.modelName || 'Model AI', slug);
   } catch (err) {
     aiGenerateStatusEl.textContent = (err && err.message) || 'Gagal membuat model.';
@@ -2545,6 +2551,18 @@ aiApiKeyToggleBtn.addEventListener('click', () => {
 });
 aiTestConnectionBtn.addEventListener('click', testAIConnection);
 aiReloadModelsBtn.addEventListener('click', loadAIModels);
+aiExportBtn.addEventListener('click', () => {
+  if (!lastAIExport) return;
+  const blob = new Blob([lastAIExport.text], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = lastAIExport.filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+});
 aiGenerateBtn.addEventListener('click', () => generateModelFromPrompt(aiPromptEl.value.trim()));
 
 // --- Multi-model MPD detection (e.g. Main Model + Alternate B/C builds in one file) ---
