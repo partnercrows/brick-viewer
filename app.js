@@ -1320,7 +1320,7 @@ const LAYOUT_FNS = {
   neat: computeNeatRingLayout,
 };
 
-function resolveLayoutOverlaps(parts, layout, iterations = 8) {
+function resolveLayoutOverlaps(parts, layout, iterations = 30) {
   const radii = parts.map((part) => {
     const box = getLocalBoundingBox(part);
     if (box.isEmpty()) return modelMaxDim * 0.05;
@@ -1335,7 +1335,12 @@ function resolveLayoutOverlaps(parts, layout, iterations = 8) {
       for (let j = i + 1; j < layout.length; j++) {
         const a = layout[i].pos;
         const b = layout[j].pos;
-        const minDist = (radii[i] + radii[j]) * 1.05;
+        // A tight (5%) margin left residual overlaps for small/crowded scatters (e.g.
+        // ~15 parts on a compact circle layout): pairwise position solving only
+        // partially resolves every pair per pass, and resolving one pair can reintroduce
+        // slack against another already-settled one. A bigger margin plus more passes
+        // (below) converges to genuinely non-overlapping footprints instead of "close".
+        const minDist = (radii[i] + radii[j]) * 1.2;
         const dx = b.x - a.x;
         const dz = b.z - a.z;
         const dist = Math.hypot(dx, dz);
@@ -3566,6 +3571,10 @@ function stepReveal(dt) {
 // a flat straight-line glide, without needing every scatter layout to itself assign
 // a random starting rotation just to get some motion.
 const SPIN_TRANSIT_TURNS = 1.5;
+// Fraction of the flight (in eased-progress terms) over which the spin decays to zero —
+// finishing well before t=1 so the part is already correctly oriented for its final
+// approach near neighboring parts, not still visibly tumbling through them.
+const SPIN_TRANSIT_END = 0.6;
 const spinTransitQuat = new THREE.Quaternion();
 
 const BOUNCE_DURATION = 0.18; // seconds; kept short + low-amplitude so it reads as a
@@ -3594,6 +3603,25 @@ function applyLandingBounce(e) {
   const wobble = Math.sin(bp * Math.PI * 2.4) * (1 - bp) * e.bounceAmplitude;
   e.part.position.addScaledVector(e.bounceDir, wobble);
 }
+
+// Debug-only aid: real rendered world-space bounding box per animating part, using
+// three.js's own Box3.setFromObject (walks actual mesh geometry, not an approximation)
+// — lets external tooling check for genuine 3D overlap during the assembly animation
+// instead of relying on how a static screenshot's 2D silhouette happens to look from
+// one camera angle, which can visually suggest overlap that isn't really there (or hide
+// overlap that is).
+window.__debugAssemblyBoxes = function () {
+  return explodeParts.map((e) => {
+    const box = new THREE.Box3().setFromObject(e.part);
+    return {
+      name: e.part.name || e.part.uuid,
+      min: box.min.toArray(),
+      max: box.max.toArray(),
+      landed: !!e.landed,
+      t: THREE.MathUtils.clamp((explodeState.elapsed - e.delay) / (perPartDuration * (e.durationScale || 1)), 0, 1),
+    };
+  });
+};
 
 function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
@@ -3628,7 +3656,15 @@ function stepSimulation(dt, isRecordingStep) {
         if (e.spinAxis === undefined) {
           e.spinAxis = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
         }
-        const spinAngle = (1 - eased) * Math.PI * 2 * SPIN_TRANSIT_TURNS;
+        // Tapers to fully zero by SPIN_TRANSIT_END instead of riding all the way to
+        // t=1: measured against real models, the plain (1-eased) falloff still left a
+        // sizeable ~80-90° of extra tumble at eased≈0.8 — right as the part is closing
+        // in on its landing spot next to already-placed neighbors, sweeping its bounding
+        // volume through them. Ending the spin earlier means it's already settled into
+        // the correct orientation well before the final approach, while still keeping
+        // the tumble during the earlier, safely-elevated part of the flight.
+        const spinFactor = Math.pow(Math.max(0, 1 - eased / SPIN_TRANSIT_END), 2);
+        const spinAngle = spinFactor * Math.PI * 2 * SPIN_TRANSIT_TURNS;
         spinTransitQuat.setFromAxisAngle(e.spinAxis, spinAngle);
         e.part.quaternion.multiply(spinTransitQuat);
       }
