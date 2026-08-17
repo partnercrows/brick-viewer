@@ -10,6 +10,47 @@ const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-pa
 const STUDIO_COLOR = 0xc1d4d7;
 let sequentialOverlap = 0.15; // mutable — build-style presets tune this
 
+// Locally bundled part geometry (see scripts/bundle-common-parts.py) — every part our
+// own built-in model library (models/*.mpd) and the AI generator's core whitelist
+// actually use, fetched once so the app doesn't depend on the live CDN mirror's uptime
+// or rate limits for the common case. Anything not bundled (rare/uncommon parts) still
+// falls back to the CDN below, so coverage is never reduced, just made more resilient.
+let LOCAL_LDRAW_FILES = new Set();
+function loadLocalLdrawManifest() {
+  return fetch('ldraw-library/manifest.json')
+    .then((res) => res.json())
+    .then((data) => { LOCAL_LDRAW_FILES = new Set(data.files || []); })
+    .catch(() => { LOCAL_LDRAW_FILES = new Set(); });
+}
+const localLdrawManifestReady = loadLocalLdrawManifest();
+
+// LDrawLoader tries several speculative paths for a single subfile reference before
+// landing on the right one — a bare primitive name like "stud4.dat" gets guessed as
+// "parts/stud4.dat" first (wrong folder), and a subfolder-prefixed primitive reference
+// like "48\4-4edge.dat" can surface as "parts/48/...", "parts/p/48/...", or "p/p/48/..."
+// depending on which fallback stage the loader is in — all of which are really just
+// "p/48/4-4edge.dat" with redundant/misplaced "parts/"+"p/" segments stacked on front.
+// Rather than pattern-match each specific malformed guess, collapse ANY leading run of
+// "parts/"/"p/" segments down to the meaningful trailing path, then re-derive where the
+// file actually lives from that — robust to whichever guess the loader happens to make.
+function resolveLocalLdrawPath(relPath) {
+  if (LOCAL_LDRAW_FILES.has(relPath)) return relPath;
+  const core = relPath.replace(/^(?:parts\/|p\/)+/i, '');
+  const subpartMatch = core.match(/^s\/(.+)$/i);
+  if (subpartMatch) {
+    const candidate = `parts/s/${subpartMatch[1]}`;
+    return LOCAL_LDRAW_FILES.has(candidate) ? candidate : null;
+  }
+  const subfolderMatch = core.match(/^(48|8)\/(.+)$/i);
+  if (subfolderMatch) {
+    const candidate = `p/${subfolderMatch[1]}/${subfolderMatch[2]}`;
+    return LOCAL_LDRAW_FILES.has(candidate) ? candidate : null;
+  }
+  if (LOCAL_LDRAW_FILES.has(`parts/${core}`)) return `parts/${core}`;
+  if (LOCAL_LDRAW_FILES.has(`p/${core}`)) return `p/${core}`;
+  return null;
+}
+
 // The current gkjohnson library keeps LDraw subparts in `parts/s/`, while the
 // Three.js LDrawLoader first probes `parts/<name>.dat` for a reference such as
 // `6015s01.dat`. Redirect only that subpart naming pattern; ordinary parts must
@@ -17,8 +58,15 @@ let sequentialOverlap = 0.15; // mutable — build-style presets tune this
 const ldrawLoadingManager = new THREE.LoadingManager();
 ldrawLoadingManager.setURLModifier((url) => {
   const match = url.match(/(\/complete\/ldraw\/parts\/)([^/]*s\d+\.dat)(?=\?|$)/i);
-  if (!match || match[1].endsWith('/parts/s/')) return url;
-  return url.replace(match[1], `${match[1]}s/`);
+  const cdnUrl = (!match || match[1].endsWith('/parts/s/')) ? url : url.replace(match[1], `${match[1]}s/`);
+
+  const relMatch = cdnUrl.match(/\/complete\/ldraw\/(.+?)(?:\?|$)/i);
+  const relPath = relMatch && relMatch[1];
+  if (!relPath) return cdnUrl;
+
+  const localHit = resolveLocalLdrawPath(relPath);
+  if (localHit) return `ldraw-library/${localHit}`;
+  return cdnUrl;
 });
 const ASPECT_PRESETS = {
   '9:16': { w: 1080, h: 1920 },
@@ -1384,6 +1432,17 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     resolveLayoutOverlaps(targetParts, layout);
   }
 
+  // Rain already drops each part straight down onto its own exact landing column
+  // (bottom-up ordered, so nothing already placed sits above it) — that path never
+  // slices through the model to begin with, so it skips the arc. Every other style
+  // scatters parts around the model and flies them in on what would otherwise be a
+  // straight line, which almost always cuts through the model's own geometry on the
+  // way — instead, those styles rise above the model first, then descend onto their
+  // spot (see the arc hump added in stepSimulation), clearing it in world "up",
+  // whatever local axis that maps to under this model's own root rotation.
+  const useArc = layoutKey !== 'rain';
+  const arcHeight = Math.max(footprintSize.y * 0.7, modelMaxDim * 0.2);
+
   const minAllowedY = ground.position.y + modelMaxDim * 0.01;
 
   const parentWorldPos = new THREE.Vector3();
@@ -1426,6 +1485,11 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
 
     const invParent = new THREE.Matrix4().copy(part.parent.matrixWorld).invert();
     const scatteredLocalPos = scatteredWorldPos.clone().applyMatrix4(invParent);
+    // Direction (0,1,0) in WORLD space, expressed in this part's own local/parent
+    // space — the LDraw Y-down flip (and any nested submodel rotation) means "local
+    // up" isn't always local +Y, so the arc hump has to lift along this instead of
+    // blindly along the Y axis, or it could push sideways or even downward.
+    const localUp = new THREE.Vector3(0, 1, 0).transformDirection(invParent).normalize();
 
     // clamped so an extreme outlier (e.g. a giant single baseplate) can't dominate
     // the choreography or make the timing feel erratic rather than just "weighted"
@@ -1436,6 +1500,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       part,
       fromPos: scatteredLocalPos,
       toPos: (part.userData.restPosition || part.position).clone(),
+      localUp,
       fromQuat: fromQuat.clone(),
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       delay: 0,
@@ -1463,7 +1528,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     e.part.quaternion.copy(e.fromQuat);
   });
 
-  explodeState = { elapsed: 0 };
+  explodeState = { elapsed: 0, useArc, arcHeight };
   assemblyPhase = 'ready';
   updatePlayPauseButton();
   if (reframeCamera) {
@@ -3550,6 +3615,14 @@ function stepSimulation(dt, isRecordingStep) {
       }
       const eased = easeFn(t);
       e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
+      if (explodeState.useArc && e.localUp) {
+        // A hump added on top of the straight-line lerp above: zero at t=0 and t=1
+        // (exactly the same start/end as before, so landing/snap timing is untouched),
+        // peaking mid-flight so the part clears above the model instead of cutting
+        // through it. Riding on top of the existing lerp rather than replacing it
+        // keeps this a pure addition — no separate path-phase bookkeeping needed.
+        e.part.position.addScaledVector(e.localUp, Math.sin(Math.PI * eased) * explodeState.arcHeight);
+      }
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, eased);
       if (spinInTransit && t < 1) {
         if (e.spinAxis === undefined) {
