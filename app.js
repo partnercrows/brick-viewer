@@ -1619,6 +1619,151 @@ function computeAssemblyNeighbors(entries, partMaxDims, medianDim) {
   });
 }
 
+// --- Insertion / approach direction -------------------------------------------------
+// A piece must come in from the side it actually attaches on, not always straight down:
+// a brick landing on top of the build descends vertically, one clipped onto the left
+// side travels in from the left, and a face detail (an eye, a lamp) comes forward onto
+// the face rather than dropping through the head. Two goals turn out to be the same
+// test: the direction that looks natural IS the direction that is clear of what's
+// already built, because a piece can only travel in along an axis nothing is occupying.
+//
+// So: score each of the six axes by how much already-placed brick volume a sweep of this
+// part along it would run through, and take the clearest. Ties resolve in the listed
+// order, so an unobstructed part still defaults to the classic stud-down placement.
+const APPROACH_AXES = [
+  [0, 1, 0],   // from above — how most bricks genuinely go on
+  [0, 0, 1],   // from the front (face details: eyes, lamps, printed tiles)
+  [0, 0, -1],  // from the back
+  [1, 0, 0],   // from the right
+  [-1, 0, 0],  // from the left
+  [0, -1, 0],  // from below — last resort, the floor is usually in the way
+];
+const APPROACH_SWEEP_STEPS = 4;
+// How far along an axis to test, relative to the part's own span on that axis. Needs to
+// reach past an immediate neighbour to notice it, without reaching so far that unrelated
+// distant bricks make every direction look blocked.
+const APPROACH_SWEEP_REACH = 1.5;
+
+// Overlap volume of `a` (shifted by off*) against `b`. Returns 0 as soon as any axis
+// separates, so the common non-overlapping case costs one or two comparisons.
+function shiftedBoxOverlapVolume(a, b, offX, offY, offZ) {
+  const ox = Math.min(a.max.x + offX, b.max.x) - Math.max(a.min.x + offX, b.min.x);
+  if (ox <= 0) return 0;
+  const oy = Math.min(a.max.y + offY, b.max.y) - Math.max(a.min.y + offY, b.min.y);
+  if (oy <= 0) return 0;
+  const oz = Math.min(a.max.z + offZ, b.max.z) - Math.max(a.min.z + offZ, b.min.z);
+  if (oz <= 0) return 0;
+  return ox * oy * oz;
+}
+
+function computeApproachDirections(entries, { perPartDuration, groundY, medianDim }) {
+  const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
+  const size = new THREE.Vector3();
+
+  entries.forEach((e) => {
+    e.approachAxis = APPROACH_AXES[0];
+    const box = e.restWorldBox;
+    if (!box || box.isEmpty()) return;
+    box.getSize(size);
+    const footprintArea = Math.max(size.x * size.z, 1e-6);
+
+    // Only bricks that are already in place when this one starts moving can obstruct it.
+    // Ones still waiting their turn aren't in the way yet, and treating them as walls
+    // would rule out directions that are in fact wide open at that moment.
+    const placed = (e.nearby || []).filter((c) => c.delay + partDurationOf(c) <= e.delay);
+
+    let bestAxis = APPROACH_AXES[0];
+    let bestBlocked = Infinity;
+    for (const axis of APPROACH_AXES) {
+      const span = Math.max(
+        Math.abs(axis[0]) * size.x + Math.abs(axis[1]) * size.y + Math.abs(axis[2]) * size.z,
+        medianDim
+      );
+      let blocked = 0;
+      for (let s = 1; s <= APPROACH_SWEEP_STEPS; s++) {
+        const d = span * APPROACH_SWEEP_REACH * (s / APPROACH_SWEEP_STEPS);
+        const offX = axis[0] * d, offY = axis[1] * d, offZ = axis[2] * d;
+        for (const c of placed) {
+          blocked += shiftedBoxOverlapVolume(box, c.restWorldBox, offX, offY, offZ);
+        }
+        // The floor counts as an obstruction too, so "comes up from underneath" is only
+        // chosen where there is genuinely room underneath — otherwise a part attached on
+        // its underside would try to travel up through the ground plane.
+        const sunk = groundY - (box.min.y + offY);
+        if (sunk > 0) blocked += footprintArea * sunk;
+      }
+      if (blocked < bestBlocked) {
+        bestBlocked = blocked;
+        bestAxis = axis;
+        if (blocked === 0) break; // nothing beats fully clear, and earlier axes win ties
+      }
+    }
+    e.approachAxis = bestAxis;
+  });
+}
+
+// Flight path as a cubic Bezier. The point of a cubic (rather than the previous straight
+// lerp plus a sine hump) is its second control point: placing that on the approach axis,
+// standing off from the final position, makes the curve's arrival tangent EXACTLY the
+// approach direction — the piece provably slides in along its connection axis and snaps,
+// instead of merely ending up in the right spot from whatever direction. The first
+// control point lifts the piece out of the parts pile so it clears what's already built.
+//
+// Endpoints are untouched (P0 = scatter pose, P3 = rest pose), so start/landing timing
+// and the ground-clamped scatter layout carry over unchanged. With lift = 0 and the
+// approach axis pointing straight up — which is what Rain gets, since its parts already
+// start directly above their target — every control point lies on the line between the
+// endpoints, so the curve degenerates to exactly the straight vertical drop it was.
+const APPROACH_STANDOFF_MIN_FACTOR = 2;
+const APPROACH_STANDOFF_MAX_FACTOR = 1.2;
+
+function buildFlightPaths(entries, { arcHeightBase, medianDim, partMaxDims, useArc }) {
+  const worldAxis = new THREE.Vector3();
+  entries.forEach((e, i) => {
+    const axis = e.approachAxis || APPROACH_AXES[0];
+    worldAxis.set(axis[0], axis[1], axis[2]);
+
+    e.standoff = THREE.MathUtils.clamp(
+      partMaxDims[i] * 3,
+      medianDim * APPROACH_STANDOFF_MIN_FACTOR,
+      Math.max(arcHeightBase * APPROACH_STANDOFF_MAX_FACTOR, medianDim * APPROACH_STANDOFF_MIN_FACTOR)
+    );
+    e.approachWorld = worldAxis.clone();
+    e.approachLocal = worldAxis.clone().transformDirection(e.invParent).normalize();
+    e.liftHeight = useArc ? arcHeightBase : 0;
+
+    // Second control point: the stand-off on the approach axis. Fixed for this part.
+    e.ctrl2 = e.toPos.clone().addScaledVector(e.approachLocal, e.standoff);
+    e.ctrl2World = e.restWorldPos.clone().addScaledVector(e.approachWorld, e.standoff);
+
+    applyFlightLift(e);
+  });
+}
+
+// First control point: one third along the straight run (the control point that would
+// reproduce plain linear motion) plus a vertical lift. Split out because collision
+// avoidance re-runs it when it needs a higher clearance.
+function applyFlightLift(e) {
+  e.ctrl1 = e.fromPos.clone().lerp(e.toPos, 1 / 3).addScaledVector(e.localUp, e.liftHeight);
+  e.ctrl1World = e.restWorldFromPos.clone().lerp(e.restWorldPos, 1 / 3);
+  e.ctrl1World.y += e.liftHeight;
+}
+
+// Cubic Bezier evaluation, allocation-free — called per part per frame.
+function evaluateFlightPath(out, p0, c1, c2, p3, u) {
+  const iu = 1 - u;
+  const w0 = iu * iu * iu;
+  const w1 = 3 * iu * iu * u;
+  const w2 = 3 * iu * u * u;
+  const w3 = u * u * u;
+  return out
+    .set(0, 0, 0)
+    .addScaledVector(p0, w0)
+    .addScaledVector(c1, w1)
+    .addScaledVector(c2, w2)
+    .addScaledVector(p3, w3);
+}
+
 // Closest-point-on-AABB-to-sphere-center test — O(1), no allocation.
 function sphereIntersectsBox3(center, radius, box) {
   const closestX = THREE.MathUtils.clamp(center.x, box.min.x, box.max.x);
@@ -1635,38 +1780,36 @@ const COLLISION_MAX_ITERATIONS = 5;
 const COLLISION_ARC_BUMP_FACTOR = 0.35;
 
 // Localized lateral nudge for when arc height alone can't clear an obstruction (usually
-// because it's beside the flight path near touchdown, not below it). Modeled exactly
-// like the arc hump — an additive term on top of the base lerp. For each part
+// because it's beside the flight path near touchdown, not below it). For each part
 // (processed in delay order, so a later part's check already sees earlier parts'
-// finalized adjustments as fixed), sample its planned WORLD-space flight path and
-// check for overlap against parts that will ALREADY be landed at that point in time —
-// never against parts that haven't launched yet (they aren't rendered/relevant), and
-// never live, per-frame, against everyone (that's the expensive collision-detection
-// approach explicitly not being built here). On collision: increase this part's own
-// arc height (cheap, reuses the existing hump mechanism, stays exactly zero at t=0/1
-// for any height value) and re-check, up to a few tries.
+// finalized adjustments as fixed), sample its planned WORLD-space flight path — the same
+// cubic Bezier the runtime will follow, evaluated from the world-space copies of its
+// control points — and check for overlap against parts that will ALREADY be landed at
+// that point in time; never against parts that haven't launched yet (they aren't
+// rendered/relevant), and never live, per-frame, against everyone (that's the expensive
+// collision-detection approach explicitly not being built here). On collision: raise
+// this part's lift, which moves only the FIRST control point, so the arrival tangent
+// along the approach axis is preserved no matter how high the clearance has to go.
 //
-// An earlier version of this also added a sideways nudge as a second-line fallback
-// when arc alone wasn't enough. Dropped intentionally: even eased in/out smoothly, a
-// part visibly juking sideways right before landing reads as fake and disorienting —
-// nothing in a real build "sidesteps" before clicking into place — which is worse than
-// the residual clipping it was meant to cover, especially once the real fixes (bottom-
-// up support ordering + a correctly-sized scatter clear zone) already eliminated most
-// of what this was compensating for. Arc height is a real, physically-legible motion
-// (lift the part up and over); a lateral dodge wasn't.
+// An earlier version of this also added a sideways nudge as a second-line fallback when
+// extra height wasn't enough. Dropped intentionally: even eased in/out smoothly, a part
+// visibly juking sideways right before landing reads as fake and disorienting — nothing
+// in a real build "sidesteps" before clicking into place — which is worse than the
+// residual clipping it was meant to cover, especially once the real fixes (bottom-up
+// support ordering, a correctly-sized scatter clear zone, and now approaching along the
+// actual connection axis) already eliminated most of what it was compensating for.
 function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc }) {
   if (!useArc) return;
   const sampleWorldPos = new THREE.Vector3();
   const dryRunOrder = [...entries].sort((a, b) => a.delay - b.delay);
   const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
 
-  function findWorstCollision(e, arcHeight) {
+  function findWorstCollision(e) {
     const duration = partDurationOf(e);
     for (let s = 0; s < COLLISION_SAMPLE_COUNT; s++) {
       const t = s / (COLLISION_SAMPLE_COUNT - 1);
       const eased = easeFn(t);
-      sampleWorldPos.lerpVectors(e.restWorldFromPos, e.restWorldPos, eased);
-      sampleWorldPos.y += Math.sin(Math.PI * eased) * arcHeight;
+      evaluateFlightPath(sampleWorldPos, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldPos, eased);
       const absTime = e.delay + t * duration;
       for (const c of e.nearby) {
         const cLandTime = c.delay + partDurationOf(c);
@@ -1681,12 +1824,11 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
 
   dryRunOrder.forEach((e) => {
     if (!e.nearby || !e.nearby.length) return;
-    let arc = arcHeightBase;
-    let collision = findWorstCollision(e, arc);
+    let collision = findWorstCollision(e);
     for (let iter = 0; iter < COLLISION_MAX_ITERATIONS && collision; iter++) {
-      arc += arcHeightBase * COLLISION_ARC_BUMP_FACTOR;
-      e.arcHeightOverride = arc;
-      collision = findWorstCollision(e, arc);
+      e.liftHeight += arcHeightBase * COLLISION_ARC_BUMP_FACTOR;
+      applyFlightLift(e);
+      collision = findWorstCollision(e);
     }
   });
 }
@@ -1839,6 +1981,9 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       fromPos: scatteredLocalPos,
       toPos: (part.userData.restPosition || part.position).clone(),
       localUp,
+      // Needed after this map returns, to express the chosen world-space approach
+      // direction in this part's own parent space (see computeApproachDirections).
+      invParent: invParent.clone(),
       fromQuat: fromQuat.clone(),
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       delay: 0,
@@ -1883,8 +2028,16 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // Collision-aware movement: precomputed once here (not reactively per frame) so any
   // correction is a value already fixed and eased in continuously — see
   // precomputeCollisionAvoidance's comment for why that's what keeps this from ever
-  // visibly "popping".
+  // visibly "popping". Order matters: neighbours feed the approach-direction choice,
+  // which fixes each part's arrival axis, which the flight paths are then built around,
+  // and only then is any extra clearance layered on without disturbing that axis.
   computeAssemblyNeighbors(explodeParts, partMaxDims, medianDim);
+  computeApproachDirections(explodeParts, {
+    perPartDuration,
+    groundY: ground.position.y,
+    medianDim,
+  });
+  buildFlightPaths(explodeParts, { arcHeightBase: arcHeight, medianDim, partMaxDims, useArc });
   precomputeCollisionAvoidance(explodeParts, {
     arcHeightBase: arcHeight,
     perPartDuration,
@@ -4002,10 +4155,10 @@ window.__debugAssemblyBoxes = function () {
   });
 };
 
-// Debug-only aid: internal collision-avoidance state per entry (not just the rendered
-// box like __debugAssemblyBoxes above) — for diagnosing WHY a specific pair still
-// clips despite precomputeCollisionAvoidance running (e.g. neighbor list too narrow,
-// arc override never engaged, sample resolution missing the exact collision window).
+// Debug-only aid: internal path/collision state per entry (not just the rendered box
+// like __debugAssemblyBoxes above) — for diagnosing WHY a specific pair still clips, or
+// why a part comes in from an unexpected side (neighbor list too narrow, approach axis
+// mis-detected, clearance never raised, sample resolution missing the collision window).
 window.__debugCollisionState = function () {
   return explodeParts.map((e) => ({
     name: e.part.name || e.part.uuid,
@@ -4013,7 +4166,9 @@ window.__debugCollisionState = function () {
     duration: perPartDuration * (e.durationScale || 1),
     restRadius: e.restRadius,
     nearby: (e.nearby || []).map((c) => c.part.name || c.part.uuid),
-    arcHeightOverride: e.arcHeightOverride,
+    approachAxis: e.approachAxis,
+    standoff: e.standoff,
+    liftHeight: e.liftHeight,
   }));
 };
 
@@ -4040,26 +4195,22 @@ function stepSimulation(dt, isRecordingStep) {
         playSnapSound();
       }
       const eased = easeFn(t);
-      e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
-      if (explodeState.useArc && e.localUp) {
-        // A hump added on top of the straight-line lerp above: zero at t=0 and t=1
-        // (exactly the same start/end as before, so landing/snap timing is untouched),
-        // peaking mid-flight so the part clears above the model instead of cutting
-        // through it. Riding on top of the existing lerp rather than replacing it
-        // keeps this a pure addition — no separate path-phase bookkeeping needed.
-        // Per-part override when precomputeCollisionAvoidance found the shared/default
-        // height insufficient to clear a specific already-landed neighbor.
-        const arcHeight = e.arcHeightOverride !== undefined ? e.arcHeightOverride : explodeState.arcHeight;
-        e.part.position.addScaledVector(e.localUp, Math.sin(Math.PI * eased) * arcHeight);
+      // Cubic Bezier through the part's own precomputed control points: lifted out of the
+      // pile by the first, brought in along its actual connection axis by the second (see
+      // buildFlightPaths / computeApproachDirections). Endpoints are the untouched scatter
+      // and rest poses, so landing/snap timing is exactly as before.
+      if (e.ctrl1) {
+        evaluateFlightPath(e.part.position, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, eased);
+      } else {
+        e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
       }
       if (flightStyle === 'float' && t < 1) {
-        // "Melayang": a gentle extra bob layered on top of the same base lerp+arc path
-        // — a few soft up/down cycles that die out to exactly zero by landing (the
-        // envelope reuses the same sin(pi*eased) shape as the arc hump itself, so it's
-        // zero at both t=0 and t=1 with no separate decay bookkeeping needed), reading
-        // as a light hovering drift rather than a purely mechanical straight glide.
+        // "Melayang": a gentle extra bob layered on top of the base path — a few soft
+        // up/down cycles under a sin(pi*eased) envelope that is exactly zero at both t=0
+        // and t=1, so it never disturbs the scatter pose, the landing, or the approach
+        // axis the path arrives on; it just reads as a light hovering drift on the way.
         const envelope = Math.sin(Math.PI * eased);
-        const bobAmplitude = (e.arcHeightOverride !== undefined ? e.arcHeightOverride : explodeState.arcHeight) * 0.18;
+        const bobAmplitude = (e.liftHeight !== undefined ? e.liftHeight : explodeState.arcHeight) * 0.18;
         const bob = Math.sin(eased * Math.PI * FLOAT_BOB_CYCLES) * bobAmplitude * envelope;
         e.part.position.addScaledVector(e.localUp, bob);
       }
