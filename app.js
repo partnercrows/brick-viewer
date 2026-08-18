@@ -1207,6 +1207,47 @@ function getRestWorldPosition(part, target) {
   return target;
 }
 
+// Real, rendered-geometry world AABB of `part` at its assembled REST pose (not live
+// position — see getRestWorldPosition's comment above for why: the part is very often
+// sitting scattered, not assembled, whenever this runs). Composes the FULL rest
+// transform (position + rotation), not just a point, through the same ancestor chain —
+// used both to build the physical support graph (who rests on whom) and to precompute
+// flight-path collision avoidance. Cached forever: a part's rest pose never changes
+// after load.
+const restBoxMatrixScratch = new THREE.Matrix4();
+const restBoxCornerScratch = new THREE.Vector3();
+function getRestWorldAABB(part) {
+  if (part.userData.restWorldBox) return part.userData.restWorldBox;
+  const localBox = getLocalBoundingBox(part);
+  const box = new THREE.Box3();
+  if (localBox.isEmpty()) {
+    part.userData.restWorldBox = box;
+    return box;
+  }
+  let matrix = new THREE.Matrix4().compose(
+    part.userData.restPosition || part.position,
+    part.userData.restQuaternion || part.quaternion,
+    part.scale
+  );
+  let node = part.parent;
+  while (node) {
+    const isPart = node.userData && node.userData.type === 'Part';
+    const pos = isPart && node.userData.restPosition ? node.userData.restPosition : node.position;
+    const quat = isPart && node.userData.restQuaternion ? node.userData.restQuaternion : node.quaternion;
+    restBoxMatrixScratch.compose(pos, quat, node.scale);
+    matrix.premultiply(restBoxMatrixScratch);
+    node = node.parent;
+  }
+  BOX_CORNER_OFFSETS.forEach(([fx, fy, fz]) => {
+    restBoxCornerScratch
+      .set(fx ? localBox.max.x : localBox.min.x, fy ? localBox.max.y : localBox.min.y, fz ? localBox.max.z : localBox.min.z)
+      .applyMatrix4(matrix);
+    box.expandByPoint(restBoxCornerScratch);
+  });
+  part.userData.restWorldBox = box;
+  return box;
+}
+
 // --- Scatter layouts ---
 // Every layout keeps a "clearRadius" around `center` empty, so the main model being
 // built always has a clean, undisturbed stage — spare parts never sit on top of it.
@@ -1298,10 +1339,10 @@ function computeNeatRingLayout(parts, center, clearRadius) {
 }
 
 // Each part drops straight down from directly above its own final resting spot,
-// instead of scattering outward — paired with the "rain" build style's bottom-to-top
-// ordering (sortByHeight), so nothing ever falls through where a lower part hasn't
-// landed yet. A randomized extra height per part staggers arrival slightly, reading
-// more like natural rainfall than a perfectly synchronized drop.
+// instead of scattering outward — paired with the physical support-graph build order
+// (see computeSupportGraph/topoSortBySupport), so nothing ever falls through where a
+// lower part hasn't landed yet. A randomized extra height per part staggers arrival
+// slightly, reading more like natural rainfall than a perfectly synchronized drop.
 function computeRainLayout(parts, center, clearRadius) {
   const worldPos = new THREE.Vector3();
   return parts.map((part) => {
@@ -1358,24 +1399,216 @@ function resolveLayoutOverlaps(parts, layout, iterations = 30) {
   }
 }
 
-function sortByBuildStep(parts) {
-  return [...parts].sort((a, b) => {
-    const sa = a.userData && typeof a.userData.startingBuildingStep === 'number' ? a.userData.startingBuildingStep : 0;
-    const sb = b.userData && typeof b.userData.startingBuildingStep === 'number' ? b.userData.startingBuildingStep : 0;
-    return sa - sb;
+// Scaled to a PART-sized reference (typicalPartDim, e.g. medianDim — a single brick's
+// rough extent), not modelMaxDim: the whole model's own extent can be enormous for a
+// large, spread-out set (meters of LDU for something like a UCS Millennium Falcon),
+// which would make the Y-tolerance far too loose, matching unrelated parts across
+// completely different heights as "touching" — producing a near-complete/cyclic graph
+// whose topological sort then degenerates into its O(n) cycle-fallback on nearly every
+// removal, i.e. effectively O(n^2) on top of the O(n^2) graph construction itself.
+// A part "rests on" another when its bottom sits within this tolerance of the other's
+// top — should only ever need to be a small fraction of ONE part's own size.
+const SUPPORT_Y_TOLERANCE_FACTOR = 0.05;
+// Overlap area as a fraction of the SMALLER footprint, not either box's own area —
+// correctly treats "big panel balanced on one small peg" as real support (the peg is
+// fully covered) even though the panel's own footprint is barely touched by it.
+const SUPPORT_XZ_MIN_OVERLAP_FRACTION = 0.02;
+
+// Map<Part, Set<Part>>: supports.get(A) = the set of parts A directly rests ON — each
+// must be placed before A in build order. Built once per prepareAssembly() call from
+// each part's REAL rest-pose world AABB (getRestWorldAABB), not from LDraw step numbers
+// or raw height — genuine physical "what holds up what" derived from rendered geometry.
+// A part resting on nothing (ground, or a lateral-only connection like a technic pin/
+// clip this vertical-stacking model doesn't detect) simply gets an empty Set, which is
+// exactly what a topological sort's root tier means — no special "is this the ground?"
+// case needed.
+function computeSupportGraph(parts, typicalPartDim) {
+  const yTol = Math.max(typicalPartDim * SUPPORT_Y_TOLERANCE_FACTOR, 1e-4);
+  const boxes = parts.map(getRestWorldAABB);
+  const supports = new Map(parts.map((p) => [p, new Set()]));
+
+  for (let i = 0; i < parts.length; i++) {
+    const boxA = boxes[i];
+    if (boxA.isEmpty()) continue;
+    const bottomA = boxA.min.y;
+    for (let j = 0; j < parts.length; j++) {
+      if (i === j) continue;
+      const boxB = boxes[j];
+      if (boxB.isEmpty()) continue;
+      if (Math.abs(bottomA - boxB.max.y) > yTol) continue;
+      const overlapX = Math.min(boxA.max.x, boxB.max.x) - Math.max(boxA.min.x, boxB.min.x);
+      const overlapZ = Math.min(boxA.max.z, boxB.max.z) - Math.max(boxA.min.z, boxB.min.z);
+      if (overlapX <= 0 || overlapZ <= 0) continue;
+      const areaA = (boxA.max.x - boxA.min.x) * (boxA.max.z - boxA.min.z) || 1e-9;
+      const areaB = (boxB.max.x - boxB.min.x) * (boxB.max.z - boxB.min.z) || 1e-9;
+      if ((overlapX * overlapZ) / Math.min(areaA, areaB) < SUPPORT_XZ_MIN_OVERLAP_FRACTION) continue;
+      supports.get(parts[i]).add(parts[j]);
+    }
+  }
+  return supports;
+}
+
+// Deterministic tie-break within one topological-sort tier (parts with no ordering
+// constraint relative to each other — e.g. independent left/right supports on the same
+// base). Priority: the LDraw file's own `0 STEP` author intent (unless this build style
+// prefers raw height, i.e. Rain) -> height -> back-to-front (Z) -> left-to-right (X) ->
+// original parse order as a final, always-decisive fallback.
+function buildTierComparator(parts, { preferBuildStep, preferHeight }) {
+  const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
+  const indexByPart = new Map(parts.map((p, i) => [p, i]));
+
+  return function compare(a, b) {
+    if (preferBuildStep) {
+      const sa = (a.userData && typeof a.userData.startingBuildingStep === 'number') ? a.userData.startingBuildingStep : 0;
+      const sb = (b.userData && typeof b.userData.startingBuildingStep === 'number') ? b.userData.startingBuildingStep : 0;
+      if (sa !== sb) return sa - sb;
+    }
+    const pa = posByPart.get(a);
+    const pb = posByPart.get(b);
+    if (preferHeight && pa.y !== pb.y) return pa.y - pb.y;
+    if (pa.z !== pb.z) return pa.z - pb.z;
+    if (pa.x !== pb.x) return pa.x - pb.x;
+    return indexByPart.get(a) - indexByPart.get(b);
+  };
+}
+
+// BFS-layered topological sort (a tiered Kahn's algorithm): parts with no remaining
+// dependency form one "tier", sorted deterministically via tierCompare, then removed —
+// unlocking the next tier. Guarantees every part's physical supports appear strictly
+// earlier in the returned order, with ties within a tier broken consistently instead of
+// falling back to incidental array/file order.
+function topoSortBySupport(parts, supportGraph, tierCompare) {
+  const remainingDeps = new Map(parts.map((p) => [p, new Set(supportGraph.get(p))]));
+  const dependents = new Map(parts.map((p) => [p, []]));
+  parts.forEach((p) => supportGraph.get(p).forEach((sup) => {
+    if (dependents.has(sup)) dependents.get(sup).push(p);
+  }));
+
+  const placed = new Set();
+  const result = [];
+  let frontier = parts.filter((p) => remainingDeps.get(p).size === 0);
+
+  while (result.length < parts.length) {
+    if (frontier.length === 0) {
+      // Shouldn't occur for physically valid geometry, but real-world LDraw models can
+      // have slightly imprecise/ambiguous contact that produces a cycle. Force exactly
+      // one remaining part out using the same tie-break heuristic, rather than hanging.
+      const remaining = parts.filter((p) => !placed.has(p));
+      frontier = [remaining.slice().sort(tierCompare)[0]];
+    }
+    frontier.sort(tierCompare);
+    frontier.forEach((p) => { result.push(p); placed.add(p); });
+    const nextFrontierSet = new Set();
+    frontier.forEach((p) => {
+      dependents.get(p).forEach((dep) => {
+        const deps = remainingDeps.get(dep);
+        deps.delete(p);
+        if (deps.size === 0 && !placed.has(dep)) nextFrontierSet.add(dep);
+      });
+    });
+    frontier = [...nextFrontierSet];
+  }
+  return result;
+}
+
+// Broad-phase: for each part, the short list of OTHER parts close enough to its rest
+// position to ever matter for collision-avoidance sampling below. This is still a
+// one-time, prepare-time pass (not per-frame), but there's no reason to check every
+// part against every other part for models with hundreds/thousands of parts when only
+// spatially-close pairs can ever actually collide.
+function computeAssemblyNeighbors(entries, partMaxDims, medianDim) {
+  const RADIUS_FACTOR = 3.5;
+  entries.forEach((e, i) => {
+    const r = Math.max(partMaxDims[i], medianDim) * RADIUS_FACTOR;
+    e.nearby = entries.filter((c, j) => j !== i && e.restWorldPos.distanceTo(c.restWorldPos) < r + c.restRadius);
   });
 }
 
-// bottom-of-the-model first, for the "rain" build style — precompute each part's rest
-// height once rather than re-walking the ancestor chain on every comparator call
-function sortByHeight(parts) {
-  const worldPos = new THREE.Vector3();
-  const heights = new Map();
-  parts.forEach((part) => {
-    getRestWorldPosition(part, worldPos);
-    heights.set(part, worldPos.y);
+// Closest-point-on-AABB-to-sphere-center test — O(1), no allocation.
+function sphereIntersectsBox3(center, radius, box) {
+  const closestX = THREE.MathUtils.clamp(center.x, box.min.x, box.max.x);
+  const closestY = THREE.MathUtils.clamp(center.y, box.min.y, box.max.y);
+  const closestZ = THREE.MathUtils.clamp(center.z, box.min.z, box.max.z);
+  const dx = center.x - closestX;
+  const dy = center.y - closestY;
+  const dz = center.z - closestZ;
+  return dx * dx + dy * dy + dz * dz < radius * radius;
+}
+
+const COLLISION_SAMPLE_COUNT = 24; // one-time prepare-time cost, not per-frame — cheap to raise
+const COLLISION_MAX_ITERATIONS = 5;
+const COLLISION_ARC_BUMP_FACTOR = 0.35;
+
+// Localized lateral nudge for when arc height alone can't clear an obstruction (usually
+// because it's beside the flight path near touchdown, not below it). Modeled exactly
+// like the arc hump — an additive term on top of the base lerp — except windowed to a
+// raised-cosine bump that's analytically zero at both window edges, so it never
+// perturbs anything outside the specific segment where a collision was actually found,
+// and can never create a discontinuity at the true flight start/end.
+function applyLateralFallback(e, collision) {
+  const away = e.restWorldPos.clone().sub(collision.candidate.restWorldPos);
+  if (away.lengthSq() < 1e-6) away.set(1, 0, 0);
+  away.normalize();
+  e.avoidOffsetDir = away.transformDirection(e.invParent).normalize();
+  e.avoidOffsetAmount = Math.min(e.restRadius * 0.6, modelMaxDim * 0.1);
+  const half = 0.2;
+  e.avoidWindow = {
+    start: Math.max(0.02, collision.easedT - half),
+    end: Math.min(0.98, collision.easedT + half * 0.6),
+  };
+}
+
+// For each part (processed in delay order, so a later part's check already sees
+// earlier parts' finalized adjustments as fixed), sample its planned WORLD-space flight
+// path and check for overlap against parts that will ALREADY be landed at that point in
+// time — never against parts that haven't launched yet (they aren't rendered/relevant),
+// and never live, per-frame, against everyone (that's the expensive collision-detection
+// approach explicitly not being built here). On collision: first try increasing this
+// part's own arc height (cheap, reuses the existing hump mechanism, stays exactly zero
+// at t=0/1 for any height value); if that alone doesn't clear it after a few tries
+// (typically means the obstruction is beside the path, not below it), add the small
+// windowed lateral nudge from applyLateralFallback. Runs ONCE here, never reactively
+// per frame in stepSimulation — a value fixed in advance and eased in continuously can
+// never visibly "pop" the way a live per-frame correction would.
+function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc }) {
+  const sampleWorldPos = new THREE.Vector3();
+  const dryRunOrder = [...entries].sort((a, b) => a.delay - b.delay);
+  const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
+
+  function findWorstCollision(e, arcHeight) {
+    const duration = partDurationOf(e);
+    for (let s = 0; s < COLLISION_SAMPLE_COUNT; s++) {
+      const t = s / (COLLISION_SAMPLE_COUNT - 1);
+      const eased = easeFn(t);
+      sampleWorldPos.lerpVectors(e.restWorldFromPos, e.restWorldPos, eased);
+      if (useArc) sampleWorldPos.y += Math.sin(Math.PI * eased) * arcHeight;
+      const absTime = e.delay + t * duration;
+      for (const c of e.nearby) {
+        const cLandTime = c.delay + partDurationOf(c);
+        if (cLandTime > absTime) continue; // c isn't landed yet at this sample point
+        if (sphereIntersectsBox3(sampleWorldPos, e.restRadius, c.restWorldBox)) {
+          return { easedT: eased, candidate: c };
+        }
+      }
+    }
+    return null;
+  }
+
+  dryRunOrder.forEach((e) => {
+    if (!e.nearby || !e.nearby.length) return;
+    let arc = arcHeightBase;
+    let collision = findWorstCollision(e, useArc ? arc : 0);
+    if (!collision) return;
+
+    if (useArc) {
+      for (let iter = 0; iter < COLLISION_MAX_ITERATIONS && collision; iter++) {
+        arc += arcHeightBase * COLLISION_ARC_BUMP_FACTOR;
+        e.arcHeightOverride = arc;
+        collision = findWorstCollision(e, arc);
+      }
+    }
+    if (collision) applyLateralFallback(e, collision);
   });
-  return [...parts].sort((a, b) => heights.get(a) - heights.get(b));
 }
 
 function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
@@ -1501,16 +1734,41 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     const sizeRatio = partMaxDims[i] / medianDim;
     const durationScale = THREE.MathUtils.clamp(Math.pow(sizeRatio, 0.35), 0.75, 1.6);
 
+    // Real rest-pose world AABB (reused for both the support-dependency graph and the
+    // flight-path collision-avoidance precompute below) — center/radius derived from it
+    // once here so neither pass needs to redo the corner-transform work.
+    const restWorldBox = getRestWorldAABB(part);
+    // Center + radius of the part's REST bounding box in world space — used as the
+    // moving/reference point for collision sampling below. (Measured empirically to
+    // track actual rendered clipping better than the part's raw origin/pivot point,
+    // which for many LDraw parts sits off-center — e.g. bottom-of-studs — and is a less
+    // representative anchor for "where does this part's volume actually sit".)
+    const restWorldPos = restWorldBox.isEmpty()
+      ? (part.userData.restPosition || part.position).clone()
+      : restWorldBox.getCenter(new THREE.Vector3());
+    const restRadius = restWorldBox.isEmpty()
+      ? partMaxDims[i] * 0.5
+      : restWorldBox.getSize(new THREE.Vector3()).length() * 0.5;
+
     return {
       part,
       fromPos: scatteredLocalPos,
       toPos: (part.userData.restPosition || part.position).clone(),
       localUp,
+      invParent: invParent.clone(),
       fromQuat: fromQuat.clone(),
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       delay: 0,
       landed: false,
       durationScale,
+      restWorldBox,
+      restWorldPos,
+      restRadius,
+      // Scattered starting position in WORLD space, already adjusted for the
+      // minAllowedY floor clamp above — the world-space counterpart of fromPos, needed
+      // because collision-avoidance sampling has to compare different parts' paths in a
+      // shared space, unlike the arc hump which stays purely local per-part.
+      restWorldFromPos: scatteredWorldPos.clone(),
     };
   });
 
@@ -1523,9 +1781,29 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   renderer.shadowMap.needsUpdate = true;
 
   const entryByPart = new Map(explodeParts.map((e) => [e.part, e]));
-  const orderFn = activePreset && activePreset.orderBy === 'height' ? sortByHeight : sortByBuildStep;
-  orderFn(targetParts).forEach((part, i) => {
+  // Physical build order: a real support-dependency graph (who rests on whom, from
+  // rendered geometry) topologically sorted, instead of trusting the LDraw file's own
+  // `0 STEP` numbers or raw height alone — see computeSupportGraph/topoSortBySupport.
+  // Applies to every build style, including Rain (see buildTierComparator's comment for
+  // why height alone isn't quite enough even there).
+  const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
+  const supportGraph = computeSupportGraph(targetParts, medianDim);
+  const tierCompare = buildTierComparator(targetParts, { preferBuildStep: !preferHeight, preferHeight });
+  const buildOrder = topoSortBySupport(targetParts, supportGraph, tierCompare);
+  buildOrder.forEach((part, i) => {
     entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
+  });
+
+  // Collision-aware movement: precomputed once here (not reactively per frame) so any
+  // correction is a value already fixed and eased in continuously — see
+  // precomputeCollisionAvoidance's comment for why that's what keeps this from ever
+  // visibly "popping".
+  computeAssemblyNeighbors(explodeParts, partMaxDims, medianDim);
+  precomputeCollisionAvoidance(explodeParts, {
+    arcHeightBase: arcHeight,
+    perPartDuration,
+    easeFn: EASING_FNS[(activePreset && activePreset.easing) || 'smoothstep'] || easeAssembly,
+    useArc,
   });
 
   explodeParts.forEach((e) => {
@@ -3649,7 +3927,20 @@ function stepSimulation(dt, isRecordingStep) {
         // peaking mid-flight so the part clears above the model instead of cutting
         // through it. Riding on top of the existing lerp rather than replacing it
         // keeps this a pure addition — no separate path-phase bookkeeping needed.
-        e.part.position.addScaledVector(e.localUp, Math.sin(Math.PI * eased) * explodeState.arcHeight);
+        // Per-part override when precomputeCollisionAvoidance found the shared/default
+        // height insufficient to clear a specific already-landed neighbor.
+        const arcHeight = e.arcHeightOverride !== undefined ? e.arcHeightOverride : explodeState.arcHeight;
+        e.part.position.addScaledVector(e.localUp, Math.sin(Math.PI * eased) * arcHeight);
+      }
+      if (e.avoidOffsetDir && eased > e.avoidWindow.start && eased < e.avoidWindow.end) {
+        // Fallback lateral nudge from precomputeCollisionAvoidance/applyLateralFallback,
+        // for the rarer case where arc height alone couldn't clear an obstruction beside
+        // the path rather than below it. Raised-cosine window is zero at both edges, so
+        // most parts (avoidOffsetDir === undefined) skip this branch entirely and the
+        // ones that don't see no discontinuity at the window boundaries.
+        const { start, end } = e.avoidWindow;
+        const w = 0.5 * (1 - Math.cos((2 * Math.PI * (eased - start)) / (end - start)));
+        e.part.position.addScaledVector(e.avoidOffsetDir, w * e.avoidOffsetAmount);
       }
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, eased);
       if (spinInTransit && t < 1) {
