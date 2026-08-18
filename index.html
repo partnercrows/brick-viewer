@@ -224,6 +224,14 @@
             <option value="neat">Rapi dekat model</option>
           </select>
         </div>
+        <div class="field-row">
+          <span>Gaya terbang</span>
+          <select id="flightStyle" style="width:auto;">
+            <option value="normal" selected>Normal</option>
+            <option value="spin">Berputar</option>
+            <option value="float">Melayang</option>
+          </select>
+        </div>
         <label class="row">Kecepatan rakit/keping <input id="pieceSpeed" type="range" min="0.2" max="1.5" step="0.05" value="0.6" /></label>
         <label class="row">Durasi target otomatis <input id="autoTargetDuration" type="checkbox" /></label>
         <div class="field-row">
@@ -242,7 +250,7 @@
           </select>
         </div>
         <div class="hint">Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing.</div>
-        <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="2.5" /></label>
+        <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="1.2" /></label>
         <div class="field-row">
           <span>Respons kamera</span>
           <span class="hint">Pelan</span>

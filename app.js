@@ -320,8 +320,10 @@ const EASING_FNS = {
 
 const BUILD_STYLE_PRESETS = {
   // "Smooth Build" is the neutral baseline — it deliberately leaves cameraFollow
-  // untouched (the checkbox's own default, checked, already gives it Cinematic Camera)
-  smooth: { pieceSpeed: 0.6, overlap: 0.15, spinInTransit: true },
+  // untouched (the checkbox's own default, checked, already gives it Cinematic Camera).
+  // The in-transit tumble it used to always add is now its own independent "Gaya
+  // terbang" choice (Berputar) instead of being tied to this one build style.
+  smooth: { pieceSpeed: 0.6, overlap: 0.15 },
   // fast + static wide shot: a lingering per-part dolly would fight the snappy pace
   fast: { pieceSpeed: 0.25, overlap: 0.05, cameraFollow: false },
   // slower and deliberately dramatic, with the camera dollying to each brick
@@ -356,6 +358,7 @@ const autoTargetDurationEl = document.getElementById('autoTargetDuration');
 const targetDurationSecondsEl = document.getElementById('targetDurationSeconds');
 const targetDurationReadoutEl = document.getElementById('targetDurationReadout');
 const scatterLayoutEl = document.getElementById('scatterLayout');
+const flightStyleEl = document.getElementById('flightStyle');
 const resetViewBtn = document.getElementById('resetView');
 const prepareAllBtn = document.getElementById('prepareAll');
 const prepareSelectedBtn = document.getElementById('prepareSelected');
@@ -1011,6 +1014,49 @@ function setEdgesVisible(root, visible) {
   });
 }
 
+// LEGO's actual ABS plastic isn't just "low roughness" — it has a thin, distinctly
+// crisp lacquer-like sheen on top of the base color that stays sharp regardless of how
+// matte/doff the underlying plastic looks (a satin-finish part still has a tight little
+// specular highlight, it doesn't go fully diffuse). A plain MeshStandardMaterial can't
+// represent that second reflective layer at all, which is why bricks read as flat/cheap
+// "generic plastic" no matter how the Glossy<->Doff roughness slider is tuned — that
+// slider only ever had ONE reflective layer to work with. Upgrading to
+// MeshPhysicalMaterial's clearcoat adds the second layer; base roughness (the existing
+// slider) still governs the underlying color coat underneath it.
+const BRICK_CLEARCOAT = 0.6;
+const BRICK_CLEARCOAT_ROUGHNESS = 0.15;
+
+// Runs once right after a model is loaded/committed, before any selection/recolor pass
+// has a chance to lazily snapshot `mesh.material` into userData.originalMaterial/
+// baseMaterial (setPartHighlighted/applyColorToPart/applyColorTheme). As long as this
+// upgrade happens first, every later `.clone()` of that snapshot naturally stays a
+// MeshPhysicalMaterial with clearcoat intact — no other call site needs to change.
+function upgradeMaterialsToClearcoat(root) {
+  root.traverse((node) => {
+    if (!node.isMesh) return;
+    const upgrade = (m) => {
+      if (!m || m.isMeshPhysicalMaterial) return m;
+      const phys = new THREE.MeshPhysicalMaterial();
+      // MeshPhysicalMaterial.copy() assumes ITS OWN clearcoat/sheen/etc. fields also
+      // exist on the source (it's designed for copying between two Physical
+      // materials), and crashes trying to `.copy()` a Vector2 that's undefined on a
+      // plain MeshStandardMaterial source — so copy over just the common fields
+      // LDrawLoader's materials actually use, by hand, instead of the built-in copy().
+      ['color', 'roughness', 'metalness', 'opacity', 'transparent', 'map', 'side',
+        'alphaTest', 'depthWrite', 'depthTest', 'polygonOffset', 'polygonOffsetFactor',
+        'polygonOffsetUnits', 'vertexColors', 'flatShading', 'emissive', 'emissiveIntensity',
+      ].forEach((key) => {
+        if (key in m) phys[key] = m[key] && m[key].isColor ? m[key].clone() : m[key];
+      });
+      phys.clearcoat = BRICK_CLEARCOAT;
+      phys.clearcoatRoughness = BRICK_CLEARCOAT_ROUGHNESS;
+      m.dispose();
+      return phys;
+    };
+    node.material = Array.isArray(node.material) ? node.material.map(upgrade) : upgrade(node.material);
+  });
+}
+
 // --- Surface finish (glossy <-> doff): mutates roughness on every material a mesh
 // currently uses AND on its tracked base/original materials, so recolored or
 // highlighted parts keep respecting the chosen finish too ---
@@ -1319,7 +1365,12 @@ function computeNeatRingLayout(parts, center, clearRadius) {
   const n = parts.length;
   const baseY = ground.position.y;
   const targetArcSpacing = modelMaxDim * 0.22;
-  const baseRadius = clearRadius + modelMaxDim * 0.1;
+  // Wider margin than the other layouts' — this ring hugs closer to the model by
+  // design, so its innermost ring needs a bigger buffer past clearRadius to actually
+  // clear the model's footprint instead of grazing it (was 0.1, too tight: parts
+  // flying in from here could still clip the model itself before ever reaching
+  // another part).
+  const baseRadius = clearRadius + modelMaxDim * 0.3;
   const ringStep = modelMaxDim * 0.16;
 
   const positions = [];
@@ -1453,7 +1504,7 @@ function computeSupportGraph(parts, typicalPartDim) {
 // base). Priority: the LDraw file's own `0 STEP` author intent (unless this build style
 // prefers raw height, i.e. Rain) -> height -> back-to-front (Z) -> left-to-right (X) ->
 // original parse order as a final, always-decisive fallback.
-function buildTierComparator(parts, { preferBuildStep, preferHeight }) {
+function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1 }) {
   const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
   const indexByPart = new Map(parts.map((p, i) => [p, i]));
 
@@ -1465,7 +1516,15 @@ function buildTierComparator(parts, { preferBuildStep, preferHeight }) {
     }
     const pa = posByPart.get(a);
     const pb = posByPart.get(b);
-    if (preferHeight && pa.y !== pb.y) return pa.y - pb.y;
+    // Height (ascending = physically lower first) is ALWAYS a tie-break, not just for
+    // Rain — a part that ends up higher/covering should generally be built AFTER
+    // whatever it would otherwise enclose, even without a detected direct vertical
+    // "rests on" relationship (e.g. a side-attached leg vs. a shell that sits above and
+    // around it, both at the same rest-tier since neither literally rests on the
+    // other). Without this, two parts tying on `0 STEP` (or a model with no step data
+    // at all) fell straight through to Z/X, which has no opinion on "should this be
+    // covered yet" and could easily place the cover before the thing beside it.
+    if (Math.abs(pa.y - pb.y) > heightTolerance) return pa.y - pb.y;
     if (pa.z !== pb.z) return pa.z - pb.z;
     if (pa.x !== pb.x) return pa.x - pb.x;
     return indexByPart.get(a) - indexByPart.get(b);
@@ -1541,36 +1600,26 @@ const COLLISION_ARC_BUMP_FACTOR = 0.35;
 
 // Localized lateral nudge for when arc height alone can't clear an obstruction (usually
 // because it's beside the flight path near touchdown, not below it). Modeled exactly
-// like the arc hump — an additive term on top of the base lerp — except windowed to a
-// raised-cosine bump that's analytically zero at both window edges, so it never
-// perturbs anything outside the specific segment where a collision was actually found,
-// and can never create a discontinuity at the true flight start/end.
-function applyLateralFallback(e, collision) {
-  const away = e.restWorldPos.clone().sub(collision.candidate.restWorldPos);
-  if (away.lengthSq() < 1e-6) away.set(1, 0, 0);
-  away.normalize();
-  e.avoidOffsetDir = away.transformDirection(e.invParent).normalize();
-  e.avoidOffsetAmount = Math.min(e.restRadius * 0.6, modelMaxDim * 0.1);
-  const half = 0.2;
-  e.avoidWindow = {
-    start: Math.max(0.02, collision.easedT - half),
-    end: Math.min(0.98, collision.easedT + half * 0.6),
-  };
-}
-
-// For each part (processed in delay order, so a later part's check already sees
-// earlier parts' finalized adjustments as fixed), sample its planned WORLD-space flight
-// path and check for overlap against parts that will ALREADY be landed at that point in
-// time — never against parts that haven't launched yet (they aren't rendered/relevant),
-// and never live, per-frame, against everyone (that's the expensive collision-detection
-// approach explicitly not being built here). On collision: first try increasing this
-// part's own arc height (cheap, reuses the existing hump mechanism, stays exactly zero
-// at t=0/1 for any height value); if that alone doesn't clear it after a few tries
-// (typically means the obstruction is beside the path, not below it), add the small
-// windowed lateral nudge from applyLateralFallback. Runs ONCE here, never reactively
-// per frame in stepSimulation — a value fixed in advance and eased in continuously can
-// never visibly "pop" the way a live per-frame correction would.
+// like the arc hump — an additive term on top of the base lerp. For each part
+// (processed in delay order, so a later part's check already sees earlier parts'
+// finalized adjustments as fixed), sample its planned WORLD-space flight path and
+// check for overlap against parts that will ALREADY be landed at that point in time —
+// never against parts that haven't launched yet (they aren't rendered/relevant), and
+// never live, per-frame, against everyone (that's the expensive collision-detection
+// approach explicitly not being built here). On collision: increase this part's own
+// arc height (cheap, reuses the existing hump mechanism, stays exactly zero at t=0/1
+// for any height value) and re-check, up to a few tries.
+//
+// An earlier version of this also added a sideways nudge as a second-line fallback
+// when arc alone wasn't enough. Dropped intentionally: even eased in/out smoothly, a
+// part visibly juking sideways right before landing reads as fake and disorienting —
+// nothing in a real build "sidesteps" before clicking into place — which is worse than
+// the residual clipping it was meant to cover, especially once the real fixes (bottom-
+// up support ordering + a correctly-sized scatter clear zone) already eliminated most
+// of what this was compensating for. Arc height is a real, physically-legible motion
+// (lift the part up and over); a lateral dodge wasn't.
 function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc }) {
+  if (!useArc) return;
   const sampleWorldPos = new THREE.Vector3();
   const dryRunOrder = [...entries].sort((a, b) => a.delay - b.delay);
   const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
@@ -1581,7 +1630,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       const t = s / (COLLISION_SAMPLE_COUNT - 1);
       const eased = easeFn(t);
       sampleWorldPos.lerpVectors(e.restWorldFromPos, e.restWorldPos, eased);
-      if (useArc) sampleWorldPos.y += Math.sin(Math.PI * eased) * arcHeight;
+      sampleWorldPos.y += Math.sin(Math.PI * eased) * arcHeight;
       const absTime = e.delay + t * duration;
       for (const c of e.nearby) {
         const cLandTime = c.delay + partDurationOf(c);
@@ -1597,17 +1646,12 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   dryRunOrder.forEach((e) => {
     if (!e.nearby || !e.nearby.length) return;
     let arc = arcHeightBase;
-    let collision = findWorstCollision(e, useArc ? arc : 0);
-    if (!collision) return;
-
-    if (useArc) {
-      for (let iter = 0; iter < COLLISION_MAX_ITERATIONS && collision; iter++) {
-        arc += arcHeightBase * COLLISION_ARC_BUMP_FACTOR;
-        e.arcHeightOverride = arc;
-        collision = findWorstCollision(e, arc);
-      }
+    let collision = findWorstCollision(e, arc);
+    for (let iter = 0; iter < COLLISION_MAX_ITERATIONS && collision; iter++) {
+      arc += arcHeightBase * COLLISION_ARC_BUMP_FACTOR;
+      e.arcHeightOverride = arc;
+      collision = findWorstCollision(e, arc);
     }
-    if (collision) applyLateralFallback(e, collision);
   });
 }
 
@@ -1648,7 +1692,11 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   targetParts.forEach((part) => {
     getRestWorldPosition(part, worldPos);
     center.add(worldPos);
-    combinedBox.expandByPoint(worldPos);
+    // Union the part's actual rest-pose AABB (not just its origin point) — a part whose
+    // origin sits at one edge (e.g. a large flat plate) would otherwise make the
+    // model's footprint look much smaller than it really is, letting scatter layouts
+    // place their "clear zone" boundary right through the model's own geometry.
+    combinedBox.union(getRestWorldAABB(part));
   });
   center.divideScalar(targetParts.length);
 
@@ -1755,7 +1803,6 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       fromPos: scatteredLocalPos,
       toPos: (part.userData.restPosition || part.position).clone(),
       localUp,
-      invParent: invParent.clone(),
       fromQuat: fromQuat.clone(),
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       delay: 0,
@@ -1788,7 +1835,10 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // why height alone isn't quite enough even there).
   const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
   const supportGraph = computeSupportGraph(targetParts, medianDim);
-  const tierCompare = buildTierComparator(targetParts, { preferBuildStep: !preferHeight, preferHeight });
+  const tierCompare = buildTierComparator(targetParts, {
+    preferBuildStep: !preferHeight,
+    heightTolerance: Math.max(medianDim * 0.15, 1),
+  });
   const buildOrder = topoSortBySupport(targetParts, supportGraph, tierCompare);
   buildOrder.forEach((part, i) => {
     entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
@@ -1880,10 +1930,17 @@ function refreshFollowParams() {
   // distribution (e.g. a model mixing tiny clips with large panels) inflate the
   // part-based term past what the OLD formula produced, making it accidentally
   // WIDER instead of tighter for exactly the spread-out models this targets.
+  //
+  // Range widened from [0.15, 0.35] — confirmed by direct screenshot comparison that
+  // the old ceiling produced an uncomfortably tight shot (a couple of studs filling
+  // the whole frame, no sense of the rest of the build) even at the default zoom
+  // slider value, nowhere near as pleasant as the initial wide establishing shot
+  // (frameCameraToBox, which lands around ~1.3-1.5x modelMaxDim for a compact model).
+  // This keeps the cinematic dolly-in feel but no longer reads as an extreme macro.
   followCloseDistance = THREE.MathUtils.clamp(
     typicalPartDim * 12,
-    modelMaxDim * 0.15,
-    modelMaxDim * 0.35
+    modelMaxDim * 0.55,
+    modelMaxDim * 0.9
   ) * parseFloat(followZoomEl.value);
   followSmoothedInit = false;
 }
@@ -2437,6 +2494,7 @@ function commitPendingImport() {
   model = group;
 
   setEdgesVisible(group, showEdgesEl.checked);
+  upgradeMaterialsToClearcoat(group);
   applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
   if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
   frameModel(group);
@@ -3319,6 +3377,12 @@ scatterLayoutEl.addEventListener('change', () => {
   setStatus('Susunan diperbarui. Tekan "Mulai rakit".', 'ready');
 });
 
+flightStyleEl.addEventListener('change', () => {
+  if (!model) return;
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  setStatus('Gaya terbang diperbarui. Tekan "Mulai rakit".', 'ready');
+});
+
 stopBtn.addEventListener('click', () => {
   stopAssembly();
 });
@@ -3849,6 +3913,9 @@ function stepReveal(dt) {
 // a flat straight-line glide, without needing every scatter layout to itself assign
 // a random starting rotation just to get some motion.
 const SPIN_TRANSIT_TURNS = 1.5;
+// "Melayang" flight style: how many up/down bob cycles a part completes over its own
+// flight — enough to read as a gentle hover/drift, not so many it looks jittery.
+const FLOAT_BOB_CYCLES = 2.5;
 // Fraction of the flight (in eased-progress terms) over which the spin decays to zero —
 // finishing well before t=1 so the part is already correctly oriented for its final
 // approach near neighboring parts, not still visibly tumbling through them.
@@ -3901,10 +3968,29 @@ window.__debugAssemblyBoxes = function () {
   });
 };
 
+// Debug-only aid: internal collision-avoidance state per entry (not just the rendered
+// box like __debugAssemblyBoxes above) — for diagnosing WHY a specific pair still
+// clips despite precomputeCollisionAvoidance running (e.g. neighbor list too narrow,
+// arc override never engaged, sample resolution missing the exact collision window).
+window.__debugCollisionState = function () {
+  return explodeParts.map((e) => ({
+    name: e.part.name || e.part.uuid,
+    delay: e.delay,
+    duration: perPartDuration * (e.durationScale || 1),
+    restRadius: e.restRadius,
+    nearby: (e.nearby || []).map((c) => c.part.name || c.part.uuid),
+    arcHeightOverride: e.arcHeightOverride,
+  }));
+};
+
 function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
   const activeBuildPreset = BUILD_STYLE_PRESETS[buildStyleEl.value];
-  const spinInTransit = !!(activeBuildPreset && activeBuildPreset.spinInTransit);
+  // "Gaya terbang" is its own independent choice from the build style (pacing/camera)
+  // and scatter layout (starting positions) dropdowns — any of the 5 build styles can
+  // be paired with any of these 3 in-flight motions.
+  const flightStyle = flightStyleEl.value;
+  const spinInTransit = flightStyle === 'spin';
   const easeFn = EASING_FNS[(activeBuildPreset && activeBuildPreset.easing) || 'smoothstep'] || easeAssembly;
 
   if (assemblyPhase === 'playing') {
@@ -3932,15 +4018,16 @@ function stepSimulation(dt, isRecordingStep) {
         const arcHeight = e.arcHeightOverride !== undefined ? e.arcHeightOverride : explodeState.arcHeight;
         e.part.position.addScaledVector(e.localUp, Math.sin(Math.PI * eased) * arcHeight);
       }
-      if (e.avoidOffsetDir && eased > e.avoidWindow.start && eased < e.avoidWindow.end) {
-        // Fallback lateral nudge from precomputeCollisionAvoidance/applyLateralFallback,
-        // for the rarer case where arc height alone couldn't clear an obstruction beside
-        // the path rather than below it. Raised-cosine window is zero at both edges, so
-        // most parts (avoidOffsetDir === undefined) skip this branch entirely and the
-        // ones that don't see no discontinuity at the window boundaries.
-        const { start, end } = e.avoidWindow;
-        const w = 0.5 * (1 - Math.cos((2 * Math.PI * (eased - start)) / (end - start)));
-        e.part.position.addScaledVector(e.avoidOffsetDir, w * e.avoidOffsetAmount);
+      if (flightStyle === 'float' && t < 1) {
+        // "Melayang": a gentle extra bob layered on top of the same base lerp+arc path
+        // — a few soft up/down cycles that die out to exactly zero by landing (the
+        // envelope reuses the same sin(pi*eased) shape as the arc hump itself, so it's
+        // zero at both t=0 and t=1 with no separate decay bookkeeping needed), reading
+        // as a light hovering drift rather than a purely mechanical straight glide.
+        const envelope = Math.sin(Math.PI * eased);
+        const bobAmplitude = (e.arcHeightOverride !== undefined ? e.arcHeightOverride : explodeState.arcHeight) * 0.18;
+        const bob = Math.sin(eased * Math.PI * FLOAT_BOB_CYCLES) * bobAmplitude * envelope;
+        e.part.position.addScaledVector(e.localUp, bob);
       }
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, eased);
       if (spinInTransit && t < 1) {
@@ -3968,7 +4055,13 @@ function stepSimulation(dt, isRecordingStep) {
         // Aim at the installation point, not the brick's scattered flight position.
         // Following a part from the floor/pile made the shot dive down and sweep back
         // up on every new brick, like a camera operator falling toward the ground.
-        getRestWorldPosition(activePart, followWorldPos);
+        // Use the part's rest-pose bounding-box CENTER, not its raw origin/pivot point
+        // (getRestWorldPosition) — an LDraw part's pivot is often at a corner or edge,
+        // not its visual middle, so for a large flat part (a baseplate, say) aiming at
+        // the pivot could point the camera almost edge-on into its own surface at close
+        // range — the "camera is basically touching a wall of studs" shot users
+        // actually saw, not a comfortable framing bug from distance alone.
+        getRestWorldAABB(activePart).getCenter(followWorldPos);
 
         // This control is intentionally treated as camera responsiveness. A low value
         // means a slower operator-like pan; it never multiplies jump distance into an
