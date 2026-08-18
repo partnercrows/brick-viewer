@@ -487,10 +487,20 @@ renderer.shadowMap.enabled = true;
 // set of PCF taps. That avoids the visible crawling/popping produced when a model
 // rotates or a brick lands between shadow-map texels.
 renderer.shadowMap.type = THREE.VSMShadowMap;
-// Keep the shadow atlas synchronized with moving/rotating parts.  A disabled
-// autoUpdate leaves the map one or more poses behind while the turntable or an
-// assembly animation is moving, which is perceived as broken/flickering shadows.
-renderer.shadowMap.autoUpdate = true;
+// Shadows depend on the LIGHT and the GEOMETRY, never on where the camera is — so
+// re-rendering the whole shadow atlas every frame is pure waste whenever the model
+// itself is holding still. Measured cost of one shadow refresh: +105% frame render
+// time on a 95-part model (2.0ms -> 4.1ms) and +37% on a 1057-part one (15.5 -> 21.2ms).
+// With autoUpdate on, merely orbiting the camera around a stationary model paid that
+// every single frame for an identical result, which is what made orbiting feel heavy.
+// So: refresh on demand instead. The per-frame request in stepSimulation already
+// covers everything that actually moves geometry (assembly playback, the turntable,
+// recording steps), and the explicit `needsUpdate = true` calls elsewhere cover the
+// one-off changes (import, scatter/prepare, stop, light/frustum rescale) — that logic
+// was already in place and correct, just made redundant by autoUpdate always winning
+// first. Only the model's own meshes cast shadows (see loader.parse), so nothing else
+// moving in the scene — the camera-facing watermark billboard included — can stale it.
+renderer.shadowMap.autoUpdate = false;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 canvasFrameEl.appendChild(renderer.domElement);
 
@@ -950,28 +960,43 @@ function frameModel(object) {
   if (backgroundPatternEl.value === 'gradient') applyGradientBackground();
 }
 
-function isNestedPart(part) {
+// A node is one indivisible physical brick if the loader tagged it as a Part OR it
+// directly owns mesh geometry of its own. That second case is not a theoretical
+// nicety: for a printed part inside an .mpd (`0 FILE 41590 - 88930pz0.dat`),
+// LDrawLoader builds a wrapper group holding the printed decal as a DIRECT mesh child
+// alongside the plain base brick (which does get tagged 'Part') — the wrapper itself
+// never gets tagged. Keying only off the tag left that decal geometry belonging to no
+// unit at all: never scattered, never assembled, just left hanging at its assembled
+// rest height in the middle of the scatter ring while its base brick flew off without
+// it. Measured on 41590 Iron Man: three printed faces (torso, arc reactor, helmet)
+// stranded 62-154 units up — the "badan dan helm melayang" report.
+function isAssemblyUnit(node) {
+  if (node.userData && node.userData.type === 'Part') return true;
+  return node.children.some((c) => c.isMesh);
+}
+
+// Only the OUTERMOST unit is independently scattered/assembled. A unit nested inside
+// another unit (a printed decal glued to its base, or a minifig leg welded to its hip)
+// is a rigid sub-component, not an independently-movable brick — scattering it
+// separately computes its placement relative to its parent's transform at that
+// instant, but the parent (also being scattered in the same batch) hasn't been moved
+// to its own final scattered pose yet, so the nested child ends up dragged to whatever
+// height the parent's LATER move implies, not the one actually validated against the
+// floor. Excluding nested units here means they simply keep their existing local
+// transform and ride along for free, perfectly rigidly, with their container.
+function isNestedPart(part, root) {
   let node = part.parent;
-  while (node) {
-    if (node.userData && node.userData.type === 'Part') return true;
+  while (node && node !== root) {
+    if (isAssemblyUnit(node)) return true;
     node = node.parent;
   }
   return false;
 }
 
-// Only TOP-LEVEL parts are independently scattered/assembled. A Part nested inside
-// another Part (e.g. a printed decal glued to its base, or a minifig leg welded to
-// its hip) is a rigid sub-component, not an independently-movable brick — scattering
-// it separately computes its placement relative to its parent's transform at that
-// instant, but the parent (also being scattered in the same batch) hasn't been moved
-// to its own final scattered pose yet, so the nested child ends up dragged to whatever
-// height the parent's LATER move implies, not the one actually validated against the
-// floor. Excluding nested parts here means they simply keep their existing local
-// transform and ride along for free, perfectly rigidly, with their container.
 function collectParts(root) {
   const parts = [];
   root.traverse((node) => {
-    if (node.userData && node.userData.type === 'Part' && !isNestedPart(node)) parts.push(node);
+    if (node !== root && isAssemblyUnit(node) && !isNestedPart(node, root)) parts.push(node);
   });
   return parts;
 }
@@ -1337,7 +1362,15 @@ function computeGridLayout(parts, center, clearRadius) {
     const row = Math.floor(i / cols);
     const x = center.x + offsetX + (col - (cols - 1) / 2) * cellSize;
     const z = center.z + (row - (rows - 1) / 2) * cellSize;
-    return { pos: new THREE.Vector3(x, y, z), quat: new THREE.Quaternion() };
+    // Keep each part in its own REST orientation (not identity) — an LDraw part's
+    // local frame rarely happens to already read as "sitting flat, right side up"
+    // when unrotated, so a blanket identity quaternion here scattered parts in
+    // arbitrary/upside-down orientations (and, since the ground-clamp below measures
+    // "lowest point" for WHATEVER orientation it's given, threw that off too — wrong
+    // orientation in, wrong floor clearance out). Using each part's actual rest
+    // quaternion means it's shown correctly oriented, and only translates into place
+    // during flight instead of also tumbling from a meaningless starting pose.
+    return { pos: new THREE.Vector3(x, y, z), quat: (part.userData.restQuaternion || part.quaternion).clone() };
   });
 }
 
@@ -1351,7 +1384,7 @@ function computeCircleLayout(parts, center, clearRadius) {
     const angle = (i / n) * Math.PI * 2;
     const x = center.x + Math.cos(angle) * radius;
     const z = center.z + Math.sin(angle) * radius;
-    return { pos: new THREE.Vector3(x, baseY, z), quat: new THREE.Quaternion() };
+    return { pos: new THREE.Vector3(x, baseY, z), quat: (part.userData.restQuaternion || part.quaternion).clone() };
   });
 }
 
@@ -1386,7 +1419,10 @@ function computeNeatRingLayout(parts, center, clearRadius) {
     ringIndex++;
   }
 
-  return parts.map((part, i) => ({ pos: positions[i], quat: new THREE.Quaternion() }));
+  return parts.map((part, i) => ({
+    pos: positions[i],
+    quat: (part.userData.restQuaternion || part.quaternion).clone(),
+  }));
 }
 
 // Each part drops straight down from directly above its own final resting spot,
@@ -2243,19 +2279,17 @@ function pickPartAtPointer(clientX, clientY) {
   const hits = raycaster.intersectObject(model, true);
   const meshHit = hits.find((h) => h.object.isMesh);
   if (!meshHit) return null;
+  // Resolve to the OUTERMOST assembly unit (see isAssemblyUnit/collectParts) — a
+  // nested sub-part (decal, welded sub-assembly) always moves rigidly with its
+  // container, so selection should target that container, matching exactly what gets
+  // scattered and assembled as one independently-movable brick. Keying off the same
+  // predicate rather than the raw 'Part' tag also means clicking an untagged printed
+  // decal selects its whole printed part instead of selecting nothing at all.
+  let outer = null;
   let node = meshHit.object;
-  while (node && !(node.userData && node.userData.type === 'Part')) {
+  while (node && node !== model) {
+    if (isAssemblyUnit(node)) outer = node;
     node = node.parent;
-  }
-  if (!node) return null;
-  // resolve to the OUTERMOST Part — a nested sub-part (decal, welded sub-assembly)
-  // always moves rigidly with its container, so selection should target that
-  // container, matching what collectParts() treats as an independently-movable brick
-  let outer = node;
-  let ancestor = node.parent;
-  while (ancestor) {
-    if (ancestor.userData && ancestor.userData.type === 'Part') outer = ancestor;
-    ancestor = ancestor.parent;
   }
   return outer;
 }
@@ -4133,6 +4167,12 @@ function stepSimulation(dt, isRecordingStep) {
 
     if (allDone) {
       assemblyPhase = 'done';
+      // One last shadow refresh for the finished pose. The per-frame request further
+      // down is gated on assemblyPhase === 'playing', and the phase flips to 'done'
+      // right here — BEFORE that check runs — so without this the final frame's
+      // shadow would be left showing the previous pose, freezing a slightly stale
+      // shadow under the completed model (only noticeable now that autoUpdate is off).
+      renderer.shadowMap.needsUpdate = true;
       updatePlayPauseButton();
       playCompletionSound();
       if (cameraFollowEl.checked && !revealEnabledEl.checked) {
@@ -4167,9 +4207,11 @@ function stepSimulation(dt, isRecordingStep) {
     rotationPivot.rotation.y += dt * parseFloat(speedEl.value);
   }
 
-  // autoUpdate is enabled above, so moving parts and turntable transforms update the
-  // shadow map in the same render pass. Keep this explicit request for recording and
-  // browsers that cache the shadow render target between frames.
+  // autoUpdate is deliberately OFF (see the renderer setup for the measured reason), so
+  // this is now the sole per-frame driver of shadow refreshes: exactly the cases where
+  // geometry genuinely moved this frame. Camera-only motion (orbiting, the reveal sweep,
+  // the follow cam) intentionally falls through and reuses the existing shadow atlas,
+  // which is what keeps those interactions cheap.
   if (assemblyPhase === 'playing' || isRecordingStep || autoRotateEl.checked) {
     renderer.shadowMap.needsUpdate = true;
   }
