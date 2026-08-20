@@ -1426,9 +1426,9 @@ function computeNeatRingLayout(parts, center, clearRadius) {
 }
 
 // Each part drops straight down from directly above its own final resting spot,
-// instead of scattering outward — paired with the physical support-graph build order
-// (see computeSupportGraph/topoSortBySupport), so nothing ever falls through where a
-// lower part hasn't landed yet. A randomized extra height per part staggers arrival
+// instead of scattering outward — paired with the physical build order
+// (see computeConnectionGraphs/orderByConnectedGrowth), so nothing ever falls through
+// where a lower part hasn't landed yet. A randomized extra height per part staggers arrival
 // slightly, reading more like natural rainfall than a perfectly synchronized drop.
 function computeRainLayout(parts, center, clearRadius) {
   const worldPos = new THREE.Vector3();
@@ -1501,38 +1501,58 @@ const SUPPORT_Y_TOLERANCE_FACTOR = 0.05;
 // fully covered) even though the panel's own footprint is barely touched by it.
 const SUPPORT_XZ_MIN_OVERLAP_FRACTION = 0.02;
 
-// Map<Part, Set<Part>>: supports.get(A) = the set of parts A directly rests ON — each
-// must be placed before A in build order. Built once per prepareAssembly() call from
-// each part's REAL rest-pose world AABB (getRestWorldAABB), not from LDraw step numbers
-// or raw height — genuine physical "what holds up what" derived from rendered geometry.
-// A part resting on nothing (ground, or a lateral-only connection like a technic pin/
-// clip this vertical-stacking model doesn't detect) simply gets an empty Set, which is
-// exactly what a topological sort's root tier means — no special "is this the ground?"
-// case needed.
-function computeSupportGraph(parts, typicalPartDim) {
+// How close two rest-pose boxes must be to count as physically joined. Contact is what
+// "connected" means here, in ANY direction — a brick clipped onto a side stud, a plate
+// held by a bracket, or a tile on the front of a face is genuinely attached even though
+// nothing sits underneath it, so a purely vertical notion of support declares those
+// unsupported and happily places them first, hanging in mid-air attached to nothing.
+const CONTACT_TOLERANCE_FACTOR = 0.08;
+
+// One O(n^2) pass over rest-pose world AABBs (getRestWorldAABB) producing BOTH graphs,
+// since they need the same pairwise work:
+//   supports.get(A) = parts A directly rests ON. Hard precedence: each must be placed
+//     before A, or A would land on empty air and later be intersected from below.
+//   contacts.get(A) = every part A touches, in any direction. Not precedence but
+//     eligibility: A may only be placed once at least one of these is already there, so
+//     each piece attaches to the build instead of appearing detached from it.
+// Derived from rendered geometry rather than LDraw step numbers or raw height.
+function computeConnectionGraphs(parts, typicalPartDim) {
   const yTol = Math.max(typicalPartDim * SUPPORT_Y_TOLERANCE_FACTOR, 1e-4);
+  const contactTol = Math.max(typicalPartDim * CONTACT_TOLERANCE_FACTOR, 1e-4);
   const boxes = parts.map(getRestWorldAABB);
   const supports = new Map(parts.map((p) => [p, new Set()]));
+  const contacts = new Map(parts.map((p) => [p, new Set()]));
+
+  const restsOn = (boxA, boxB) => {
+    if (Math.abs(boxA.min.y - boxB.max.y) > yTol) return false;
+    const overlapX = Math.min(boxA.max.x, boxB.max.x) - Math.max(boxA.min.x, boxB.min.x);
+    const overlapZ = Math.min(boxA.max.z, boxB.max.z) - Math.max(boxA.min.z, boxB.min.z);
+    if (overlapX <= 0 || overlapZ <= 0) return false;
+    const areaA = (boxA.max.x - boxA.min.x) * (boxA.max.z - boxA.min.z) || 1e-9;
+    const areaB = (boxB.max.x - boxB.min.x) * (boxB.max.z - boxB.min.z) || 1e-9;
+    return (overlapX * overlapZ) / Math.min(areaA, areaB) >= SUPPORT_XZ_MIN_OVERLAP_FRACTION;
+  };
 
   for (let i = 0; i < parts.length; i++) {
     const boxA = boxes[i];
     if (boxA.isEmpty()) continue;
-    const bottomA = boxA.min.y;
-    for (let j = 0; j < parts.length; j++) {
-      if (i === j) continue;
+    for (let j = i + 1; j < parts.length; j++) {
       const boxB = boxes[j];
       if (boxB.isEmpty()) continue;
-      if (Math.abs(bottomA - boxB.max.y) > yTol) continue;
-      const overlapX = Math.min(boxA.max.x, boxB.max.x) - Math.max(boxA.min.x, boxB.min.x);
-      const overlapZ = Math.min(boxA.max.z, boxB.max.z) - Math.max(boxA.min.z, boxB.min.z);
-      if (overlapX <= 0 || overlapZ <= 0) continue;
-      const areaA = (boxA.max.x - boxA.min.x) * (boxA.max.z - boxA.min.z) || 1e-9;
-      const areaB = (boxB.max.x - boxB.min.x) * (boxB.max.z - boxB.min.z) || 1e-9;
-      if ((overlapX * overlapZ) / Math.min(areaA, areaB) < SUPPORT_XZ_MIN_OVERLAP_FRACTION) continue;
-      supports.get(parts[i]).add(parts[j]);
+      // Cheap rejection first: only tolerance-adjacent boxes can be joined at all, and
+      // resting on something is itself a special case of touching it.
+      if (
+        boxA.min.x - contactTol > boxB.max.x || boxA.max.x + contactTol < boxB.min.x ||
+        boxA.min.y - contactTol > boxB.max.y || boxA.max.y + contactTol < boxB.min.y ||
+        boxA.min.z - contactTol > boxB.max.z || boxA.max.z + contactTol < boxB.min.z
+      ) continue;
+      contacts.get(parts[i]).add(parts[j]);
+      contacts.get(parts[j]).add(parts[i]);
+      if (restsOn(boxA, boxB)) supports.get(parts[i]).add(parts[j]);
+      if (restsOn(boxB, boxA)) supports.get(parts[j]).add(parts[i]);
     }
   }
-  return supports;
+  return { supports, contacts };
 }
 
 // Deterministic tie-break within one topological-sort tier (parts with no ordering
@@ -1567,12 +1587,24 @@ function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1 }) {
   };
 }
 
-// BFS-layered topological sort (a tiered Kahn's algorithm): parts with no remaining
-// dependency form one "tier", sorted deterministically via tierCompare, then removed —
-// unlocking the next tier. Guarantees every part's physical supports appear strictly
-// earlier in the returned order, with ties within a tier broken consistently instead of
-// falling back to incidental array/file order.
-function topoSortBySupport(parts, supportGraph, tierCompare) {
+// Build order as CONNECTED GROWTH out from the ground, rather than a plain topological
+// sort of vertical supports. Two conditions must hold for a piece to be placed next:
+//   1. everything it rests on is already placed (hard precedence — otherwise it lands on
+//      empty air, and whatever should have been beneath it later arrives through it);
+//   2. it touches something already placed, or it sits on the ground.
+// Condition 2 is the one a support-only sort was missing, and the measurable cause of
+// pieces landing detached: a side-mounted bracket or a face tile rests on nothing, so a
+// support-only sort saw an empty dependency set — a root — and was free to place it in
+// the very first tier, floating with none of its actual neighbours present. (Measured
+// before this change: 12 such placements on 41590 Iron Man, one of them 114 units up;
+// 32 on the 10298 Vespa, one as early as the 2nd piece placed.)
+//
+// Every part in a real model does touch something (verified: zero fully-isolated parts
+// across the models checked), so a valid connected order always exists. The fallbacks
+// below therefore exist only to guarantee forward progress on imprecise geometry, and
+// they still emit every part — dropping one would silently leave the finished model
+// incomplete, which is worse than placing it in a less ideal order.
+function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, tierCompare) {
   const remainingDeps = new Map(parts.map((p) => [p, new Set(supportGraph.get(p))]));
   const dependents = new Map(parts.map((p) => [p, []]));
   parts.forEach((p) => supportGraph.get(p).forEach((sup) => {
@@ -1580,28 +1612,48 @@ function topoSortBySupport(parts, supportGraph, tierCompare) {
   }));
 
   const placed = new Set();
+  const attached = new Set(parts.filter(isGrounded)); // grounded pieces need no neighbour
   const result = [];
-  let frontier = parts.filter((p) => remainingDeps.get(p).size === 0);
+
+  const eligible = (p) => !placed.has(p) && remainingDeps.get(p).size === 0 && attached.has(p);
+
+  // Kept as an explicit frontier set so each step scans only pieces adjacent to what is
+  // already built, not every remaining piece — this runs on models with thousands of parts.
+  const frontier = new Set(parts.filter(eligible));
+
+  const pickFrom = (pool) => {
+    let best = null;
+    for (const p of pool) {
+      if (placed.has(p)) continue;
+      if (best === null || tierCompare(p, best) < 0) best = p;
+    }
+    return best;
+  };
 
   while (result.length < parts.length) {
-    if (frontier.length === 0) {
-      // Shouldn't occur for physically valid geometry, but real-world LDraw models can
-      // have slightly imprecise/ambiguous contact that produces a cycle. Force exactly
-      // one remaining part out using the same tie-break heuristic, rather than hanging.
-      const remaining = parts.filter((p) => !placed.has(p));
-      frontier = [remaining.slice().sort(tierCompare)[0]];
+    let next = pickFrom(frontier);
+    if (next === null) {
+      // Nothing is both supported and attached. Prefer relaxing attachment (place a
+      // supported piece) over relaxing support, since landing on air is the more visibly
+      // wrong of the two, then fall back to any remaining piece to break a support cycle.
+      next = pickFrom(parts.filter((p) => !placed.has(p) && remainingDeps.get(p).size === 0))
+        || pickFrom(parts.filter((p) => !placed.has(p)));
     }
-    frontier.sort(tierCompare);
-    frontier.forEach((p) => { result.push(p); placed.add(p); });
-    const nextFrontierSet = new Set();
-    frontier.forEach((p) => {
-      dependents.get(p).forEach((dep) => {
-        const deps = remainingDeps.get(dep);
-        deps.delete(p);
-        if (deps.size === 0 && !placed.has(dep)) nextFrontierSet.add(dep);
-      });
+    if (next === null) break; // unreachable while result.length < parts.length, but never loop forever
+
+    result.push(next);
+    placed.add(next);
+    frontier.delete(next);
+
+    // Placing it attaches every neighbour it touches, and clears it as a support.
+    contactGraph.get(next).forEach((neighbour) => {
+      attached.add(neighbour);
+      if (eligible(neighbour)) frontier.add(neighbour);
     });
-    frontier = [...nextFrontierSet];
+    dependents.get(next).forEach((dep) => {
+      remainingDeps.get(dep).delete(next);
+      if (eligible(dep)) frontier.add(dep);
+    });
   }
   return result;
 }
@@ -1638,11 +1690,29 @@ const APPROACH_AXES = [
   [-1, 0, 0],  // from the left
   [0, -1, 0],  // from below — last resort, the floor is usually in the way
 ];
-const APPROACH_SWEEP_STEPS = 4;
-// How far along an axis to test, relative to the part's own span on that axis. Needs to
-// reach past an immediate neighbour to notice it, without reaching so far that unrelated
-// distant bricks make every direction look blocked.
-const APPROACH_SWEEP_REACH = 1.5;
+const APPROACH_SWEEP_STEPS = 6;
+
+// The stand-off is how far back along its approach axis a piece starts its final slide
+// in. It stays GENEROUS on purpose, and shortening it was measured to be actively
+// harmful: with the second control point far out along the axis the curve holds that
+// offset until late and then runs in almost straight — for the common top approach, that
+// is a crane holding the brick high and lowering it vertically, which is what keeps the
+// path clear. Pulling the control point close to the target instead collapses that final
+// run, so the curve cuts in diagonally and shallowly and crosses whatever sits between
+// (measured: shrinking it to part-scale took the 1057-part Vespa from 2185 pass-through
+// events to 13215). What makes a long corridor safe is verifying it — see
+// computeApproachDirections, which sweeps the full stand-off distance, so an axis whose
+// corridor is occupied loses to one that is clear rather than being taken on faith.
+const APPROACH_STANDOFF_MIN_FACTOR = 2;
+const APPROACH_STANDOFF_MAX_FACTOR = 1.2;
+
+function standoffFor(partMaxDim, medianDim, arcHeightBase) {
+  return THREE.MathUtils.clamp(
+    partMaxDim * 3,
+    medianDim * APPROACH_STANDOFF_MIN_FACTOR,
+    Math.max(arcHeightBase * APPROACH_STANDOFF_MAX_FACTOR, medianDim * APPROACH_STANDOFF_MIN_FACTOR)
+  );
+}
 
 // Overlap volume of `a` (shifted by off*) against `b`. Returns 0 as soon as any axis
 // separates, so the common non-overlapping case costs one or two comparisons.
@@ -1656,12 +1726,20 @@ function shiftedBoxOverlapVolume(a, b, offX, offY, offZ) {
   return ox * oy * oz;
 }
 
-function computeApproachDirections(entries, { perPartDuration, groundY, medianDim }) {
+// Scores all six axes and keeps them RANKED, cheapest-obstruction first, rather than
+// only the winner: if the best axis still turns out to collide once the whole flight is
+// sampled, collision avoidance needs a real alternative to fall back to (see
+// precomputeCollisionAvoidance). Crucially the sweep runs out to the SAME distance the
+// piece will actually travel on its final slide — testing a shorter reach than the path
+// covers is how a corridor could be declared clear and still pass through something.
+function computeApproachDirections(entries, { perPartDuration, groundY, medianDim, partMaxDims, arcHeightBase }) {
   const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
   const size = new THREE.Vector3();
 
-  entries.forEach((e) => {
+  entries.forEach((e, i) => {
+    e.approachRanking = APPROACH_AXES.slice();
     e.approachAxis = APPROACH_AXES[0];
+    e.standoff = standoffFor(partMaxDims[i], medianDim, arcHeightBase);
     const box = e.restWorldBox;
     if (!box || box.isEmpty()) return;
     box.getSize(size);
@@ -1672,16 +1750,10 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
     // would rule out directions that are in fact wide open at that moment.
     const placed = (e.nearby || []).filter((c) => c.delay + partDurationOf(c) <= e.delay);
 
-    let bestAxis = APPROACH_AXES[0];
-    let bestBlocked = Infinity;
-    for (const axis of APPROACH_AXES) {
-      const span = Math.max(
-        Math.abs(axis[0]) * size.x + Math.abs(axis[1]) * size.y + Math.abs(axis[2]) * size.z,
-        medianDim
-      );
+    const scored = APPROACH_AXES.map((axis, rank) => {
       let blocked = 0;
       for (let s = 1; s <= APPROACH_SWEEP_STEPS; s++) {
-        const d = span * APPROACH_SWEEP_REACH * (s / APPROACH_SWEEP_STEPS);
+        const d = e.standoff * (s / APPROACH_SWEEP_STEPS);
         const offX = axis[0] * d, offY = axis[1] * d, offZ = axis[2] * d;
         for (const c of placed) {
           blocked += shiftedBoxOverlapVolume(box, c.restWorldBox, offX, offY, offZ);
@@ -1692,13 +1764,13 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
         const sunk = groundY - (box.min.y + offY);
         if (sunk > 0) blocked += footprintArea * sunk;
       }
-      if (blocked < bestBlocked) {
-        bestBlocked = blocked;
-        bestAxis = axis;
-        if (blocked === 0) break; // nothing beats fully clear, and earlier axes win ties
-      }
-    }
-    e.approachAxis = bestAxis;
+      return { axis, blocked, rank };
+    });
+
+    // Stable by the listed order, so an unobstructed piece still defaults to top-down.
+    scored.sort((a, b) => (a.blocked - b.blocked) || (a.rank - b.rank));
+    e.approachRanking = scored.map((s) => s.axis);
+    e.approachAxis = e.approachRanking[0];
   });
 }
 
@@ -1714,30 +1786,25 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
 // approach axis pointing straight up — which is what Rain gets, since its parts already
 // start directly above their target — every control point lies on the line between the
 // endpoints, so the curve degenerates to exactly the straight vertical drop it was.
-const APPROACH_STANDOFF_MIN_FACTOR = 2;
-const APPROACH_STANDOFF_MAX_FACTOR = 1.2;
-
-function buildFlightPaths(entries, { arcHeightBase, medianDim, partMaxDims, useArc }) {
-  const worldAxis = new THREE.Vector3();
-  entries.forEach((e, i) => {
-    const axis = e.approachAxis || APPROACH_AXES[0];
-    worldAxis.set(axis[0], axis[1], axis[2]);
-
-    e.standoff = THREE.MathUtils.clamp(
-      partMaxDims[i] * 3,
-      medianDim * APPROACH_STANDOFF_MIN_FACTOR,
-      Math.max(arcHeightBase * APPROACH_STANDOFF_MAX_FACTOR, medianDim * APPROACH_STANDOFF_MIN_FACTOR)
-    );
-    e.approachWorld = worldAxis.clone();
-    e.approachLocal = worldAxis.clone().transformDirection(e.invParent).normalize();
+function buildFlightPaths(entries, { arcHeightBase, useArc }) {
+  entries.forEach((e) => {
     e.liftHeight = useArc ? arcHeightBase : 0;
-
-    // Second control point: the stand-off on the approach axis. Fixed for this part.
-    e.ctrl2 = e.toPos.clone().addScaledVector(e.approachLocal, e.standoff);
-    e.ctrl2World = e.restWorldPos.clone().addScaledVector(e.approachWorld, e.standoff);
-
+    applyApproach(e, e.approachAxis || APPROACH_AXES[0], e.standoff);
     applyFlightLift(e);
   });
+}
+
+// Second control point: the stand-off on the approach axis. Re-runnable, because
+// collision avoidance may swap the axis or shorten the stand-off.
+const approachAxisScratch = new THREE.Vector3();
+function applyApproach(e, axis, standoff) {
+  e.approachAxis = axis;
+  e.standoff = standoff;
+  approachAxisScratch.set(axis[0], axis[1], axis[2]);
+  e.approachWorld = approachAxisScratch.clone();
+  e.approachLocal = approachAxisScratch.clone().transformDirection(e.invParent).normalize();
+  e.ctrl2 = e.toPos.clone().addScaledVector(e.approachLocal, standoff);
+  e.ctrl2World = e.restWorldPos.clone().addScaledVector(e.approachWorld, standoff);
 }
 
 // First control point: one third along the straight run (the control point that would
@@ -1775,7 +1842,13 @@ function sphereIntersectsBox3(center, radius, box) {
   return dx * dx + dy * dy + dz * dz < radius * radius;
 }
 
-const COLLISION_SAMPLE_COUNT = 24; // one-time prepare-time cost, not per-frame — cheap to raise
+// One-time prepare-time cost, not per-frame. Deliberately left UNIFORM over the flight:
+// packing extra samples into the final approach (where failures cluster) was tried and
+// measured worse overall — the candidate search below scores configurations by how many
+// samples collide, so over-weighting one segment biases it into picking paths that dodge
+// late contacts while accepting more elsewhere (Turtle 2 -> 8 pass-through events, Vespa's
+// total excess 4.66M -> 5.21M). Uniform sampling keeps that score representative.
+const COLLISION_SAMPLE_COUNT = 24;
 const COLLISION_MAX_ITERATIONS = 5;
 const COLLISION_ARC_BUMP_FACTOR = 0.35;
 
@@ -1804,8 +1877,12 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   const dryRunOrder = [...entries].sort((a, b) => a.delay - b.delay);
   const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
 
-  function findWorstCollision(e) {
+  // Cost, not just a yes/no: when no candidate path is completely clear, the search has to
+  // be able to tell a near miss from a deep pass-through and keep the least bad one.
+  function pathCost(e) {
     const duration = partDurationOf(e);
+    let hits = 0;
+    let firstEasedT = null;
     for (let s = 0; s < COLLISION_SAMPLE_COUNT; s++) {
       const t = s / (COLLISION_SAMPLE_COUNT - 1);
       const eased = easeFn(t);
@@ -1815,21 +1892,56 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
         const cLandTime = c.delay + partDurationOf(c);
         if (cLandTime > absTime) continue; // c isn't landed yet at this sample point
         if (sphereIntersectsBox3(sampleWorldPos, e.restRadius, c.restWorldBox)) {
-          return { easedT: eased, candidate: c };
+          hits++;
+          if (firstEasedT === null) firstEasedT = eased;
         }
       }
     }
-    return null;
+    return { hits, firstEasedT };
   }
+
+  // Raising the lift is the strongest lever but it moves only the FIRST control point, so
+  // it cannot do much about a collision right at touchdown. Those need the SECOND control
+  // point changed instead — a different approach side, or a shorter final slide. Candidates
+  // are tried in order of how much each costs the look (extra height is invisible; another
+  // approach side is still a legitimate direction; a shorter slide comes last because it
+  // makes the direction read less clearly) and the search stops at the first clear one.
+  //
+  // If nothing is clear, the BEST-scoring candidate is restored rather than whichever was
+  // tried last. Leaving the last one in place was a real defect: the final candidate is
+  // the zero-length slide, which is precisely the shallow diagonal approach that clips
+  // most — so unsolvable pieces were being parked in the worst available configuration.
+  const baseStandoffOf = new Map(entries.map((e) => [e, e.standoff]));
 
   dryRunOrder.forEach((e) => {
     if (!e.nearby || !e.nearby.length) return;
-    let collision = findWorstCollision(e);
-    for (let iter = 0; iter < COLLISION_MAX_ITERATIONS && collision; iter++) {
-      e.liftHeight += arcHeightBase * COLLISION_ARC_BUMP_FACTOR;
-      applyFlightLift(e);
-      collision = findWorstCollision(e);
+
+    const baseStandoff = baseStandoffOf.get(e);
+    const baseLift = e.liftHeight;
+    const ranking = e.approachRanking || [e.approachAxis];
+
+    const candidates = [];
+    for (let iter = 0; iter <= COLLISION_MAX_ITERATIONS; iter++) {
+      candidates.push({ lift: baseLift + arcHeightBase * COLLISION_ARC_BUMP_FACTOR * iter, axis: ranking[0], standoff: baseStandoff });
     }
+    const maxLift = baseLift + arcHeightBase * COLLISION_ARC_BUMP_FACTOR * COLLISION_MAX_ITERATIONS;
+    ranking.slice(1).forEach((axis) => candidates.push({ lift: maxLift, axis, standoff: baseStandoff }));
+    [0.55, 0.3, 0.12, 0].forEach((factor) => candidates.push({ lift: maxLift, axis: ranking[0], standoff: baseStandoff * factor }));
+
+    const apply = (cfg) => {
+      e.liftHeight = cfg.lift;
+      applyApproach(e, cfg.axis, cfg.standoff);
+      applyFlightLift(e);
+    };
+
+    let best = null;
+    for (const cfg of candidates) {
+      apply(cfg);
+      const cost = pathCost(e).hits;
+      if (cost === 0) return; // clear — keep it and stop
+      if (best === null || cost < best.cost) best = { cfg, cost };
+    }
+    apply(best.cfg);
   });
 }
 
@@ -2009,18 +2121,25 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   renderer.shadowMap.needsUpdate = true;
 
   const entryByPart = new Map(explodeParts.map((e) => [e.part, e]));
-  // Physical build order: a real support-dependency graph (who rests on whom, from
-  // rendered geometry) topologically sorted, instead of trusting the LDraw file's own
-  // `0 STEP` numbers or raw height alone — see computeSupportGraph/topoSortBySupport.
-  // Applies to every build style, including Rain (see buildTierComparator's comment for
-  // why height alone isn't quite enough even there).
+  // Physical build order grown outward from the ground through real connections, both
+  // derived from rendered geometry rather than the LDraw file's own `0 STEP` numbers or
+  // raw height — see computeConnectionGraphs / orderByConnectedGrowth. Applies to every
+  // build style, including Rain (see buildTierComparator for why height alone isn't
+  // quite enough even there).
   const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
-  const supportGraph = computeSupportGraph(targetParts, medianDim);
+  const { supports: supportGraph, contacts: contactGraph } = computeConnectionGraphs(targetParts, medianDim);
+  // "On the ground" has to be a tolerance, not equality: the scatter floor clamp and the
+  // model's own base sit a fraction of a part above the ground plane by design.
+  const groundContactTol = Math.max(medianDim * 0.5, modelMaxDim * 0.01);
+  const isGrounded = (part) => {
+    const box = getRestWorldAABB(part);
+    return !box.isEmpty() && (box.min.y - ground.position.y) <= groundContactTol;
+  };
   const tierCompare = buildTierComparator(targetParts, {
     preferBuildStep: !preferHeight,
     heightTolerance: Math.max(medianDim * 0.15, 1),
   });
-  const buildOrder = topoSortBySupport(targetParts, supportGraph, tierCompare);
+  const buildOrder = orderByConnectedGrowth(targetParts, supportGraph, contactGraph, isGrounded, tierCompare);
   buildOrder.forEach((part, i) => {
     entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
   });
@@ -2036,8 +2155,10 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     perPartDuration,
     groundY: ground.position.y,
     medianDim,
+    partMaxDims,
+    arcHeightBase: arcHeight,
   });
-  buildFlightPaths(explodeParts, { arcHeightBase: arcHeight, medianDim, partMaxDims, useArc });
+  buildFlightPaths(explodeParts, { arcHeightBase: arcHeight, useArc });
   precomputeCollisionAvoidance(explodeParts, {
     arcHeightBase: arcHeight,
     perPartDuration,
