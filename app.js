@@ -850,6 +850,10 @@ let explodeParts = [];
 let explodeState = null;
 let assemblyPhase = 'idle'; // 'idle' | 'ready' | 'playing' | 'paused' | 'done'
 let currentAssemblyScope = null; // null = whole model, or an array of Part nodes
+// How many pieces the last prepare had to place without any already-placed neighbour to
+// attach to (see orderByConnectedGrowth). Should be 0 for a model whose contacts we can
+// resolve; surfaced rather than swallowed so a model where it isn't says so.
+let lastUnattachedPlacements = 0;
 let perPartDuration = parseFloat(pieceSpeedEl.value);
 let currentAspectKey = 'window';
 let ldrawColorPalette = [];
@@ -1614,6 +1618,7 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
   const placed = new Set();
   const attached = new Set(parts.filter(isGrounded)); // grounded pieces need no neighbour
   const result = [];
+  let unattachedPlacements = 0;
 
   const eligible = (p) => !placed.has(p) && remainingDeps.get(p).size === 0 && attached.has(p);
 
@@ -1633,11 +1638,21 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
   while (result.length < parts.length) {
     let next = pickFrom(frontier);
     if (next === null) {
-      // Nothing is both supported and attached. Prefer relaxing attachment (place a
-      // supported piece) over relaxing support, since landing on air is the more visibly
-      // wrong of the two, then fall back to any remaining piece to break a support cycle.
+      // Nothing is both supported and attached, so SOMETHING has to give — deferring is
+      // not an option here, since nothing can become attachable until another piece goes
+      // down. Prefer relaxing attachment (place a supported piece) over relaxing support,
+      // since landing on air is the more visibly wrong of the two, then fall back to any
+      // remaining piece to break a support cycle. Whichever is picked is the lowest by
+      // tierCompare, i.e. the most foundation-like choice available.
+      //
+      // This is the one path that can still place a piece attached to nothing — the very
+      // symptom this ordering exists to prevent. It cannot be turned into a refusal:
+      // omitting the piece would leave the finished model missing geometry, which is
+      // worse. What it can do is stop being silent, so a model whose contacts we cannot
+      // resolve is reported rather than quietly animated wrong.
       next = pickFrom(parts.filter((p) => !placed.has(p) && remainingDeps.get(p).size === 0))
         || pickFrom(parts.filter((p) => !placed.has(p)));
+      if (next !== null && !attached.has(next)) unattachedPlacements++;
     }
     if (next === null) break; // unreachable while result.length < parts.length, but never loop forever
 
@@ -1655,7 +1670,7 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
       if (eligible(dep)) frontier.add(dep);
     });
   }
-  return result;
+  return { order: result, unattachedPlacements };
 }
 
 // Broad-phase: for each part, the short list of OTHER parts close enough to its rest
@@ -2139,7 +2154,10 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     preferBuildStep: !preferHeight,
     heightTolerance: Math.max(medianDim * 0.15, 1),
   });
-  const buildOrder = orderByConnectedGrowth(targetParts, supportGraph, contactGraph, isGrounded, tierCompare);
+  const { order: buildOrder, unattachedPlacements } = orderByConnectedGrowth(
+    targetParts, supportGraph, contactGraph, isGrounded, tierCompare
+  );
+  lastUnattachedPlacements = unattachedPlacements;
   buildOrder.forEach((part, i) => {
     entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
   });
@@ -3635,10 +3653,21 @@ resetViewBtn.addEventListener('click', () => {
   if (model) frameCameraToBox(new THREE.Box3().setFromObject(model));
 });
 
+// Says so when the build order could not attach every piece to something already placed
+// (see orderByConnectedGrowth) — those are the pieces that will look like they land in
+// mid-air, and staying quiet about it is how that reads as an animation bug rather than
+// as geometry we could not resolve.
+function prepareReadyStatus() {
+  if (lastUnattachedPlacements > 0) {
+    return `Siap dirakit — catatan: ${lastUnattachedPlacements} bagian tidak ditemukan koneksinya, jadi akan terlihat melayang saat dipasang.`;
+  }
+  return 'Siap dirakit. Tekan "Mulai rakit".';
+}
+
 prepareAllBtn.addEventListener('click', () => {
   if (!model) return;
   prepareAssembly(model, null, { reframeCamera: false });
-  setStatus('Siap dirakit. Tekan "Mulai rakit".', 'ready');
+  setStatus(prepareReadyStatus(), 'ready');
 });
 
 prepareSelectedBtn.addEventListener('click', () => {
