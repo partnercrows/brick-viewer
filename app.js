@@ -1516,6 +1516,10 @@ function resolveLayoutOverlaps(parts, layout, iterations = 30) {
   });
 
   for (let iter = 0; iter < iterations; iter++) {
+    // A pass that separates nothing means the layout has settled, and every further pass
+    // would do the same nothing — 30 fixed passes cost 16.7M pair tests on a 1057-part
+    // model regardless of whether any overlap was left to fix.
+    let moved = false;
     for (let i = 0; i < layout.length; i++) {
       for (let j = i + 1; j < layout.length; j++) {
         const a = layout[i].pos;
@@ -1537,9 +1541,11 @@ function resolveLayoutOverlaps(parts, layout, iterations = 30) {
           a.z -= nz * push;
           b.x += nx * push;
           b.z += nz * push;
+          moved = true;
         }
       }
     }
+    if (!moved) break;
   }
 }
 
@@ -1983,15 +1989,21 @@ function buildFlightPaths(entries, { arcHeightBase, useArc }) {
 
 // Second control point: the stand-off on the approach axis. Re-runnable, because
 // collision avoidance may swap the axis or shorten the stand-off.
-const approachAxisScratch = new THREE.Vector3();
 function applyApproach(e, axis, standoff) {
   e.approachAxis = axis;
   e.standoff = standoff;
-  approachAxisScratch.set(axis[0], axis[1], axis[2]);
-  e.approachWorld = approachAxisScratch.clone();
-  e.approachLocal = approachAxisScratch.clone().transformDirection(e.invParent).normalize();
-  e.ctrl2 = e.toPos.clone().addScaledVector(e.approachLocal, standoff);
-  e.ctrl2World = e.restWorldPos.clone().addScaledVector(e.approachWorld, standoff);
+  // Written into vectors the entry already owns. These run once per candidate path per
+  // piece, so cloning here meant tens of thousands of throwaway vectors per prepare.
+  if (!e.approachWorld) {
+    e.approachWorld = new THREE.Vector3();
+    e.approachLocal = new THREE.Vector3();
+    e.ctrl2 = new THREE.Vector3();
+    e.ctrl2World = new THREE.Vector3();
+  }
+  e.approachWorld.set(axis[0], axis[1], axis[2]);
+  e.approachLocal.set(axis[0], axis[1], axis[2]).transformDirection(e.invParent).normalize();
+  e.ctrl2.copy(e.toPos).addScaledVector(e.approachLocal, standoff);
+  e.ctrl2World.copy(e.restWorldPos).addScaledVector(e.approachWorld, standoff);
 }
 
 // First control point: one third along the straight run (the control point that would
@@ -2008,8 +2020,12 @@ function applyApproach(e, axis, standoff) {
 const DEPARTURE_LATERAL_FRACTION = 1 / 3;
 
 function applyFlightLift(e) {
-  e.ctrl1 = e.fromPos.clone().lerp(e.toPos, DEPARTURE_LATERAL_FRACTION).addScaledVector(e.localUp, e.liftHeight);
-  e.ctrl1World = e.restWorldFromPos.clone().lerp(e.restWorldPos, DEPARTURE_LATERAL_FRACTION);
+  if (!e.ctrl1) {
+    e.ctrl1 = new THREE.Vector3();
+    e.ctrl1World = new THREE.Vector3();
+  }
+  e.ctrl1.copy(e.fromPos).lerp(e.toPos, DEPARTURE_LATERAL_FRACTION).addScaledVector(e.localUp, e.liftHeight);
+  e.ctrl1World.copy(e.restWorldFromPos).lerp(e.restWorldPos, DEPARTURE_LATERAL_FRACTION);
   e.ctrl1World.y += e.liftHeight;
 }
 
@@ -2032,7 +2048,13 @@ const arcSampleB = new THREE.Vector3();
 
 function buildArcLengthTable(e) {
   if (!e.ctrl1) { e.arcTable = null; return; }
-  const table = new Float32Array(ARC_TABLE_SEGMENTS + 1);
+  // Reused rather than reallocated: collision avoidance rebuilds this for every candidate
+  // path it tries, and a fresh array each time is pure garbage — profiling attributed most
+  // of a 28s prepare on the Vespa to GC and native work rather than to any algorithm.
+  const table = (e.arcTable && e.arcTable.length === ARC_TABLE_SEGMENTS + 1)
+    ? e.arcTable
+    : new Float32Array(ARC_TABLE_SEGMENTS + 1);
+  table[0] = 0;
   evaluateFlightPath(arcSampleA, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, 0);
   let total = 0;
   for (let i = 1; i <= ARC_TABLE_SEGMENTS; i++) {
@@ -2082,13 +2104,28 @@ function evaluateFlightPath(out, p0, c1, c2, p3, u) {
 
 // Closest-point-on-AABB-to-sphere-center test — O(1), no allocation.
 function sphereIntersectsBox3(center, radius, box) {
-  const closestX = THREE.MathUtils.clamp(center.x, box.min.x, box.max.x);
-  const closestY = THREE.MathUtils.clamp(center.y, box.min.y, box.max.y);
-  const closestZ = THREE.MathUtils.clamp(center.z, box.min.z, box.max.z);
-  const dx = center.x - closestX;
-  const dy = center.y - closestY;
-  const dz = center.z - closestZ;
-  return dx * dx + dy * dy + dz * dz < radius * radius;
+  // Same squared-distance-to-box test, written out rather than calling a clamp helper three
+  // times. This is the innermost operation of the whole prepare — millions of calls while
+  // the collision search scores candidate paths — and profiling put 3.5s of an 8.7s prepare
+  // here on the 1057-part Vespa, plus another 1.1s inside the clamp calls themselves.
+  // Accumulating per axis also allows bailing out as soon as the distance already exceeds
+  // the radius, which most non-overlapping pairs do on the first or second axis.
+  const rr = radius * radius;
+  const min = box.min;
+  const max = box.max;
+  let d = 0;
+  let v = center.x;
+  if (v < min.x) { const g = min.x - v; d = g * g; }
+  else if (v > max.x) { const g = v - max.x; d = g * g; }
+  if (d >= rr) return false;
+  v = center.y;
+  if (v < min.y) { const g = min.y - v; d += g * g; }
+  else if (v > max.y) { const g = v - max.y; d += g * g; }
+  if (d >= rr) return false;
+  v = center.z;
+  if (v < min.z) { const g = min.z - v; d += g * g; }
+  else if (v > max.z) { const g = v - max.z; d += g * g; }
+  return d < rr;
 }
 
 // One-time prepare-time cost, not per-frame. Deliberately left UNIFORM over the flight:
@@ -2143,11 +2180,17 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
 
   // Cost, not just a yes/no: when no candidate path is completely clear, the search has to
   // be able to tell a near miss from a deep pass-through and keep the least bad one.
-  function pathCost(e) {
+  // `abortAtOrAbove` lets the search stop counting a candidate the moment it can no longer
+  // beat the best one found so far — the exact count only matters while it is still lower.
+  // The chosen candidate is unaffected: a candidate abandoned this way was already not
+  // better. Profiling put 5.1s of a 28s prepare in here on the 1057-part Vespa.
+  function pathCost(e, abortAtOrAbove) {
     const duration = partDurationOf(e);
+    const limit = abortAtOrAbove === undefined ? Infinity : abortAtOrAbove;
     let hits = 0;
     let firstEasedT = null;
     for (let s = 0; s < COLLISION_SAMPLE_COUNT; s++) {
+      if (hits >= limit) break;
       const t = s / (COLLISION_SAMPLE_COUNT - 1);
       const eased = easeFn(t);
       // Through the SAME arc-length mapping the runtime uses. Sampling the curve at the
@@ -2177,10 +2220,13 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
         // measured 35 of 95 pieces pinned to the ceiling value, with consecutive pieces
         // differing by up to 1.75 arc-heights, which is what made the sequence look jerky.
         if (stillPiled && eased < PILE_CLEARANCE_IGNORE_UNTIL) continue;
+        // Emptiness is a fixed property of each box, so it is resolved once when the entry
+        // is built rather than re-tested here — Box3.isEmpty is trivial but was being
+        // called once per sample per neighbour, which profiled at 3.4s of a 28s prepare.
         const obstacle = stillPiled
-          ? c.scatterWorldBox
-          : (absTime >= c.delay + partDurationOf(c) ? c.restWorldBox : null);
-        if (!obstacle || obstacle.isEmpty()) continue;
+          ? (c.scatterBoxUsable ? c.scatterWorldBox : null)
+          : (absTime >= c.landTimeAbs ? (c.restBoxUsable ? c.restWorldBox : null) : null);
+        if (!obstacle) continue;
         if (sphereIntersectsBox3(sampleWorldPos, e.restRadius, obstacle)) {
           hits++;
           if (firstEasedT === null) firstEasedT = eased;
@@ -2254,7 +2300,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     let best = null;
     for (const cfg of candidates) {
       apply(cfg);
-      const cost = pathCost(e).hits;
+      const cost = pathCost(e, best === null ? undefined : best.cost).hits;
       if (cost === 0) { prevLift = cfg.lift; return; } // clear — keep it and stop
       if (best === null || cost < best.cost) best = { cfg, cost };
     }
@@ -2492,6 +2538,14 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // visibly "popping". Order matters: neighbours feed the approach-direction choice,
   // which fixes each part's arrival axis, which the flight paths are then built around,
   // and only then is any extra clearance layered on without disturbing that axis.
+  // Resolved once here so the collision search's inner loop never re-derives them: box
+  // emptiness never changes, and a piece's landing time follows straight from its delay.
+  explodeParts.forEach((e) => {
+    e.restBoxUsable = !!(e.restWorldBox && !e.restWorldBox.isEmpty());
+    e.scatterBoxUsable = !!(e.scatterWorldBox && !e.scatterWorldBox.isEmpty());
+    e.landTimeAbs = e.delay + perPartDuration * (e.durationScale || 1);
+  });
+
   computeAssemblyNeighbors(explodeParts, partMaxDims, medianDim);
   computeApproachDirections(explodeParts, {
     perPartDuration,
