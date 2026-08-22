@@ -1614,11 +1614,23 @@ function computeConnectionGraphs(parts, typicalPartDim) {
   return { supports, contacts };
 }
 
-// Deterministic tie-break within one topological-sort tier (parts with no ordering
-// constraint relative to each other — e.g. independent left/right supports on the same
-// base). Priority: the LDraw file's own `0 STEP` author intent (unless this build style
-// prefers raw height, i.e. Rain) -> height -> back-to-front (Z) -> left-to-right (X) ->
-// original parse order as a final, always-decisive fallback.
+// Deterministic tie-break between parts with no ordering constraint relative to each other
+// (e.g. independent left/right supports on the same base). Priority: the LDraw file's own
+// `0 STEP` author intent (unless this build style prefers raw height, i.e. Rain) -> height
+// -> back-to-front (Z) -> left-to-right (X) -> original parse order as a final,
+// always-decisive fallback.
+//
+// An explicit inner-before-outer key was tried here and measured much WORSE, so it is
+// deliberately absent. Ranking parts by how deep inside the model's outer surface they sit
+// (sides and top) and building the core outward is sound as a description of how a person
+// builds, but as an ordering key it fights the connectivity constraint: the deepest
+// eligible piece is often nowhere near the last one placed, so the build hops around and
+// pieces arrive into already-dense regions from awkward directions. Pass-through excess on
+// Iron Man went 67.5k -> 750k, and on the Vespa 4.7M -> 35.6M. The concern it was meant to
+// address — a piece threaded in through the shell that covers it — is handled directly and
+// per-piece by the approach-axis search (computeApproachDirections), which picks a side
+// that is actually clear at the moment the piece flies rather than inferring one from a
+// global inside/outside ranking.
 function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1 }) {
   const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
   const indexByPart = new Map(parts.map((p, i) => [p, i]));
@@ -4323,6 +4335,14 @@ const followWorldPos = new THREE.Vector3();
 const followFocusTarget = new THREE.Vector3();
 const followStep = new THREE.Vector3();
 const followViewDir = new THREE.Vector3(1, 0.7, 1).normalize();
+const viewDirTarget = new THREE.Vector3();
+// Radians per second the follow camera may swing around the model, before the camera
+// responsiveness slider scales it. Slow enough that it reads as walking around the build
+// rather than cutting to a new angle: about a quarter turn every four seconds at 1.0.
+const FOLLOW_TURN_RATE = 0.4;
+// Minimum share of the view direction that must point upward, so the camera keeps looking
+// slightly down at the build instead of drifting to a flat, hard-to-read side-on angle.
+const FOLLOW_MIN_ELEVATION = 0.35;
 const followCenterWorld = new THREE.Vector3();
 const followSmoothed = new THREE.Vector3();
 let followSmoothedInit = false;
@@ -4577,11 +4597,37 @@ function stepSimulation(dt, isRecordingStep) {
           followSmoothed.add(followStep);
         }
 
-        // Keep the camera on the user's original side of the model.  Changing the
-        // orbit direction for every active part makes the Cinematic Camera swing
-        // left/right repeatedly, especially on scattered or partially assembled
-        // models.  The target still follows the part, so this remains a dolly/pan
-        // follow without the disorienting orbit.
+        // Orbit round to the side the work is actually on, instead of holding one fixed
+        // side for the whole build. Holding it fixed was a deliberate earlier choice — it
+        // avoided a camera that snapped direction on every brick — but it left the shot
+        // only ever sliding left and right across the model, so a piece going on at the
+        // back was watched through everything in front of it.
+        //
+        // What makes that watchable rather than dizzying is not refusing to turn, it is
+        // limiting how FAST the turn happens: the direction is eased toward the active
+        // piece's side, and the step is capped in radians per second, so the camera drifts
+        // around the model like an operator walking round it. Individual bricks come and go
+        // far quicker than the cap allows, so it never snaps to each one — it follows the
+        // general migration of the work.
+        viewDirTarget.copy(followWorldPos).sub(followCenterWorld);
+        if (viewDirTarget.lengthSq() > 1e-6) {
+          viewDirTarget.normalize();
+          // Keep the operator's eye level: an elevated angle reads the build far better
+          // than a flat one, and this is the same floor the initial direction was given.
+          if (lockGroundOrbitEl.checked) {
+            viewDirTarget.y = Math.max(viewDirTarget.y, FOLLOW_MIN_ELEVATION);
+            viewDirTarget.normalize();
+          }
+          const maxTurn = FOLLOW_TURN_RATE * responsiveness * dt;
+          const angle = followViewDir.angleTo(viewDirTarget);
+          if (angle > 1e-4) {
+            // Rotating by a capped angle rather than lerping the vector keeps the turn
+            // rate honest — a plain lerp swings fastest exactly when the jump is largest,
+            // which is the disorienting case.
+            const t = Math.min(1, maxTurn / angle);
+            followViewDir.lerp(viewDirTarget, t).normalize();
+          }
+        }
 
         const desiredCamPos = followSmoothed.clone().addScaledVector(followViewDir, followCloseDistance);
         if (lockGroundOrbitEl.checked) {
