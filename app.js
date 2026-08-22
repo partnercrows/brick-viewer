@@ -387,6 +387,7 @@ const exposureEl = document.getElementById('exposure');
 const backgroundColorPickerEl = document.getElementById('backgroundColorPicker');
 const backgroundPatternEl = document.getElementById('backgroundPattern');
 const gradientColorsRowEl = document.getElementById('gradientColorsRow');
+const backgroundColorRowEl = document.getElementById('backgroundColorRow');
 const gradientColorCenterEl = document.getElementById('gradientColorCenter');
 const gradientColorEdgeEl = document.getElementById('gradientColorEdge');
 const watermarkTypeEl = document.getElementById('watermarkType');
@@ -805,6 +806,11 @@ function applyGradientBackground() {
 function updateBackgroundPattern() {
   const isGradient = backgroundPatternEl.value === 'gradient';
   gradientColorsRowEl.style.display = isGradient ? 'block' : 'none';
+  // "Warna latar" only does anything for the plain studio background — every other pattern
+  // paints over it. It used to stay visible and enabled regardless, so for six of the seven
+  // patterns it silently did nothing, which reads as the app being broken rather than the
+  // control being inapplicable. Hidden on the same principle as the gradient colours above.
+  backgroundColorRowEl.style.display = backgroundPatternEl.value === 'none' ? '' : 'none';
   const oldMap = groundMat.map;
 
   if (isGradient) {
@@ -4183,6 +4189,14 @@ clearWatermarkBtn.addEventListener('click', () => {
   watermarkLogoCanvas = null;
   watermarkLogoInputEl.value = '';
   watermarkLogoNameEl.textContent = 'Belum ada logo dipilih';
+  // Back to text mode as well, not just emptied. Left on "logo" with no logo, the type
+  // dropdown still said "Logo PNG" and updateWatermark had nothing to draw, so typing a
+  // caption did nothing until the user worked out they had to switch the dropdown back
+  // themselves — a dead end reached by pressing the button meant to reset things.
+  if (watermarkTypeEl.value !== 'text') {
+    watermarkTypeEl.value = 'text';
+    watermarkTypeEl.dispatchEvent(new Event('change', { bubbles: true }));
+  }
   updateWatermark();
 });
 
@@ -4342,7 +4356,10 @@ window.addEventListener('resize', () => {
 const SETTINGS_KEY = 'brickViewerSettings_v1';
 
 function getPersistableControls() {
-  return Array.from(document.querySelectorAll('#panel input, #panel select')).filter(
+  // `textarea` included alongside input/select: the AI prompt is the one field in the panel
+  // that is a textarea, so it was the only one silently not persisted — retyping a long
+  // prompt after every reload, while every other field in the same tab came back.
+  return Array.from(document.querySelectorAll('#panel input, #panel select, #panel textarea')).filter(
     (el) => el.type !== 'file'
   );
 }
@@ -4381,6 +4398,15 @@ function loadSettings() {
     // reload, wrongly reporting "model tidak ditemukan" for a value that's simply
     // not in builtinModelNameToFile yet
     if (el.id === 'builtinModelSelect') return;
+    // Both of these are populated only after something else happens — the colour list
+    // after a model loads, the AI model list after the provider is queried — so at restore
+    // time they are still empty and the saved value cannot be represented. Assigning it
+    // anyway leaves them blank, and the `change` dispatched below then fires their
+    // handlers on that blank value: colorSelect stamps "Muat model dulu sebelum ganti
+    // warna." over the status pill on every ordinary page reload, and aiModelSelect
+    // resolves to '' so the previously chosen model has to be re-fetched by hand each
+    // session. They restore themselves once their lists exist.
+    if (el.id === 'colorSelect' || el.id === 'aiModelSelect') return;
     // a previously-uploaded custom sound doesn't survive a reload (no audio data is
     // persisted, unlike the bundled built-in sounds which are refetched every load) —
     // skip restoring a selection that would now point at nothing. Upload option values
