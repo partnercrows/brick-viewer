@@ -4298,17 +4298,51 @@ buildStyleEl.addEventListener('change', () => {
   sequentialOverlap = preset.overlap;
   pieceSpeedEl.value = preset.pieceSpeed;
   pieceSpeedEl.dispatchEvent(new Event('input', { bubbles: true }));
-  if (preset.cameraFollow !== undefined) {
+  // The camera-follow suggestion is a DEFAULT, applied only until the user expresses a
+  // preference of their own. Reaching over and re-ticking a checkbox someone had
+  // deliberately set is the kind of thing that makes an app feel like it is fighting you —
+  // and it was silent, so there was nothing to explain why the setting kept changing.
+  if (preset.cameraFollow !== undefined && !cameraFollowTouchedByUser) {
     cameraFollowEl.checked = preset.cameraFollow;
     cameraFollowEl.dispatchEvent(new Event('change', { bubbles: true }));
   }
+  syncScatterLayoutAvailability();
   if (model) {
-    ensureAudioUnlocked();
+    // Only resume if it was already running. Picking from a dropdown should not start an
+    // animation on its own — no other control in this tab does, and being thrown into
+    // playback by choosing a style is startling when you were only browsing the options.
+    const wasPlaying = assemblyPhase === 'playing';
+    if (wasPlaying) ensureAudioUnlocked();
     prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
-    playAssembly(); // auto-play so the chosen style's difference is immediately visible
-    setStatus(`Gaya rakit diterapkan: ${buildStyleEl.selectedOptions[0].textContent}.`, 'loading');
+    if (wasPlaying) playAssembly();
+    const label = buildStyleEl.selectedOptions[0].textContent;
+    setStatus(
+      wasPlaying ? `Gaya rakit diterapkan: ${label}.` : `Gaya rakit: ${label}. Tekan "Mulai rakit".`,
+      wasPlaying ? 'loading' : 'ready'
+    );
   }
 });
+
+// Set once the user changes the follow checkbox themselves, after which build styles stop
+// suggesting a value for it. `isTrusted` distinguishes a real click from the synthetic
+// events the presets and the settings restore dispatch.
+let cameraFollowTouchedByUser = false;
+cameraFollowEl.addEventListener('change', (e) => {
+  if (e.isTrusted) cameraFollowTouchedByUser = true;
+});
+
+// The Rain style supplies its own drop layout and ignores this dropdown entirely, so
+// leaving it enabled meant it displayed a choice that was not in effect — it claimed, say,
+// "Melingkar" while the parts were plainly falling from above. Disabled and explained
+// instead of quietly lying.
+function syncScatterLayoutAvailability() {
+  const preset = BUILD_STYLE_PRESETS[buildStyleEl.value];
+  const overridden = !!(preset && preset.scatterLayout);
+  scatterLayoutEl.disabled = overridden;
+  scatterLayoutEl.title = overridden
+    ? 'Gaya "Hujan" memakai susunan jatuh dari atas, jadi pilihan ini tidak berlaku.'
+    : '';
+}
 
 recordAspectEl.addEventListener('change', () => applyAspectPreset(recordAspectEl.value));
 
@@ -4445,6 +4479,11 @@ function loadSettings() {
 }
 
 loadSettings();
+// Also on load, since a restored build style can be one that overrides the scatter layout.
+// A synthetic `change` fired during the restore does not count as the user touching the
+// follow checkbox, so presets keep suggesting a value until a real click.
+cameraFollowTouchedByUser = false;
+syncScatterLayoutAvailability();
 getPersistableControls().forEach((el) => {
   el.addEventListener('input', saveSettings);
   el.addEventListener('change', saveSettings);
