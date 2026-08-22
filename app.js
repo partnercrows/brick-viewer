@@ -1408,7 +1408,17 @@ function computeGridLayout(parts, center, clearRadius) {
   const n = parts.length;
   const cols = Math.ceil(Math.sqrt(n));
   const rows = Math.ceil(n / cols);
-  const cellSize = (modelMaxDim * 1.2) / Math.max(cols, rows) + modelMaxDim * 0.05;
+  // The per-cell padding is what keeps a piece from grazing its neighbours in the heap on
+  // the way out. At 0.05 the grid packed tight enough that flights from the far cells ran
+  // through the near ones and on into the build: measured on Iron Man (95/95 parts, per-part
+  // geometry ground truth) 5 build contacts and 7 pile contacts. Widening it to 0.14 cut
+  // build contacts to 1 and pile to 6, and cost only 3.5% more footprint (3.68x -> 3.81x the
+  // model's own size), so the tidier look is kept almost entirely.
+  //
+  // The same loosening was tried on the neat ring layout and REJECTED: pile contacts fell
+  // 10 -> 6 but build contacts rose 1 -> 3, and cutting through the model reads far worse
+  // than brushing the heap.
+  const cellSize = (modelMaxDim * 1.2) / Math.max(cols, rows) + modelMaxDim * 0.14;
   const y = ground.position.y;
   // shift the whole neat grid sideways, clear of the build zone, instead of centering
   // it on top of where the main model is being assembled
@@ -2010,13 +2020,26 @@ function applyApproach(e, axis, standoff) {
 // reproduce plain linear motion) plus a vertical lift. Split out because collision
 // avoidance re-runs it when it needs a higher clearance.
 // How far toward the target the first control point sits. 1/3 is the value that makes the
-// cubic reproduce plain linear motion, and it measured best overall. Pulling it in to 0.12
-// to make the piece leave the pile almost straight up was tried: it did help there (pile
-// contacts on the circle layout 17 -> 4) and even smoothed the motion slightly, but it
-// pulls the whole curve back toward the start, leaving a longer flatter run into the
-// target that cuts through far more of the finished build — pass-through excess 67.5k ->
-// 95.1k on Iron Man. Clipping the model itself matters more than brushing the heap, so the
-// neutral value stays.
+// cubic reproduce plain linear motion, and it stays because nothing measurably beats it.
+//
+// Pulling it in so the piece leaves the pile almost straight up was tried twice. The first
+// attempt was judged on AABB "pass-through excess" (67.5k -> 95.1k against a claimed pile
+// gain of 17 -> 4) — both figures came from the bounding-box metric that was later shown to
+// over-report badly, so that verdict was worthless in both directions; the layout it cited
+// now measures 0 pile contacts at this very value.
+//
+// Re-run against per-part geometry ground truth (Iron Man, 95/95 parts examined, build and
+// pile counted separately, four scatter layouts):
+//   1/3  -> circle 0/0   grid 5/7   neat 1/10
+//   0.20 -> circle 0/0   grid 5/5   neat 2/12
+//   0.12 -> circle 0/0   grid 5/5   neat 2/9
+//   0.06 -> circle 0/0   grid 5/4   neat 2/10
+// (the random layout is excluded: it re-rolls positions per prepare, and repeat runs gave
+// 80/86/95, so it cannot separate a real change from its own noise)
+//
+// So a steeper departure trades a little grid pile contact for a little more neat build
+// contact, and the smoothness metric does not move (max lift jump 0.42 at every value).
+// No candidate dominates, so the neutral value stays — this time on evidence that holds.
 const DEPARTURE_LATERAL_FRACTION = 1 / 3;
 
 function applyFlightLift(e) {
@@ -3934,6 +3957,9 @@ function finalizeRecording(mimeType) {
 const CAPTURE_FPS = 30;
 let captureFrameInterval = null;
 let captureLastTime = 0;
+// Ring of real intervals between captured frames, for __debugCaptureCadence().
+const CAPTURE_TICK_SAMPLE_CAP = 4000;
+const captureTickIntervals = [];
 
 function startRecording() {
   // captureStream(fps) only *hints* at a target rate — the browser can still deliver
@@ -3981,10 +4007,17 @@ function startRecording() {
   // A fixed virtual step makes the picture fall behind real-time audio whenever a
   // callback is late, so advance by actual elapsed time instead.
   captureLastTime = performance.now();
+  captureTickIntervals.length = 0;
   captureFrameInterval = setInterval(() => {
     const now = performance.now();
     const dt = Math.max((now - captureLastTime) / 1000, 0);
     captureLastTime = now;
+    // Record the real spacing between captured frames. The timeline stays correct
+    // regardless (dt is real elapsed time), but if the work below overruns the
+    // interval the *captured* frames get spaced unevenly, and that unevenness is
+    // what reads as "patah-patah" in the encoded file. Without measuring it there
+    // is no way to tell an even capture from one that merely averages out to 30fps.
+    if (captureTickIntervals.length < CAPTURE_TICK_SAMPLE_CAP) captureTickIntervals.push(dt * 1000);
     stepSimulation(dt, true);
     renderFrame();
     captureTrack.requestFrame();
@@ -4640,10 +4673,18 @@ window.__debug = {
 // position/quaternion is fully determined by its (fromPos, toPos, fromQuat, toQuat,
 // delay, duration) — there is no hidden state. Live preview advances that elapsed time
 // by real wall-clock delta (via requestAnimationFrame) so it feels responsive to watch.
-// Recording instead advances it by an exact FIXED virtual step per captured frame,
-// completely decoupled from real-time/rAF jitter — so a hiccup in the browser can never
-// leak into the recorded motion, and the preview shown *during* recording is pixel- and
-// timing-identical to what ends up in the file, because it's the very same render call.
+// Recording drives that same timeline from its own fixed-interval capture timer rather
+// than from rAF, and the preview shown *during* recording is pixel- and timing-identical
+// to what ends up in the file, because it's the very same render call.
+//
+// It does NOT, however, isolate the recording from browser hiccups. This comment used to
+// claim a FIXED virtual step per captured frame, which would have done exactly that — but
+// a fixed step makes the picture fall behind real-time audio whenever a callback is late,
+// so startRecording now advances by real elapsed time instead (see the note there). The
+// consequence is the honest one: a late capture tick advances the animation further, so
+// wall-clock jitter does reach the recorded motion. __debugCaptureCadence() reports how
+// even the capture actually was; this has not been measured on GPU-backed hardware, only
+// under headless software rendering, where the numbers describe the encoder, not the app.
 const clock = new THREE.Clock();
 const followWorldPos = new THREE.Vector3();
 const followFocusTarget = new THREE.Vector3();
@@ -4781,6 +4822,21 @@ window.__debugAssemblyBoxes = function () {
     };
   });
 };
+window.__debugCaptureCadence = function () {
+  const v = captureTickIntervals.slice(1); // first entry spans start-up, not a real gap
+  if (!v.length) return { frames: 0 };
+  const sorted = v.slice().sort((a, b) => a - b);
+  const mean = v.reduce((a, b) => a + b, 0) / v.length;
+  const q = (f) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * f))];
+  const target = 1000 / CAPTURE_FPS;
+  return {
+    frames: v.length, targetMs: +target.toFixed(2), meanMs: +mean.toFixed(2),
+    medianMs: +q(0.5).toFixed(2), p95Ms: +q(0.95).toFixed(2), maxMs: +sorted[sorted.length - 1].toFixed(2),
+    overrunFrames: v.filter((x) => x > target * 1.5).length,
+    effectiveFps: +(1000 / mean).toFixed(2),
+  };
+};
+
 
 // Debug-only aid: internal path/collision state per entry (not just the rendered box
 // like __debugAssemblyBoxes above) — for diagnosing WHY a specific pair still clips, or

@@ -412,7 +412,9 @@
       </div>
 
       <div class="tabPanel" data-tabpanel="tampilan" hidden>
-        <label class="row">Tampilkan garis tepi <input id="showEdges" type="checkbox" /></label>
+        <details class="group" open>
+          <summary>Material &amp; cahaya</summary>
+          <div class="groupBody">
         <div class="field-row">
           <span>Glossy</span>
           <input id="materialRoughness" type="range" min="0" max="1" step="0.05" value="0.3" style="flex:1; margin: 0 6px;" />
@@ -423,8 +425,13 @@
           <input id="exposure" type="range" min="0.3" max="1.8" step="0.05" value="0.85" style="flex:1; margin: 0 6px;" />
           <span>Terang</span>
         </div>
-        <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
-        <label class="row" id="backgroundColorRow">Warna latar <input id="backgroundColorPicker" type="color" value="#c1d4d7" /></label>
+        <label class="row">Tampilkan garis tepi <input id="showEdges" type="checkbox" /></label>
+        <div class="hint" id="showEdgesHint">Garis tepi digambar sebagai objek terpisah dari setiap brick: pada model besar ini menaikkan draw call hampir tiga kali lipat (Vespa 1057 part: 1064 → 3150).</div>
+          </div>
+        </details>
+        <details class="group" open>
+          <summary>Latar &amp; lantai</summary>
+          <div class="groupBody">
         <div class="field-row">
           <span>Pattern lantai</span>
           <select id="backgroundPattern" style="width:auto;">
@@ -437,11 +444,20 @@
             <option value="gradient">Gradasi</option>
           </select>
         </div>
+        <label class="row" id="backgroundColorRow">Warna latar <input id="backgroundColorPicker" type="color" value="#c1d4d7" /></label>
         <div class="hint">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
         <div id="gradientColorsRow" style="display:none;">
           <label class="row">Warna tengah (terang) <input id="gradientColorCenter" type="color" value="#ffffff" /></label>
           <label class="row">Warna pinggir (gelap) <input id="gradientColorEdge" type="color" value="#6a3fd6" /></label>
         </div>
+          </div>
+        </details>
+        <details class="group" open>
+          <summary>Kamera</summary>
+          <div class="groupBody">
+        <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
+          </div>
+        </details>
       </div>
 
       <div class="tabPanel" data-tabpanel="suara" hidden>
