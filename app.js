@@ -617,6 +617,22 @@ dirLight.shadow.radius = 4;
 dirLight.shadow.blurSamples = 8;
 scene.add(dirLight);
 
+// Two more lights, neither casting shadows — so they cost essentially nothing per frame,
+// unlike the key light above whose shadow atlas is the expensive part of the scene.
+//
+// With only one directional light plus the environment's flat ambient, every surface facing
+// away from that one direction fell to the same even fill, which is what makes a render read
+// as "plastic toy screenshot" rather than a product shot: no side-to-side gradient across a
+// brick, and no edge separating the model from the background. A dim fill from the opposite
+// side restores the gradient, and a rim from behind picks out the silhouette.
+const fillLight = new THREE.DirectionalLight(0xdce8f0, 0.22); // faintly cool, like skylight
+fillLight.position.copy(LIGHT_DIR).multiplyScalar(-420).setY(180);
+scene.add(fillLight);
+
+const rimLight = new THREE.DirectionalLight(0xfff2e0, 0.3); // faintly warm, opposite the fill
+rimLight.position.set(-260, 220, -420);
+scene.add(rimLight);
+
 // The shadow camera's frustum/near/far were previously fixed constants tuned for a
 // "typical" model scale — for a bigger model the ground plane can end up beyond the
 // shadow camera's far plane entirely (no shadow ever renders there), and for a small
