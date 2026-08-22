@@ -1826,6 +1826,11 @@ const APPROACH_AXES = [
   [0, -1, 0],  // from below — last resort, the floor is usually in the way
 ];
 const APPROACH_SWEEP_STEPS = 6;
+// A rod is thinner than one stud across in BOTH cross-section axes, and longer than it is
+// thick. Absolute LDU rather than a ratio, deliberately — see the classifier note in
+// computeApproachDirections for why proportions get a 1x4 brick wrong.
+const ROD_MAX_CROSS_SECTION_LDU = 19; // just under the 20 LDU stud pitch
+const ROD_ELONGATION_MIN = 1.8;
 
 // The stand-off is how far back along its approach axis a piece starts its final slide
 // in. It stays GENEROUS on purpose, and shortening it was measured to be actively
@@ -1893,7 +1898,39 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
       else if (c.delay > e.delay) obstacles.push({ c, box: c.scatterWorldBox });
     });
 
-    const scored = APPROACH_AXES.map((axis, rank) => {
+    // A rod goes in END-FIRST, and that is geometry, not preference: an axle enters a hole
+    // along the axle. Judging it only by which side looks least obstructed got this badly
+    // wrong on Technic, where an axle's target sits inside a beam's bounding box so EVERY
+    // direction scores as blocked and the pick is effectively arbitrary — measured on the
+    // 3057 scrambler, 13 of 19 rod-like pieces were being brought in at right angles to
+    // their own length, one of them a 10:1 axle entering sideways, which cannot happen with
+    // real parts.
+    //
+    // Spotting a rod by PROPORTION does not work, and the near-miss is dangerous rather
+    // than merely imprecise. Elongation alone catches a 1x8 plate, which goes on from
+    // above. Adding "near-square cross-section" fixes the plate but then catches a 1x4
+    // BRICK — 80 x 24 x 20, elongation 3.3, cross-section ratio 1.2 — and forcing that in
+    // sideways would be badly wrong. It only escaped notice because the models checked
+    // happened not to contain one.
+    //
+    // What actually separates them is absolute size: an axle or pin is THIN, under a stud
+    // across, while the smallest brick is a stud wide and a brick tall. LDraw is a fixed
+    // unit system — a stud pitch is always 20 LDU, a brick 24 tall — so a threshold in LDU
+    // is meaningful here in a way a ratio is not. Validated across four models: 12 of 43 on
+    // the Technic scrambler (its axles and pins, including the 40x17x17 pins that a 2.5
+    // elongation cut-off missed), 19 of 1057 on the Vespa (all bars and axles), and 0 of 17
+    // and 0 of 95 on the two stud-on-stud models.
+    const dims = [size.x, size.y, size.z];
+    const sorted = [...dims].sort((a, b) => b - a);
+    const isRod = sorted[1] <= ROD_MAX_CROSS_SECTION_LDU
+      && sorted[2] <= ROD_MAX_CROSS_SECTION_LDU
+      && sorted[0] / Math.max(sorted[1], 1e-6) >= ROD_ELONGATION_MIN;
+    const longAxisIndex = dims.indexOf(sorted[0]);
+    const axesToScore = isRod
+      ? APPROACH_AXES.filter((axis) => axis[longAxisIndex] !== 0)
+      : APPROACH_AXES;
+
+    const scored = axesToScore.map((axis, rank) => {
       let blocked = 0;
       for (let s = 1; s <= APPROACH_SWEEP_STEPS; s++) {
         const d = e.standoff * (s / APPROACH_SWEEP_STEPS);
@@ -1912,6 +1949,13 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
 
     // Stable by the listed order, so an unobstructed piece still defaults to top-down.
     scored.sort((a, b) => (a.blocked - b.blocked) || (a.rank - b.rank));
+    // For a rod the ranking holds ONLY the two end-on directions — no sideways fallback.
+    // Leaving them on the end as a last resort did not work: collision avoidance tries the
+    // top three ranked axes, so it could reach past both end-on options and pick a
+    // perpendicular one anyway, which is what kept happening (a 6:1 axle with a perfectly
+    // square cross-section still entering from above). Sideways is not a worse way in for a
+    // rod, it is an impossible one; if neither end works the search shortens the run-in
+    // instead, which is a compromise that at least stays physical.
     e.approachRanking = scored.map((s) => s.axis);
     e.approachAxis = e.approachRanking[0];
   });
