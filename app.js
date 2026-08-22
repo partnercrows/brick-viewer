@@ -341,6 +341,7 @@ const BUILD_STYLE_PRESETS = {
 
 // --- DOM refs ---
 const statusPillEl = document.getElementById('statusPill');
+const loadedModelNameEl = document.getElementById('loadedModelName');
 const dropEl = document.getElementById('drop');
 const fileInput = document.getElementById('fileInput');
 const builtinModelSelectEl = document.getElementById('builtinModelSelect');
@@ -3088,6 +3089,17 @@ function disposeObjectResources(root) {
   });
 }
 
+// Shows which model is loaded, in the panel header so it is readable from any tab. The
+// name was previously only visible on the import confirmation bar, which disappears the
+// moment the model is accepted — so while actually working on a model there was nothing
+// saying which one it was. Full name in the tooltip, since the panel is narrow and set
+// names are long.
+function setLoadedModelLabel(name) {
+  const label = (name || '').trim();
+  loadedModelNameEl.textContent = label || 'Belum ada model dimuat';
+  loadedModelNameEl.title = label;
+}
+
 function commitPendingImport() {
   if (!pendingImport) return;
   const { group, fileLabel, recordingBaseName, text } = pendingImport;
@@ -3095,6 +3107,7 @@ function commitPendingImport() {
   importPreviewBarEl.style.display = 'none';
 
   currentModelFileName = recordingBaseName;
+  setLoadedModelLabel(fileLabel);
   selectedParts.clear();
   updateSelectionCount();
   model = group;
