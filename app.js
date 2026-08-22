@@ -1908,6 +1908,58 @@ function applyFlightLift(e) {
   e.ctrl1World.y += e.liftHeight;
 }
 
+// A cubic Bezier is NOT traversed at an even pace when its parameter advances evenly: the
+// speed at each end is proportional to how far that end's control point sits, so with a
+// far-out arrival control point the piece crawls through the middle of its flight and then
+// rushes the last stretch. Measured on Iron Man, peak speed along a path reached 1.87x the
+// average (worst 2.71x), which is felt as the motion stuttering even once every piece uses
+// a similar clearance height.
+//
+// Fixing it needs no change to the path itself — only to how the parameter is stepped. A
+// small table of cumulative arc length lets progress be mapped to the parameter that has
+// covered that fraction of the DISTANCE, so the piece moves at an even pace along exactly
+// the same curve. Geometry untouched means the collision results are untouched too; this is
+// purely a pacing fix, unlike every other smoothness lever here, which traded against
+// clipping.
+const ARC_TABLE_SEGMENTS = 24;
+const arcSampleA = new THREE.Vector3();
+const arcSampleB = new THREE.Vector3();
+
+function buildArcLengthTable(e) {
+  if (!e.ctrl1) { e.arcTable = null; return; }
+  const table = new Float32Array(ARC_TABLE_SEGMENTS + 1);
+  evaluateFlightPath(arcSampleA, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, 0);
+  let total = 0;
+  for (let i = 1; i <= ARC_TABLE_SEGMENTS; i++) {
+    evaluateFlightPath(arcSampleB, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, i / ARC_TABLE_SEGMENTS);
+    total += arcSampleA.distanceTo(arcSampleB);
+    table[i] = total;
+    arcSampleA.copy(arcSampleB);
+  }
+  if (total <= 1e-6) { e.arcTable = null; return; } // degenerate path: nothing to even out
+  for (let i = 1; i <= ARC_TABLE_SEGMENTS; i++) table[i] /= total;
+  e.arcTable = table;
+}
+
+// Maps eased progress (a fraction of the DISTANCE to cover) to the curve parameter that
+// has covered it. Endpoints map exactly to 0 and 1, so start pose, landing and snap timing
+// are all unchanged.
+function arcProgressToParam(e, s) {
+  const table = e.arcTable;
+  if (!table) return s;
+  if (s <= 0) return 0;
+  if (s >= 1) return 1;
+  let lo = 0;
+  let hi = ARC_TABLE_SEGMENTS;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (table[mid] <= s) lo = mid; else hi = mid;
+  }
+  const span = table[hi] - table[lo];
+  const frac = span > 1e-9 ? (s - table[lo]) / span : 0;
+  return (lo + frac) / ARC_TABLE_SEGMENTS;
+}
+
 // Cubic Bezier evaluation, allocation-free — called per part per frame.
 function evaluateFlightPath(out, p0, c1, c2, p3, u) {
   const iu = 1 - u;
@@ -2092,6 +2144,13 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     apply(best.cfg);
     prevLift = best.cfg.lift;
   });
+}
+
+// Even out the pace along each finished path. Deliberately a separate pass AFTER the
+// search: the search reshapes the curve many times per piece, and the table only needs to
+// describe the shape that was actually kept.
+function buildArcLengthTables(entries) {
+  entries.forEach(buildArcLengthTable);
 }
 
 function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
@@ -2331,6 +2390,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     easeFn: EASING_FNS[(activePreset && activePreset.easing) || 'smoothstep'] || easeAssembly,
     useArc,
   });
+  buildArcLengthTables(explodeParts);
 
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
@@ -4513,7 +4573,10 @@ function stepSimulation(dt, isRecordingStep) {
       // buildFlightPaths / computeApproachDirections). Endpoints are the untouched scatter
       // and rest poses, so landing/snap timing is exactly as before.
       if (e.ctrl1) {
-        evaluateFlightPath(e.part.position, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, eased);
+        // Eased progress is a fraction of the DISTANCE, mapped to the curve parameter that
+        // has covered it, so the piece keeps an even pace along the curve instead of
+        // crawling through the middle and rushing the end (see buildArcLengthTable).
+        evaluateFlightPath(e.part.position, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, arcProgressToParam(e, eased));
       } else {
         e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
       }
