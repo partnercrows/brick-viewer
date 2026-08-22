@@ -426,7 +426,6 @@ const cancelImportBtn = document.getElementById('cancelImport');
 const panelEl = document.getElementById('panel');
 const collapseToggleEl = document.getElementById('collapseToggle');
 const panelTransparencyEl = document.getElementById('panelTransparency');
-const aiProviderSelectEl = document.getElementById('aiProviderSelect');
 const aiApiKeyInputEl = document.getElementById('aiApiKeyInput');
 const aiApiKeyToggleBtn = document.getElementById('aiApiKeyToggle');
 const aiTestConnectionBtn = document.getElementById('aiTestConnectionBtn');
@@ -1005,15 +1004,44 @@ function collectParts(root) {
   return parts;
 }
 
+// Bounding box of everything a part draws, expressed in the PART's own local space.
+//
+// Each mesh's box has to be carried up through the transforms between it and the part, not
+// unioned raw. For a part whose geometry hangs directly off it that transform is identity
+// and it makes no difference — but LDrawLoader gives a referenced sub-part its own child
+// Group with a decomposed transform, and a printed part keeps its decal that way. Unioning
+// those boxes untransformed folded them in at the WRONG OFFSET, quietly mis-sizing and
+// mis-placing the box for exactly those parts (41590 Iron Man's 2431pz2 / 3069bpz0 /
+// 88930pz0 among them). That box is the foundation of the rest-pose world AABB, the
+// support and contact graphs, approach-axis choice, the scatter floor clamp and every
+// clipping measurement, so an error here is an error in all of them.
+//
+// Accumulating child matrices explicitly (rather than reading matrixWorld) keeps this
+// independent of whether world matrices happen to be up to date at call time, and of
+// wherever the part currently sits — a part's internal structure never changes, so the
+// result is stable and cached.
+const localBoxScratch = new THREE.Box3();
+function accumulateLocalBox(node, matrix, box) {
+  if (node.isMesh && node.geometry) {
+    node.geometry.computeBoundingBox();
+    if (node.geometry.boundingBox) {
+      localBoxScratch.copy(node.geometry.boundingBox).applyMatrix4(matrix);
+      box.union(localBoxScratch);
+    }
+  }
+  node.children.forEach((child) => {
+    if (child.isLineSegments) return; // edge lines are decoration, not volume
+    child.updateMatrix();
+    accumulateLocalBox(child, new THREE.Matrix4().multiplyMatrices(matrix, child.matrix), box);
+  });
+}
+
 function getLocalBoundingBox(part) {
   if (part.userData.localBox) return part.userData.localBox;
   const box = new THREE.Box3();
-  part.traverse((node) => {
-    if (node.isMesh) {
-      node.geometry.computeBoundingBox();
-      box.union(node.geometry.boundingBox);
-    }
-  });
+  // Identity at the part itself: the result is in the part's own space, so the part's own
+  // transform is deliberately excluded.
+  accumulateLocalBox(part, new THREE.Matrix4(), box);
   part.userData.localBox = box;
   return box;
 }
@@ -1827,18 +1855,26 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
     box.getSize(size);
     const footprintArea = Math.max(size.x * size.z, 1e-6);
 
-    // Only bricks that are already in place when this one starts moving can obstruct it.
-    // Ones still waiting their turn aren't in the way yet, and treating them as walls
-    // would rule out directions that are in fact wide open at that moment.
-    const placed = (e.nearby || []).filter((c) => c.delay + partDurationOf(c) <= e.delay);
+    // Both kinds of solid neighbour count, at the two DIFFERENT places they occupy:
+    // one already built sits at its rest pose, one still awaiting its turn is lying in the
+    // parts pile. Scoring only the built ones left the stand-off corridor free to point
+    // straight into the heap — and it does: with the stand-off reaching up to 1.2x the arc
+    // height it can land inside the surrounding pile ring, which is why ground-truth
+    // measurement put nearly every pile contact at ~81% of the flight, on the final run-in,
+    // rather than at take-off (11 real contacts on Iron Man, 8 on the Vespa).
+    const obstacles = [];
+    (e.nearby || []).forEach((c) => {
+      if (c.delay + partDurationOf(c) <= e.delay) obstacles.push({ c, box: c.restWorldBox });
+      else if (c.delay > e.delay) obstacles.push({ c, box: c.scatterWorldBox });
+    });
 
     const scored = APPROACH_AXES.map((axis, rank) => {
       let blocked = 0;
       for (let s = 1; s <= APPROACH_SWEEP_STEPS; s++) {
         const d = e.standoff * (s / APPROACH_SWEEP_STEPS);
         const offX = axis[0] * d, offY = axis[1] * d, offZ = axis[2] * d;
-        for (const c of placed) {
-          blocked += shiftedBoxOverlapVolume(box, c.restWorldBox, offX, offY, offZ);
+        for (const o of obstacles) {
+          if (o.box && !o.box.isEmpty()) blocked += shiftedBoxOverlapVolume(box, o.box, offX, offY, offZ);
         }
         // The floor counts as an obstruction too, so "comes up from underneath" is only
         // chosen where there is genuinely room underneath — otherwise a part attached on
@@ -2009,7 +2045,7 @@ const PILE_CLEARANCE_IGNORE_UNTIL = 0.18;
 // roughly halves the jerkiness and leaves no piece pinned at the ceiling, for a moderate
 // rise in clipping. Move it up for fewer pass-throughs, down for smoother motion.
 const COLLISION_MAX_ITERATIONS = 5;
-const COLLISION_ARC_BUMP_FACTOR = 0.2;
+const COLLISION_ARC_BUMP_FACTOR = 0.12;
 
 // Localized lateral nudge for when arc height alone can't clear an obstruction (usually
 // because it's beside the flight path near touchdown, not below it). For each part
@@ -2045,7 +2081,15 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     for (let s = 0; s < COLLISION_SAMPLE_COUNT; s++) {
       const t = s / (COLLISION_SAMPLE_COUNT - 1);
       const eased = easeFn(t);
-      evaluateFlightPath(sampleWorldPos, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldPos, eased);
+      // Through the SAME arc-length mapping the runtime uses. Sampling the curve at the
+      // eased value directly — as this did before pacing was evened out — walks a
+      // different set of points along the very same curve, so the search was checking
+      // positions the piece never actually occupies while missing ones it does. Any
+      // collision result from a path the runtime does not follow is worthless.
+      evaluateFlightPath(
+        sampleWorldPos, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldPos,
+        arcProgressToParam(e, eased)
+      );
       const absTime = e.delay + t * duration;
       for (const c of e.nearby) {
         // Three states, and two of them are solid obstacles at DIFFERENT places: a
@@ -2132,6 +2176,10 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       e.liftHeight = cfg.lift;
       applyApproach(e, cfg.axis, cfg.standoff);
       applyFlightLift(e);
+      // Rebuilt per candidate: the mapping depends on the curve's shape, and each
+      // candidate reshapes it. Without this the search would score every candidate through
+      // whichever shape happened to be measured last.
+      buildArcLengthTable(e);
     };
 
     let best = null;
@@ -4157,11 +4205,9 @@ colorThemeCustomEl.addEventListener('input', () => {
 // itself ends up between the camera and the model. The checkbox stays meaningful — it
 // governs how strongly the follow camera prefers a raised angle (see its other uses) —
 // but the horizon is now a hard floor for manual orbiting.
-function applyGroundLock() {
-  controls.maxPolarAngle = Math.PI / 2 - 0.02;
-}
-lockGroundOrbitEl.addEventListener('change', applyGroundLock);
-applyGroundLock();
+// Set once, not on a listener: the limit no longer depends on the checkbox, so a `change`
+// handler here could never alter anything.
+controls.maxPolarAngle = Math.PI / 2 - 0.02;
 
 backgroundColorPickerEl.addEventListener('input', () => {
   if (backgroundPatternEl.value !== 'none') return;
@@ -4248,8 +4294,7 @@ recordToggleBtn.addEventListener('click', () => {
   }
 });
 
-collapseToggleEl.addEventListener('click', (e) => {
-  e.stopPropagation();
+collapseToggleEl.addEventListener('click', () => {
   panelEl.classList.toggle('collapsed');
   collapseToggleEl.textContent = panelEl.classList.contains('collapsed') ? '+' : '−';
 });
@@ -4543,6 +4588,33 @@ window.__debugCollisionState = function () {
     standoff: e.standoff,
     liftHeight: e.liftHeight,
   }));
+};
+
+// Debug-only: pose every part exactly as it would be at time `t`, WITHOUT waiting for an
+// animation frame. Needed because measuring clipping honestly means examining each piece
+// during its own flight — and a harness that instead samples moments in wall-clock time
+// covers a long model very unevenly (on the 1057-part Vespa, 120 time samples caught
+// barely a tenth of the pieces and so reported a clean zero that was really just a gap in
+// coverage). Driving the app's OWN posing code, rather than a probe reimplementing the
+// curve maths, is the whole point: a probe that duplicates it has already been wrong here.
+window.__debugPoseAt = function (t) {
+  if (!explodeParts.length) return false;
+  // Only strictly before the end: stepSimulation flips the phase to 'done' when
+  // everything has landed, which also fires the completion sound and re-frames the camera.
+  let lastEnd = 0;
+  explodeParts.forEach((e) => {
+    const end = e.delay + perPartDuration * (e.durationScale || 1);
+    if (end > lastEnd) lastEnd = end;
+  });
+  if (!(t >= 0) || t >= lastEnd) return false;
+
+  const prevPhase = assemblyPhase;
+  assemblyPhase = 'playing';
+  explodeState.elapsed = t;
+  stepSimulation(0, false);
+  assemblyPhase = prevPhase;
+  model.updateMatrixWorld(true);
+  return true;
 };
 
 function stepSimulation(dt, isRecordingStep) {

@@ -37,9 +37,12 @@
     }
     #panel.collapsed .panelBody { display: none; }
 
+    /* No cursor:pointer / user-select:none here: the header itself is not clickable —
+       only the collapse button inside it is. Advertising a click that does nothing was
+       left over from a handler that no longer exists. */
     .panelHeader {
       display: flex; align-items: center; justify-content: space-between; gap: 8px;
-      padding: 12px 14px; cursor: pointer; user-select: none;
+      padding: 12px 14px;
     }
     .panelHeader h1 { font-size: 14px; margin: 0; font-weight: 600; flex: 1; }
     #panelTransparency { width: 60px; flex: 0 0 auto; }
@@ -175,7 +178,7 @@
   </div>
 
   <div id="panel">
-    <div class="panelHeader" id="panelHeader">
+    <div class="panelHeader">
       <h1>Brick Viewer</h1>
       <input id="panelTransparency" type="range" min="0.1" max="0.95" step="0.05" value="0.72" title="Transparansi panel" />
       <button id="collapseToggle" title="Ciutkan panel">&minus;</button>
@@ -444,12 +447,6 @@
       </div>
 
       <div class="tabPanel" data-tabpanel="ai" hidden>
-        <div class="field-row">
-          <span>Provider</span>
-          <select id="aiProviderSelect" style="width:auto;">
-            <option value="gemini" selected>Gemini</option>
-          </select>
-        </div>
         <div class="field-row">
           <span>API Key</span>
           <input id="aiApiKeyInput" type="password" placeholder="Masukkan API key Gemini..." style="flex:1;" autocomplete="off" />
