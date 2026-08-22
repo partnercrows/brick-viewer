@@ -346,6 +346,8 @@ const fileInput = document.getElementById('fileInput');
 const builtinModelSelectEl = document.getElementById('builtinModelSelect');
 const builtinModelDatalistEl = document.getElementById('builtinModelDatalist');
 const autoRotateEl = document.getElementById('autoRotate');
+const autoRotateRowEl = document.getElementById('autoRotateRow');
+const rotateSpeedRowEl = document.getElementById('rotateSpeedRow');
 const speedEl = document.getElementById('speed');
 const cameraFollowEl = document.getElementById('cameraFollow');
 const cameraFollowModeEl = document.getElementById('cameraFollowMode');
@@ -4323,6 +4325,21 @@ buildStyleEl.addEventListener('change', () => {
   }
 });
 
+// Greys out the turntable controls exactly while they cannot take effect, so "nothing is
+// happening" reads as "not applicable right now" instead of "this control is broken".
+// Called every frame but only writes to the DOM on an actual transition — those happen when
+// playback or the reveal sweep starts or ends, not per frame.
+let autoRotateSuppressedApplied = null;
+function syncAutoRotateAvailability(suppressed) {
+  if (suppressed === autoRotateSuppressedApplied) return;
+  autoRotateSuppressedApplied = suppressed;
+  autoRotateRowEl.style.opacity = suppressed ? '0.45' : '';
+  rotateSpeedRowEl.style.opacity = suppressed ? '0.45' : '';
+  autoRotateRowEl.title = suppressed
+    ? 'Berhenti sementara: kamera sedang mengikuti part atau reveal sedang berjalan.'
+    : '';
+}
+
 // Set once the user changes the follow checkbox themselves, after which build styles stop
 // suggesting a value for it. `isTrusted` distinguishes a real click from the synthetic
 // events the presets and the settings restore dispatch.
@@ -4909,9 +4926,16 @@ function stepSimulation(dt, isRecordingStep) {
 
   stepReveal(dt);
 
-  if (autoRotateEl.checked && !isFollowing && !revealActive) {
+  // The turntable deliberately yields to the two camera motions that would compound with
+  // it. That is the right behaviour — but it used to be invisible: with the defaults having
+  // both Cinematic Camera and the reveal sweep on, ticking "Putar otomatis" did nothing for
+  // almost the whole recordable window and looked simply broken. So the state is now shown
+  // rather than only enforced (see syncAutoRotateAvailability).
+  const rotationSuppressed = isFollowing || revealActive;
+  if (autoRotateEl.checked && !rotationSuppressed) {
     rotationPivot.rotation.y += dt * parseFloat(speedEl.value);
   }
+  syncAutoRotateAvailability(rotationSuppressed);
 
   // autoUpdate is deliberately OFF (see the renderer setup for the measured reason), so
   // this is now the sole per-frame driver of shadow refreshes: exactly the cases where

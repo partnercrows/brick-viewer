@@ -242,8 +242,9 @@
           <input id="targetDurationSeconds" type="number" min="5" max="600" step="1" value="30" style="width:70px;" />
         </div>
         <div class="hint" id="targetDurationReadout">Aktifkan untuk model besar supaya videonya pas di durasi target — kecepatan per-keping dihitung otomatis dan menggantikan slider di atas selama aktif</div>
-        <label class="row">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
-        <label class="row">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
+        <label class="row" id="autoRotateRow">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
+        <label class="row" id="rotateSpeedRow">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
+        <div class="hint" id="autoRotateHint">Meja putar berhenti selama Cinematic Camera sedang mengikuti part dan selama reveal multi-sudut — dua gerakan kamera sekaligus membuat pusing. Berlaku saat model diam, atau saat merakit tanpa Cinematic Camera.</div>
         <label class="row">Kamera ikuti part yang dipasang (Cinematic Camera) <input id="cameraFollow" type="checkbox" checked /></label>
         <div class="field-row">
           <span>Gerakan kamera follow</span>
