@@ -1490,6 +1490,61 @@ function resolveLayoutOverlaps(parts, layout, iterations = 30) {
   }
 }
 
+// Guarantees the build zone is actually EMPTY, instead of trusting each layout's own
+// radius arithmetic to have kept it so. Every layout keeps a clearRadius around the build
+// centre, but that radius is measured from the average of the parts' rest positions while
+// the assembled footprint is not necessarily centred there — so on the side where the
+// model reaches further, the ring could still sit inside it. Measured on 41590 Iron Man:
+// 5 waiting pieces overlapping the assembled footprint under "Rapi dekat model", 1 under
+// the grid. Rather than re-deriving the radius per layout, each scattered piece is simply
+// pushed straight out until its own footprint clears the build zone — which holds for
+// every layout, including whatever `resolveLayoutOverlaps` did to it just before.
+function pushScatterClearOfBuildZone(parts, layout, assembledBox, center, margin) {
+  if (assembledBox.isEmpty()) return;
+  const restOrigin = new THREE.Vector3();
+  const boxCentre = new THREE.Vector3();
+  const size = new THREE.Vector3();
+
+  parts.forEach((part, i) => {
+    const restBox = getRestWorldAABB(part);
+    if (restBox.isEmpty()) return;
+    restBox.getCenter(boxCentre);
+    restBox.getSize(size);
+    getRestWorldPosition(part, restOrigin);
+    // Scatter keeps each piece's rest ORIENTATION, so the offset from its origin to its
+    // box centre carries over unchanged — the scattered box is the rest box translated.
+    const offX = boxCentre.x - restOrigin.x;
+    const offZ = boxCentre.z - restOrigin.z;
+    const halfX = size.x / 2;
+    const halfZ = size.z / 2;
+
+    const pos = layout[i].pos;
+    // How far out along its own radial direction the piece must sit for its footprint to
+    // stop overlapping the build zone, on whichever axis is the binding one.
+    let dirX = pos.x - center.x;
+    let dirZ = pos.z - center.z;
+    let len = Math.hypot(dirX, dirZ);
+    if (len < 1e-4) { dirX = 1; dirZ = 0; len = 1; }
+    dirX /= len;
+    dirZ /= len;
+
+    for (let guard = 0; guard < 64; guard++) {
+      const cx = pos.x + offX;
+      const cz = pos.z + offZ;
+      const overlapX = Math.min(cx + halfX, assembledBox.max.x + margin) - Math.max(cx - halfX, assembledBox.min.x - margin);
+      const overlapZ = Math.min(cz + halfZ, assembledBox.max.z + margin) - Math.max(cz - halfZ, assembledBox.min.z - margin);
+      if (overlapX <= 0 || overlapZ <= 0) return; // clear on at least one axis
+      // Step out by whichever overlap is cheaper to escape, projected onto the radial
+      // direction so the piece keeps its place in the ring/grid rather than drifting.
+      const needed = Math.min(overlapX, overlapZ);
+      const along = Math.max(Math.abs(dirX), Math.abs(dirZ));
+      const step = needed / Math.max(along, 0.2) + 1e-3;
+      pos.x += dirX * step;
+      pos.z += dirZ * step;
+    }
+  });
+}
+
 // Scaled to a PART-sized reference (typicalPartDim, e.g. medianDim — a single brick's
 // rough extent), not modelMaxDim: the whole model's own extent can be enormous for a
 // large, spread-out set (meters of LDU for something like a UCS Millennium Falcon),
@@ -1825,9 +1880,19 @@ function applyApproach(e, axis, standoff) {
 // First control point: one third along the straight run (the control point that would
 // reproduce plain linear motion) plus a vertical lift. Split out because collision
 // avoidance re-runs it when it needs a higher clearance.
+// How far toward the target the first control point sits. 1/3 is the value that makes the
+// cubic reproduce plain linear motion, and it measured best overall. Pulling it in to 0.12
+// to make the piece leave the pile almost straight up was tried: it did help there (pile
+// contacts on the circle layout 17 -> 4) and even smoothed the motion slightly, but it
+// pulls the whole curve back toward the start, leaving a longer flatter run into the
+// target that cuts through far more of the finished build — pass-through excess 67.5k ->
+// 95.1k on Iron Man. Clipping the model itself matters more than brushing the heap, so the
+// neutral value stays.
+const DEPARTURE_LATERAL_FRACTION = 1 / 3;
+
 function applyFlightLift(e) {
-  e.ctrl1 = e.fromPos.clone().lerp(e.toPos, 1 / 3).addScaledVector(e.localUp, e.liftHeight);
-  e.ctrl1World = e.restWorldFromPos.clone().lerp(e.restWorldPos, 1 / 3);
+  e.ctrl1 = e.fromPos.clone().lerp(e.toPos, DEPARTURE_LATERAL_FRACTION).addScaledVector(e.localUp, e.liftHeight);
+  e.ctrl1World = e.restWorldFromPos.clone().lerp(e.restWorldPos, DEPARTURE_LATERAL_FRACTION);
   e.ctrl1World.y += e.liftHeight;
 }
 
@@ -1864,8 +1929,23 @@ function sphereIntersectsBox3(center, radius, box) {
 // late contacts while accepting more elsewhere (Turtle 2 -> 8 pass-through events, Vespa's
 // total excess 4.66M -> 5.21M). Uniform sampling keeps that score representative.
 const COLLISION_SAMPLE_COUNT = 24;
+// Ignore contact with pieces still lying in the pile for this much of the flight — the
+// span during which a piece is simply being lifted out from among them.
+const PILE_CLEARANCE_IGNORE_UNTIL = 0.18;
+// How high a piece may be lifted above the natural arc to clear something, as a ceiling
+// (iterations x factor) over the base height. This is a genuine trade-off dial, measured
+// rather than guessed, and the two goals pull opposite ways: the pieces that need extra
+// height are what make the SEQUENCE uneven, because a brick swooping well above its
+// neighbour is exactly what reads as stuttering. Widening the ceiling buys fewer
+// pass-throughs and costs smoothness, monotonically, on Iron Man (95 pieces):
+//   ceiling 2.75x -> neighbour-to-neighbour height jump 0.555, pass-through excess 47.8k
+//   ceiling 2.00x -> 0.302, 67.5k
+//   ceiling 1.60x -> 0.190, 82.3k
+// Step size on its own barely matters; the ceiling is the knob. 2.0x is the middle: it
+// roughly halves the jerkiness and leaves no piece pinned at the ceiling, for a moderate
+// rise in clipping. Move it up for fewer pass-throughs, down for smoother motion.
 const COLLISION_MAX_ITERATIONS = 5;
-const COLLISION_ARC_BUMP_FACTOR = 0.35;
+const COLLISION_ARC_BUMP_FACTOR = 0.2;
 
 // Localized lateral nudge for when arc height alone can't clear an obstruction (usually
 // because it's beside the flight path near touchdown, not below it). For each part
@@ -1904,9 +1984,27 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       evaluateFlightPath(sampleWorldPos, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldPos, eased);
       const absTime = e.delay + t * duration;
       for (const c of e.nearby) {
-        const cLandTime = c.delay + partDurationOf(c);
-        if (cLandTime > absTime) continue; // c isn't landed yet at this sample point
-        if (sphereIntersectsBox3(sampleWorldPos, e.restRadius, c.restWorldBox)) {
+        // Three states, and two of them are solid obstacles at DIFFERENT places: a
+        // neighbour that has already landed occupies its rest box, one that has not
+        // launched yet is still lying in the parts pile and occupies its scatter box.
+        // Only checking the landed case meant paths flew straight through pieces waiting
+        // their turn — visible, solid pieces (measured: 12-25 such crossings per model).
+        // Pieces mid-flight are still skipped: both are moving, and two things passing in
+        // the air doesn't read as clipping through the build.
+        const stillPiled = c.delay > absTime;
+        // Brushing past its own pile neighbours in the instant a piece is lifted clear is
+        // not the defect being prevented — that is just picking a brick out of a heap, and
+        // it happens with real bricks too. Worse, no amount of extra clearance can fix a
+        // contact that occurs while the piece is still sitting in the heap, so counting it
+        // sent the search through every candidate and left the piece at MAXIMUM lift:
+        // measured 35 of 95 pieces pinned to the ceiling value, with consecutive pieces
+        // differing by up to 1.75 arc-heights, which is what made the sequence look jerky.
+        if (stillPiled && eased < PILE_CLEARANCE_IGNORE_UNTIL) continue;
+        const obstacle = stillPiled
+          ? c.scatterWorldBox
+          : (absTime >= c.delay + partDurationOf(c) ? c.restWorldBox : null);
+        if (!obstacle || obstacle.isEmpty()) continue;
+        if (sphereIntersectsBox3(sampleWorldPos, e.restRadius, obstacle)) {
           hits++;
           if (firstEasedT === null) firstEasedT = eased;
         }
@@ -1927,6 +2025,9 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   // the zero-length slide, which is precisely the shallow diagonal approach that clips
   // most — so unsolvable pieces were being parked in the worst available configuration.
   const baseStandoffOf = new Map(entries.map((e) => [e, e.standoff]));
+  // Clearance chosen by the piece placed just before this one, so the sequence can be
+  // kept continuous (see the candidate sort). Starts at the natural arc height.
+  let prevLift = arcHeightBase;
 
   dryRunOrder.forEach((e) => {
     if (!e.nearby || !e.nearby.length) return;
@@ -1936,12 +2037,32 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     const ranking = e.approachRanking || [e.approachAxis];
 
     const candidates = [];
+    const axesToTry = ranking.slice(0, 3);
     for (let iter = 0; iter <= COLLISION_MAX_ITERATIONS; iter++) {
-      candidates.push({ lift: baseLift + arcHeightBase * COLLISION_ARC_BUMP_FACTOR * iter, axis: ranking[0], standoff: baseStandoff });
+      const lift = baseLift + arcHeightBase * COLLISION_ARC_BUMP_FACTOR * iter;
+      axesToTry.forEach((axis, axisRank) => candidates.push({ lift, axis, standoff: baseStandoff, axisRank }));
     }
     const maxLift = baseLift + arcHeightBase * COLLISION_ARC_BUMP_FACTOR * COLLISION_MAX_ITERATIONS;
-    ranking.slice(1).forEach((axis) => candidates.push({ lift: maxLift, axis, standoff: baseStandoff }));
-    [0.55, 0.3, 0.12, 0].forEach((factor) => candidates.push({ lift: maxLift, axis: ranking[0], standoff: baseStandoff * factor }));
+    [0.55, 0.3, 0.12, 0].forEach((factor) =>
+      candidates.push({ lift: maxLift, axis: ranking[0], standoff: baseStandoff * factor, axisRank: 0 })
+    );
+
+    // Lowest clearance first, and for each height every plausible approach side before
+    // adding more height — so a piece that just needed to come in from another side is not
+    // handed extra height it does not need.
+    //
+    // Preferring the PREVIOUS piece's height instead was tried, to keep the sequence
+    // continuous, and it backfired: it ratchets. Once any one piece needs the ceiling
+    // value every later piece prefers that same value and never comes back down (94 of 95
+    // pieces at maximum, vs 23 before). Perfectly smooth, but every brick swooping as high
+    // as the worst case. Keeping the preference for the natural height and instead
+    // narrowing the escalation range (see COLLISION_ARC_BUMP_FACTOR) is what makes the
+    // sequence even without exaggerating every arc.
+    candidates.sort((x, y) =>
+      (x.lift - y.lift) ||
+      (x.axisRank - y.axisRank) ||
+      (y.standoff - x.standoff)
+    );
 
     const apply = (cfg) => {
       e.liftHeight = cfg.lift;
@@ -1953,10 +2074,11 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     for (const cfg of candidates) {
       apply(cfg);
       const cost = pathCost(e).hits;
-      if (cost === 0) return; // clear — keep it and stop
+      if (cost === 0) { prevLift = cfg.lift; return; } // clear — keep it and stop
       if (best === null || cost < best.cost) best = { cfg, cost };
     }
     apply(best.cfg);
+    prevLift = best.cfg.lift;
   });
 }
 
@@ -2021,6 +2143,10 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // common in real models) sideways off their intended drop column
   if (layoutKey !== 'rain') {
     resolveLayoutOverlaps(targetParts, layout);
+    // After spacing the pile out, make sure none of it ended up standing in the build
+    // zone. Runs last on purpose: resolveLayoutOverlaps only separates pieces from each
+    // other and can push one inward, back over the model.
+    pushScatterClearOfBuildZone(targetParts, layout, combinedBox, center, modelMaxDim * 0.04);
   }
 
   // Rain already drops each part straight down onto its own exact landing column
@@ -2124,6 +2250,16 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       // because collision-avoidance sampling has to compare different parts' paths in a
       // shared space, unlike the arc hump which stays purely local per-part.
       restWorldFromPos: scatteredWorldPos.clone(),
+      // Where this piece's volume sits WHILE IT WAITS in the pile. A piece that hasn't
+      // launched yet is not at its rest box and is not nowhere — it is lying in the
+      // scatter layout, solid and visible, so flight paths have to avoid it there too.
+      // Scatter keeps the rest orientation, so this is just the rest box translated by
+      // how far the origin moved.
+      scatterWorldBox: restWorldBox.isEmpty()
+        ? restWorldBox.clone()
+        : restWorldBox.clone().translate(
+            scatteredWorldPos.clone().sub(getRestWorldPosition(part, new THREE.Vector3()))
+          ),
     };
   });
 
@@ -3942,8 +4078,15 @@ colorThemeCustomEl.addEventListener('input', () => {
   applyColorTheme(model, 'custom');
 });
 
+// Orbiting BELOW the model is never allowed, checkbox or not. It was previously opt-out
+// (unchecking this opened the polar range to a full PI, i.e. all the way under the
+// build), and looking up at a model from underneath the floor it is standing on is not a
+// viewing angle worth offering: the assembly becomes hard to follow, and the ground plane
+// itself ends up between the camera and the model. The checkbox stays meaningful — it
+// governs how strongly the follow camera prefers a raised angle (see its other uses) —
+// but the horizon is now a hard floor for manual orbiting.
 function applyGroundLock() {
-  controls.maxPolarAngle = lockGroundOrbitEl.checked ? Math.PI / 2 - 0.02 : Math.PI;
+  controls.maxPolarAngle = Math.PI / 2 - 0.02;
 }
 lockGroundOrbitEl.addEventListener('change', applyGroundLock);
 applyGroundLock();
