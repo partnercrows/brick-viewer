@@ -1634,7 +1634,41 @@ const SUPPORT_XZ_MIN_OVERLAP_FRACTION = 0.02;
 // held by a bracket, or a tile on the front of a face is genuinely attached even though
 // nothing sits underneath it, so a purely vertical notion of support declares those
 // unsupported and happily places them first, hanging in mid-air attached to nothing.
-const CONTACT_TOLERANCE_FACTOR = 0.08;
+// Measured against real surface distance, not boxes. In LDraw a genuine join mates almost
+// exactly: real connections measure 0-2 LDU surface-to-surface, while the gaps that must
+// NOT count as connections start at 3 LDU. So this tolerance only needs to cover that, and
+// at 0.08 of a median part dimension (~4.8 LDU on the Gorilla model) it was wide enough to
+// invent connections across a 4.7 LDU gap, letting parts be placed before whatever
+// actually holds them.
+//
+// Swept 0.08 / 0.04 / 0.02 / 0.01. Detached placements, counted by real minimum surface
+// distance with the threshold at 2 LDU (see below for why that number):
+//   0.08 -> Gorilla 8/94, Iron Man 8/95, Vespa 94/1057, Turtle 0/17
+//   0.02 -> Gorilla 4/94, Iron Man 8/95, Vespa 90/1057, Turtle 0/17
+// Clipping over the same change: Vespa grid pile 4 -> 0 and build 1 -> 0, Vespa neat pile
+// 7 -> 8, Iron Man and Gorilla unchanged; Iron Man smoothness identical figure for figure.
+// 0.01 adds nothing beyond 0.02, and 0.04 was worse for Vespa (neat pile 17).
+//
+// On measuring this at all: four earlier attempts each gave a different wrong answer, and
+// the failure mode is worth keeping written down.
+//   - tolerance-expanded AABB touch reported 0 detached placements on every model. It is
+//     far too permissive: a long arm's box grazes half the torso. Every "0 floating" claim
+//     made before this note came from that test, and all of them were wrong.
+//   - point-cloud distance at 300 samples was too sparse for its own 4 LDU threshold and
+//     reported 85/95 on Iron Man.
+//   - a raycast probe failed exactly where surfaces are COINCIDENT, which is what a real
+//     join looks like, and called 3022 detached while its neighbour sat at 0.00 LDU.
+//   - striding both point clouds independently can skip the coincident pair that proves a
+//     join; validated against full vertex sets, 2 of 12 sampled Vespa parts were false
+//     positives, both sitting at exactly 1.00 LDU. Hence the 2 LDU threshold: it lands in
+//     the empty band between real joins and real gaps instead of on top of one of them.
+//
+// The counts that remain are NOT a tolerance problem — they stop moving below 0.04. They
+// come from eligibility being judged on boxes at all: a part is admitted once it "touches
+// something placed", and a box can report that while the real join is with a part still to
+// come. Geometry-verified eligibility was attempted and reverted: it perturbed ordering
+// globally and took Vespa neat build clipping from 1 to 17.
+const CONTACT_TOLERANCE_FACTOR = 0.02;
 
 // One O(n^2) pass over rest-pose world AABBs (getRestWorldAABB) producing BOTH graphs,
 // since they need the same pairwise work:
