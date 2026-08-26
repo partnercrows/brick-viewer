@@ -1,0 +1,349 @@
+{
+  "label": "samples/41590-1 ironman.mpd|random|smooth|normal",
+  "parts": 95,
+  "partsSampled": 95,
+  "sampleTimes": 3705,
+  "stride": 1,
+  "thresholdLDU": 2,
+  "phases": [
+    {
+      "name": "import",
+      "ms": 516
+    },
+    {
+      "name": "bvh",
+      "ms": 23
+    },
+    {
+      "name": "restPairs",
+      "ms": 2
+    },
+    {
+      "name": "sampleTimes",
+      "ms": 3
+    },
+    {
+      "name": "penetration",
+      "ms": 1400
+    },
+    {
+      "name": "detached",
+      "ms": 565
+    }
+  ],
+  "penetrationEvents": 350,
+  "penetrationParts": 39,
+  "buildEvents": 146,
+  "buildParts": 14,
+  "maxBuildDepthLDU": 44.92,
+  "pileEvents": 204,
+  "pileEventsTolerated": 15,
+  "maxDepthLDU": 67.19,
+  "intersectingTrianglePairs": 1007068,
+  "detachedGeometric": 8,
+  "detachedNames": [
+    "3070b.dat",
+    "3070b.dat",
+    "3069b.dat",
+    "41590 - 3069bpz0.dat",
+    "2431.dat",
+    "41590 - 2431pz2.dat",
+    "2431.dat",
+    "3068b.dat"
+  ],
+  "runInSwingDeg": {
+    "mean": 15.3714,
+    "p95": 34.7024,
+    "max": 85.1997,
+    "min": 2.6067
+  },
+  "peakOverMeanSpeed": {
+    "mean": 1.5648,
+    "p95": 1.6252,
+    "max": 1.6375,
+    "min": 1.3885
+  },
+  "liftJump": {
+    "mean": 0.194,
+    "p95": 0.6,
+    "max": 0.6,
+    "min": 0
+  },
+  "unattachedPlacements": 0,
+  "ms": 2514,
+  "worst": [
+    {
+      "name": "22885.dat",
+      "events": 16,
+      "build": 16,
+      "pile": 0,
+      "maxDepthLDU": 44.92,
+      "maxBuildDepthLDU": 44.92,
+      "blockers": [
+        "2431.dat",
+        "87079.dat"
+      ]
+    },
+    {
+      "name": "87079.dat",
+      "events": 11,
+      "build": 11,
+      "pile": 0,
+      "maxDepthLDU": 44,
+      "maxBuildDepthLDU": 44,
+      "blockers": [
+        "87079.dat"
+      ]
+    },
+    {
+      "name": "2420.dat",
+      "events": 12,
+      "build": 10,
+      "pile": 2,
+      "maxDepthLDU": 44,
+      "maxBuildDepthLDU": 44,
+      "blockers": [
+        "15573.dat",
+        "3020.dat"
+      ]
+    },
+    {
+      "name": "3710.dat",
+      "events": 5,
+      "build": 5,
+      "pile": 0,
+      "maxDepthLDU": 41.79,
+      "maxBuildDepthLDU": 41.79,
+      "blockers": [
+        "3070bp00.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 40,
+      "build": 40,
+      "pile": 0,
+      "maxDepthLDU": 40.75,
+      "maxBuildDepthLDU": 40.75,
+      "blockers": [
+        "11476.dat",
+        "85984.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 12,
+      "build": 12,
+      "pile": 0,
+      "maxDepthLDU": 39.03,
+      "maxBuildDepthLDU": 39.03,
+      "blockers": [
+        "3068b.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 8,
+      "build": 8,
+      "pile": 0,
+      "maxDepthLDU": 37.24,
+      "maxBuildDepthLDU": 37.24,
+      "blockers": [
+        "87079.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 15,
+      "build": 15,
+      "pile": 0,
+      "maxDepthLDU": 35.46,
+      "maxBuildDepthLDU": 35.46,
+      "blockers": [
+        "3068b.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 11,
+      "build": 11,
+      "pile": 0,
+      "maxDepthLDU": 32.75,
+      "maxBuildDepthLDU": 32.75,
+      "blockers": [
+        "2431.dat",
+        "85984.dat"
+      ]
+    },
+    {
+      "name": "4070.dat",
+      "events": 2,
+      "build": 2,
+      "pile": 0,
+      "maxDepthLDU": 28.53,
+      "maxBuildDepthLDU": 28.53,
+      "blockers": [
+        "85984.dat"
+      ]
+    },
+    {
+      "name": "4070.dat",
+      "events": 4,
+      "build": 1,
+      "pile": 3,
+      "maxDepthLDU": 28,
+      "maxBuildDepthLDU": 28,
+      "blockers": [
+        "22885.dat",
+        "3069b.dat"
+      ]
+    },
+    {
+      "name": "3710.dat",
+      "events": 11,
+      "build": 11,
+      "pile": 0,
+      "maxDepthLDU": 25.1,
+      "maxBuildDepthLDU": 25.1,
+      "blockers": [
+        "3070bp00.dat"
+      ]
+    },
+    {
+      "name": "4070.dat",
+      "events": 3,
+      "build": 1,
+      "pile": 2,
+      "maxDepthLDU": 29.64,
+      "maxBuildDepthLDU": 24,
+      "blockers": [
+        "22885.dat",
+        "3069b.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 3,
+      "build": 3,
+      "pile": 0,
+      "maxDepthLDU": 11.2,
+      "maxBuildDepthLDU": 11.2,
+      "blockers": [
+        "87079.dat"
+      ]
+    },
+    {
+      "name": "3032.dat",
+      "events": 5,
+      "build": 0,
+      "pile": 5,
+      "maxDepthLDU": 67.19,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "2431.dat",
+        "3070bp00.dat"
+      ]
+    },
+    {
+      "name": "3005.dat",
+      "events": 12,
+      "build": 0,
+      "pile": 12,
+      "maxDepthLDU": 58.01,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3005.dat",
+        "22885.dat"
+      ]
+    },
+    {
+      "name": "3031.dat",
+      "events": 6,
+      "build": 0,
+      "pile": 6,
+      "maxDepthLDU": 55.59,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "22885.dat",
+        "3003.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 16,
+      "build": 0,
+      "pile": 16,
+      "maxDepthLDU": 52.28,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3003.dat"
+      ]
+    },
+    {
+      "name": "3003.dat",
+      "events": 17,
+      "build": 0,
+      "pile": 17,
+      "maxDepthLDU": 46.07,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "22885.dat"
+      ]
+    },
+    {
+      "name": "2431.dat",
+      "events": 8,
+      "build": 0,
+      "pile": 8,
+      "maxDepthLDU": 45.14,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3003.dat"
+      ]
+    }
+  ],
+  "worstSwing": [
+    {
+      "name": "3005.dat",
+      "swingDeg": 85.2
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 75.22
+    },
+    {
+      "name": "3070bp00.dat",
+      "swingDeg": 49.85
+    },
+    {
+      "name": "4070.dat",
+      "swingDeg": 43.44
+    },
+    {
+      "name": "3068b.dat",
+      "swingDeg": 34.7
+    },
+    {
+      "name": "2431.dat",
+      "swingDeg": 30.77
+    },
+    {
+      "name": "3032.dat",
+      "swingDeg": 29.37
+    },
+    {
+      "name": "3068b.dat",
+      "swingDeg": 28.01
+    },
+    {
+      "name": "15573.dat",
+      "swingDeg": 27.38
+    },
+    {
+      "name": "3070bp00.dat",
+      "swingDeg": 27.22
+    }
+  ],
+  "model": "ironman",
+  "layout": "random"
+}

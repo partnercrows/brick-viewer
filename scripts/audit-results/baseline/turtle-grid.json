@@ -1,0 +1,147 @@
+{
+  "label": "samples/In Progress/3223-1_Turtle.mpd|grid|smooth|normal",
+  "parts": 17,
+  "partsSampled": 17,
+  "sampleTimes": 663,
+  "stride": 1,
+  "thresholdLDU": 2,
+  "phases": [
+    {
+      "name": "import",
+      "ms": 253
+    },
+    {
+      "name": "bvh",
+      "ms": 13
+    },
+    {
+      "name": "restPairs",
+      "ms": 0
+    },
+    {
+      "name": "sampleTimes",
+      "ms": 1
+    },
+    {
+      "name": "penetration",
+      "ms": 73
+    },
+    {
+      "name": "detached",
+      "ms": 93
+    }
+  ],
+  "penetrationEvents": 23,
+  "penetrationParts": 3,
+  "buildEvents": 0,
+  "buildParts": 0,
+  "maxBuildDepthLDU": 0,
+  "pileEvents": 23,
+  "pileEventsTolerated": 7,
+  "maxDepthLDU": 26.5,
+  "intersectingTrianglePairs": 22691,
+  "detachedGeometric": 2,
+  "detachedNames": [
+    "3021.dat",
+    "2430.dat"
+  ],
+  "runInSwingDeg": {
+    "mean": 47.9099,
+    "p95": 69.1386,
+    "max": 69.1386,
+    "min": 24.0293
+  },
+  "peakOverMeanSpeed": {
+    "mean": 1.5641,
+    "p95": 1.651,
+    "max": 1.651,
+    "min": 1.5141
+  },
+  "liftJump": {
+    "mean": 0.3225,
+    "p95": 0.6,
+    "max": 0.6,
+    "min": 0
+  },
+  "unattachedPlacements": 0,
+  "ms": 434,
+  "worst": [
+    {
+      "name": "2430.dat",
+      "events": 10,
+      "build": 0,
+      "pile": 10,
+      "maxDepthLDU": 26.5,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3039.dat"
+      ]
+    },
+    {
+      "name": "6141.dat",
+      "events": 6,
+      "build": 0,
+      "pile": 6,
+      "maxDepthLDU": 26.35,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3039.dat"
+      ]
+    },
+    {
+      "name": "2429.dat",
+      "events": 7,
+      "build": 0,
+      "pile": 7,
+      "maxDepthLDU": 20.18,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "2429.dat"
+      ]
+    }
+  ],
+  "worstSwing": [
+    {
+      "name": "6141.dat",
+      "swingDeg": 69.14
+    },
+    {
+      "name": "3710.dat",
+      "swingDeg": 68.36
+    },
+    {
+      "name": "3021.dat",
+      "swingDeg": 67.19
+    },
+    {
+      "name": "2429.dat",
+      "swingDeg": 61.93
+    },
+    {
+      "name": "3710.dat",
+      "swingDeg": 55.46
+    },
+    {
+      "name": "3021.dat",
+      "swingDeg": 52.13
+    },
+    {
+      "name": "6141.dat",
+      "swingDeg": 49.49
+    },
+    {
+      "name": "6141.dat",
+      "swingDeg": 48.56
+    },
+    {
+      "name": "6141.dat",
+      "swingDeg": 47
+    },
+    {
+      "name": "2430.dat",
+      "swingDeg": 46.84
+    }
+  ],
+  "model": "turtle",
+  "layout": "grid"
+}

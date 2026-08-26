@@ -1,0 +1,113 @@
+{
+  "label": "samples/In Progress/3223-1_Turtle.mpd|neat|smooth|normal",
+  "parts": 17,
+  "partsSampled": 17,
+  "sampleTimes": 663,
+  "stride": 1,
+  "thresholdLDU": 2,
+  "phases": [
+    {
+      "name": "import",
+      "ms": 292
+    },
+    {
+      "name": "bvh",
+      "ms": 13
+    },
+    {
+      "name": "restPairs",
+      "ms": 0
+    },
+    {
+      "name": "sampleTimes",
+      "ms": 1
+    },
+    {
+      "name": "penetration",
+      "ms": 58
+    },
+    {
+      "name": "detached",
+      "ms": 101
+    }
+  ],
+  "penetrationEvents": 0,
+  "penetrationParts": 0,
+  "buildEvents": 0,
+  "buildParts": 0,
+  "maxBuildDepthLDU": 0,
+  "pileEvents": 0,
+  "pileEventsTolerated": 0,
+  "maxDepthLDU": 0,
+  "intersectingTrianglePairs": 0,
+  "detachedGeometric": 2,
+  "detachedNames": [
+    "3021.dat",
+    "2430.dat"
+  ],
+  "runInSwingDeg": {
+    "mean": 23.3409,
+    "p95": 39.4501,
+    "max": 39.4501,
+    "min": 10.8102
+  },
+  "peakOverMeanSpeed": {
+    "mean": 1.5664,
+    "p95": 1.6521,
+    "max": 1.6521,
+    "min": 1.5137
+  },
+  "liftJump": {
+    "mean": 0.1875,
+    "p95": 0.6,
+    "max": 0.6,
+    "min": 0
+  },
+  "unattachedPlacements": 0,
+  "ms": 467,
+  "worst": [],
+  "worstSwing": [
+    {
+      "name": "3021.dat",
+      "swingDeg": 39.45
+    },
+    {
+      "name": "3710.dat",
+      "swingDeg": 34.56
+    },
+    {
+      "name": "3021.dat",
+      "swingDeg": 33.61
+    },
+    {
+      "name": "43711.dat",
+      "swingDeg": 32.88
+    },
+    {
+      "name": "3710.dat",
+      "swingDeg": 32.87
+    },
+    {
+      "name": "43710.dat",
+      "swingDeg": 30.15
+    },
+    {
+      "name": "3039.dat",
+      "swingDeg": 27.26
+    },
+    {
+      "name": "2429.dat",
+      "swingDeg": 22.16
+    },
+    {
+      "name": "3021.dat",
+      "swingDeg": 22.08
+    },
+    {
+      "name": "6141.dat",
+      "swingDeg": 18.1
+    }
+  ],
+  "model": "turtle",
+  "layout": "neat"
+}

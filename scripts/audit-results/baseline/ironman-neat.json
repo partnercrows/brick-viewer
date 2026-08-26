@@ -1,0 +1,230 @@
+{
+  "label": "samples/41590-1 ironman.mpd|neat|smooth|normal",
+  "parts": 95,
+  "partsSampled": 95,
+  "sampleTimes": 3705,
+  "stride": 1,
+  "thresholdLDU": 2,
+  "phases": [
+    {
+      "name": "import",
+      "ms": 502
+    },
+    {
+      "name": "bvh",
+      "ms": 27
+    },
+    {
+      "name": "restPairs",
+      "ms": 2
+    },
+    {
+      "name": "sampleTimes",
+      "ms": 2
+    },
+    {
+      "name": "penetration",
+      "ms": 673
+    },
+    {
+      "name": "detached",
+      "ms": 397
+    }
+  ],
+  "penetrationEvents": 53,
+  "penetrationParts": 10,
+  "buildEvents": 4,
+  "buildParts": 4,
+  "maxBuildDepthLDU": 38.66,
+  "pileEvents": 49,
+  "pileEventsTolerated": 41,
+  "maxDepthLDU": 42.45,
+  "intersectingTrianglePairs": 24650,
+  "detachedGeometric": 8,
+  "detachedNames": [
+    "3070b.dat",
+    "3070b.dat",
+    "3069b.dat",
+    "41590 - 3069bpz0.dat",
+    "2431.dat",
+    "41590 - 2431pz2.dat",
+    "2431.dat",
+    "3068b.dat"
+  ],
+  "runInSwingDeg": {
+    "mean": 31.518,
+    "p95": 73.7865,
+    "max": 112.8223,
+    "min": 4.4069
+  },
+  "peakOverMeanSpeed": {
+    "mean": 1.5679,
+    "p95": 1.6246,
+    "max": 1.6324,
+    "min": 1.3974
+  },
+  "liftJump": {
+    "mean": 0.1838,
+    "p95": 0.6,
+    "max": 0.6,
+    "min": 0
+  },
+  "unattachedPlacements": 0,
+  "ms": 1610,
+  "worst": [
+    {
+      "name": "3710.dat",
+      "events": 1,
+      "build": 1,
+      "pile": 0,
+      "maxDepthLDU": 38.66,
+      "maxBuildDepthLDU": 38.66,
+      "blockers": [
+        "3070bp00.dat"
+      ]
+    },
+    {
+      "name": "4070.dat",
+      "events": 1,
+      "build": 1,
+      "pile": 0,
+      "maxDepthLDU": 24,
+      "maxBuildDepthLDU": 24,
+      "blockers": [
+        "3069b.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 1,
+      "build": 1,
+      "pile": 0,
+      "maxDepthLDU": 16.46,
+      "maxBuildDepthLDU": 16.46,
+      "blockers": [
+        "2431.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 1,
+      "build": 1,
+      "pile": 0,
+      "maxDepthLDU": 6.26,
+      "maxBuildDepthLDU": 6.26,
+      "blockers": [
+        "41590 - 88930pz0.dat"
+      ]
+    },
+    {
+      "name": "3023.dat",
+      "events": 5,
+      "build": 0,
+      "pile": 5,
+      "maxDepthLDU": 42.45,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "22885.dat"
+      ]
+    },
+    {
+      "name": "2431.dat",
+      "events": 8,
+      "build": 0,
+      "pile": 8,
+      "maxDepthLDU": 34.72,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "4070.dat"
+      ]
+    },
+    {
+      "name": "3005.dat",
+      "events": 2,
+      "build": 0,
+      "pile": 2,
+      "maxDepthLDU": 33.01,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "22885.dat"
+      ]
+    },
+    {
+      "name": "4070.dat",
+      "events": 2,
+      "build": 0,
+      "pile": 2,
+      "maxDepthLDU": 31.55,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3003.dat"
+      ]
+    },
+    {
+      "name": "3005.dat",
+      "events": 13,
+      "build": 0,
+      "pile": 13,
+      "maxDepthLDU": 28,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3005.dat"
+      ]
+    },
+    {
+      "name": "3023.dat",
+      "events": 19,
+      "build": 0,
+      "pile": 19,
+      "maxDepthLDU": 23.75,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3005.dat"
+      ]
+    }
+  ],
+  "worstSwing": [
+    {
+      "name": "11476.dat",
+      "swingDeg": 112.82
+    },
+    {
+      "name": "3068b.dat",
+      "swingDeg": 109.4
+    },
+    {
+      "name": "4070.dat",
+      "swingDeg": 94.48
+    },
+    {
+      "name": "3070bp00.dat",
+      "swingDeg": 89.51
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 73.79
+    },
+    {
+      "name": "3070bp00.dat",
+      "swingDeg": 72.85
+    },
+    {
+      "name": "3005.dat",
+      "swingDeg": 69.75
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 67.63
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 65.3
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 63.16
+    }
+  ],
+  "model": "ironman",
+  "layout": "neat"
+}

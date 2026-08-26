@@ -1,0 +1,397 @@
+{
+  "label": "samples/10298-1 vespa.mpd|random|smooth|normal",
+  "parts": 1057,
+  "partsSampled": 324,
+  "sampleTimes": 4602,
+  "stride": 9,
+  "thresholdLDU": 2,
+  "phases": [
+    {
+      "name": "import",
+      "ms": 3050
+    },
+    {
+      "name": "bvh",
+      "ms": 110
+    },
+    {
+      "name": "restPairs",
+      "ms": 36
+    },
+    {
+      "name": "sampleTimes",
+      "ms": 3
+    },
+    {
+      "name": "penetration",
+      "ms": 16914
+    },
+    {
+      "name": "detached",
+      "ms": 17301
+    }
+  ],
+  "penetrationEvents": 459,
+  "penetrationParts": 89,
+  "buildEvents": 151,
+  "buildParts": 28,
+  "maxBuildDepthLDU": 78.17,
+  "pileEvents": 308,
+  "pileEventsTolerated": 169,
+  "maxDepthLDU": 110.53,
+  "intersectingTrianglePairs": 2118280,
+  "detachedGeometric": 91,
+  "detachedNames": [
+    "40379.dat",
+    "92909.dat",
+    "4519.dat",
+    "2723.dat",
+    "6141.dat",
+    "61678.dat",
+    "6141.dat",
+    "22961.dat",
+    "2723.dat",
+    "3024.dat",
+    "3710.dat",
+    "3710.dat",
+    "15068.dat",
+    "44294.dat",
+    "44294.dat",
+    "18654.dat",
+    "18654.dat",
+    "3460.dat",
+    "3460.dat",
+    "3460.dat",
+    "3460.dat",
+    "32062.dat",
+    "6141.dat",
+    "32062.dat",
+    "24299.dat",
+    "6091.dat",
+    "65617.dat",
+    "15535.dat",
+    "10298 - 65249.dat",
+    "61409.dat",
+    "98138.dat",
+    "85861.dat",
+    "10298 - 42924.dat",
+    "3024.dat",
+    "18651.dat",
+    "98138.dat",
+    "98138.dat",
+    "48092.dat",
+    "78329.dat",
+    "48092.dat"
+  ],
+  "runInSwingDeg": {
+    "mean": 20.647,
+    "p95": 67.6228,
+    "max": 127.7163,
+    "min": 0
+  },
+  "peakOverMeanSpeed": {
+    "mean": 1.5208,
+    "p95": 1.6565,
+    "max": 1.8683,
+    "min": 1.1839
+  },
+  "liftJump": {
+    "mean": 0.2238,
+    "p95": 0.6,
+    "max": 0.6,
+    "min": 0
+  },
+  "unattachedPlacements": 1,
+  "ms": 37427,
+  "worst": [
+    {
+      "name": "3460.dat",
+      "events": 2,
+      "build": 1,
+      "pile": 1,
+      "maxDepthLDU": 78.17,
+      "maxBuildDepthLDU": 78.17,
+      "blockers": [
+        "11477.dat",
+        "99207.dat"
+      ]
+    },
+    {
+      "name": "3031.dat",
+      "events": 13,
+      "build": 8,
+      "pile": 5,
+      "maxDepthLDU": 73.94,
+      "maxBuildDepthLDU": 73.94,
+      "blockers": [
+        "3795.dat",
+        "3020.dat",
+        "3623.dat",
+        "49612.dat",
+        "3001.dat"
+      ]
+    },
+    {
+      "name": "2450.dat",
+      "events": 5,
+      "build": 5,
+      "pile": 0,
+      "maxDepthLDU": 63.79,
+      "maxBuildDepthLDU": 63.79,
+      "blockers": [
+        "49612.dat"
+      ]
+    },
+    {
+      "name": "3020.dat",
+      "events": 10,
+      "build": 7,
+      "pile": 3,
+      "maxDepthLDU": 61.81,
+      "maxBuildDepthLDU": 61.81,
+      "blockers": [
+        "3021.dat",
+        "3710.dat"
+      ]
+    },
+    {
+      "name": "18654.dat",
+      "events": 62,
+      "build": 62,
+      "pile": 0,
+      "maxDepthLDU": 57.55,
+      "maxBuildDepthLDU": 57.55,
+      "blockers": [
+        "3623.dat",
+        "3710.dat",
+        "11476.dat",
+        "2431.dat",
+        "63864.dat"
+      ]
+    },
+    {
+      "name": "11211.dat",
+      "events": 4,
+      "build": 3,
+      "pile": 1,
+      "maxDepthLDU": 53.97,
+      "maxBuildDepthLDU": 53.97,
+      "blockers": [
+        "6141.dat",
+        "3460.dat"
+      ]
+    },
+    {
+      "name": "32803.dat",
+      "events": 2,
+      "build": 2,
+      "pile": 0,
+      "maxDepthLDU": 48.59,
+      "maxBuildDepthLDU": 48.59,
+      "blockers": [
+        "2445.dat"
+      ]
+    },
+    {
+      "name": "3710.dat",
+      "events": 5,
+      "build": 5,
+      "pile": 0,
+      "maxDepthLDU": 45.15,
+      "maxBuildDepthLDU": 45.15,
+      "blockers": [
+        "22888.dat",
+        "3022.dat"
+      ]
+    },
+    {
+      "name": "99206.dat",
+      "events": 5,
+      "build": 4,
+      "pile": 1,
+      "maxDepthLDU": 42.34,
+      "maxBuildDepthLDU": 42.34,
+      "blockers": [
+        "3023.dat",
+        "22888.dat"
+      ]
+    },
+    {
+      "name": "3622.dat",
+      "events": 9,
+      "build": 9,
+      "pile": 0,
+      "maxDepthLDU": 41.61,
+      "maxBuildDepthLDU": 41.61,
+      "blockers": [
+        "42918.dat"
+      ]
+    },
+    {
+      "name": "3023.dat",
+      "events": 1,
+      "build": 1,
+      "pile": 0,
+      "maxDepthLDU": 41.03,
+      "maxBuildDepthLDU": 41.03,
+      "blockers": [
+        "2445.dat"
+      ]
+    },
+    {
+      "name": "30565.dat",
+      "events": 11,
+      "build": 4,
+      "pile": 7,
+      "maxDepthLDU": 62.77,
+      "maxBuildDepthLDU": 40.12,
+      "blockers": [
+        "24309.dat",
+        "10298 - 42924.dat",
+        "3004.dat",
+        "3024.dat"
+      ]
+    },
+    {
+      "name": "30565.dat",
+      "events": 6,
+      "build": 4,
+      "pile": 2,
+      "maxDepthLDU": 52.18,
+      "maxBuildDepthLDU": 40.1,
+      "blockers": [
+        "3710.dat",
+        "87087.dat",
+        "3024.dat"
+      ]
+    },
+    {
+      "name": "30565.dat",
+      "events": 3,
+      "build": 2,
+      "pile": 1,
+      "maxDepthLDU": 39.78,
+      "maxBuildDepthLDU": 39.78,
+      "blockers": [
+        "3023.dat",
+        "3024.dat"
+      ]
+    },
+    {
+      "name": "2445.dat",
+      "events": 3,
+      "build": 1,
+      "pile": 2,
+      "maxDepthLDU": 39.5,
+      "maxBuildDepthLDU": 39.5,
+      "blockers": [
+        "3024.dat",
+        "6141.dat",
+        "47753.dat"
+      ]
+    },
+    {
+      "name": "15068.dat",
+      "events": 3,
+      "build": 2,
+      "pile": 1,
+      "maxDepthLDU": 37.9,
+      "maxBuildDepthLDU": 37.9,
+      "blockers": [
+        "43722.dat",
+        "3710.dat"
+      ]
+    },
+    {
+      "name": "3004.dat",
+      "events": 3,
+      "build": 3,
+      "pile": 0,
+      "maxDepthLDU": 36.3,
+      "maxBuildDepthLDU": 36.3,
+      "blockers": [
+        "3020.dat",
+        "3623.dat"
+      ]
+    },
+    {
+      "name": "3460.dat",
+      "events": 8,
+      "build": 5,
+      "pile": 3,
+      "maxDepthLDU": 74.56,
+      "maxBuildDepthLDU": 33.91,
+      "blockers": [
+        "88293.dat",
+        "26601.dat"
+      ]
+    },
+    {
+      "name": "33909.dat",
+      "events": 2,
+      "build": 2,
+      "pile": 0,
+      "maxDepthLDU": 25.94,
+      "maxBuildDepthLDU": 25.94,
+      "blockers": [
+        "3460.dat"
+      ]
+    },
+    {
+      "name": "3023.dat",
+      "events": 6,
+      "build": 4,
+      "pile": 2,
+      "maxDepthLDU": 30.33,
+      "maxBuildDepthLDU": 23.13,
+      "blockers": [
+        "30069.dat",
+        "3023.dat"
+      ]
+    }
+  ],
+  "worstSwing": [
+    {
+      "name": "3004.dat",
+      "swingDeg": 127.72
+    },
+    {
+      "name": "24309.dat",
+      "swingDeg": 120.08
+    },
+    {
+      "name": "3623.dat",
+      "swingDeg": 112.68
+    },
+    {
+      "name": "18654.dat",
+      "swingDeg": 109.74
+    },
+    {
+      "name": "6005.dat",
+      "swingDeg": 104.89
+    },
+    {
+      "name": "49612.dat",
+      "swingDeg": 97.15
+    },
+    {
+      "name": "32952.dat",
+      "swingDeg": 92.17
+    },
+    {
+      "name": "18653.dat",
+      "swingDeg": 86.74
+    },
+    {
+      "name": "99206.dat",
+      "swingDeg": 82.44
+    },
+    {
+      "name": "30565.dat",
+      "swingDeg": 73.02
+    }
+  ],
+  "model": "vespa",
+  "layout": "random"
+}

@@ -1,0 +1,220 @@
+{
+  "label": "samples/41590-1 ironman.mpd|circle|smooth|normal",
+  "parts": 95,
+  "partsSampled": 95,
+  "sampleTimes": 3705,
+  "stride": 1,
+  "thresholdLDU": 2,
+  "phases": [
+    {
+      "name": "import",
+      "ms": 490
+    },
+    {
+      "name": "bvh",
+      "ms": 24
+    },
+    {
+      "name": "restPairs",
+      "ms": 2
+    },
+    {
+      "name": "sampleTimes",
+      "ms": 3
+    },
+    {
+      "name": "penetration",
+      "ms": 885
+    },
+    {
+      "name": "detached",
+      "ms": 528
+    }
+  ],
+  "penetrationEvents": 43,
+  "penetrationParts": 9,
+  "buildEvents": 20,
+  "buildParts": 3,
+  "maxBuildDepthLDU": 39.17,
+  "pileEvents": 23,
+  "pileEventsTolerated": 18,
+  "maxDepthLDU": 41.92,
+  "intersectingTrianglePairs": 55137,
+  "detachedGeometric": 8,
+  "detachedNames": [
+    "3070b.dat",
+    "3070b.dat",
+    "3069b.dat",
+    "41590 - 3069bpz0.dat",
+    "2431.dat",
+    "41590 - 2431pz2.dat",
+    "2431.dat",
+    "3068b.dat"
+  ],
+  "runInSwingDeg": {
+    "mean": 57.1565,
+    "p95": 103.4938,
+    "max": 120.7396,
+    "min": 14.6082
+  },
+  "peakOverMeanSpeed": {
+    "mean": 1.5669,
+    "p95": 1.6238,
+    "max": 1.6321,
+    "min": 1.3979
+  },
+  "liftJump": {
+    "mean": 0.2094,
+    "p95": 0.6,
+    "max": 0.6,
+    "min": 0
+  },
+  "unattachedPlacements": 0,
+  "ms": 1939,
+  "worst": [
+    {
+      "name": "22885.dat",
+      "events": 9,
+      "build": 9,
+      "pile": 0,
+      "maxDepthLDU": 39.17,
+      "maxBuildDepthLDU": 39.17,
+      "blockers": [
+        "3068b.dat"
+      ]
+    },
+    {
+      "name": "3710.dat",
+      "events": 7,
+      "build": 7,
+      "pile": 0,
+      "maxDepthLDU": 24.68,
+      "maxBuildDepthLDU": 24.68,
+      "blockers": [
+        "3070bp00.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 5,
+      "build": 4,
+      "pile": 1,
+      "maxDepthLDU": 23.57,
+      "maxBuildDepthLDU": 23.57,
+      "blockers": [
+        "22885.dat",
+        "2431.dat"
+      ]
+    },
+    {
+      "name": "85984.dat",
+      "events": 4,
+      "build": 0,
+      "pile": 4,
+      "maxDepthLDU": 41.92,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "22885.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 9,
+      "build": 0,
+      "pile": 9,
+      "maxDepthLDU": 39.92,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "22885.dat"
+      ]
+    },
+    {
+      "name": "3005.dat",
+      "events": 4,
+      "build": 0,
+      "pile": 4,
+      "maxDepthLDU": 37.49,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3005.dat"
+      ]
+    },
+    {
+      "name": "22885.dat",
+      "events": 1,
+      "build": 0,
+      "pile": 1,
+      "maxDepthLDU": 21.44,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "22885.dat"
+      ]
+    },
+    {
+      "name": "3069b.dat",
+      "events": 1,
+      "build": 0,
+      "pile": 1,
+      "maxDepthLDU": 19.22,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "2431.dat"
+      ]
+    },
+    {
+      "name": "92593.dat",
+      "events": 3,
+      "build": 0,
+      "pile": 3,
+      "maxDepthLDU": 18.44,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "3005.dat"
+      ]
+    }
+  ],
+  "worstSwing": [
+    {
+      "name": "85984.dat",
+      "swingDeg": 120.74
+    },
+    {
+      "name": "11476.dat",
+      "swingDeg": 119.18
+    },
+    {
+      "name": "3068b.dat",
+      "swingDeg": 115.33
+    },
+    {
+      "name": "2431.dat",
+      "swingDeg": 106.54
+    },
+    {
+      "name": "15573.dat",
+      "swingDeg": 103.49
+    },
+    {
+      "name": "3710.dat",
+      "swingDeg": 99.15
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 95.94
+    },
+    {
+      "name": "15573.dat",
+      "swingDeg": 92.31
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 78.86
+    },
+    {
+      "name": "3070b.dat",
+      "swingDeg": 78.82
+    }
+  ],
+  "model": "ironman",
+  "layout": "circle"
+}

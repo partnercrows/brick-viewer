@@ -5,6 +5,11 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { parseColorIntent, describeColorDirective } from './ai-color-intent.js';
 import { selectFewShotExample } from './ai-fewshot.js';
 import { computeAABB, detectOverlaps, detectFloating, findRestingSurfaceY, xzOverlapFraction } from './ai-geometry.js';
+import {
+  KIND, kindsMate, isAxialKind, deriveSocketField, getConnectorProfile,
+  ensureConnectorProfiles, primeFromParts, partFileName, connectorStats,
+  resolveLocalLdrawPath,
+} from './connectors.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 const STUDIO_COLOR = 0xc1d4d7;
@@ -15,42 +20,10 @@ let sequentialOverlap = 0.15; // mutable — build-style presets tune this
 // actually use, fetched once so the app doesn't depend on the live CDN mirror's uptime
 // or rate limits for the common case. Anything not bundled (rare/uncommon parts) still
 // falls back to the CDN below, so coverage is never reduced, just made more resilient.
-let LOCAL_LDRAW_FILES = new Set();
-function loadLocalLdrawManifest() {
-  return fetch('ldraw-library/manifest.json')
-    .then((res) => res.json())
-    .then((data) => { LOCAL_LDRAW_FILES = new Set(data.files || []); })
-    .catch(() => { LOCAL_LDRAW_FILES = new Set(); });
-}
-const localLdrawManifestReady = loadLocalLdrawManifest();
-
-// LDrawLoader tries several speculative paths for a single subfile reference before
-// landing on the right one — a bare primitive name like "stud4.dat" gets guessed as
-// "parts/stud4.dat" first (wrong folder), and a subfolder-prefixed primitive reference
-// like "48\4-4edge.dat" can surface as "parts/48/...", "parts/p/48/...", or "p/p/48/..."
-// depending on which fallback stage the loader is in — all of which are really just
-// "p/48/4-4edge.dat" with redundant/misplaced "parts/"+"p/" segments stacked on front.
-// Rather than pattern-match each specific malformed guess, collapse ANY leading run of
-// "parts/"/"p/" segments down to the meaningful trailing path, then re-derive where the
-// file actually lives from that — robust to whichever guess the loader happens to make.
-function resolveLocalLdrawPath(relPath) {
-  if (LOCAL_LDRAW_FILES.has(relPath)) return relPath;
-  const core = relPath.replace(/^(?:parts\/|p\/)+/i, '');
-  const subpartMatch = core.match(/^s\/(.+)$/i);
-  if (subpartMatch) {
-    const candidate = `parts/s/${subpartMatch[1]}`;
-    return LOCAL_LDRAW_FILES.has(candidate) ? candidate : null;
-  }
-  const subfolderMatch = core.match(/^(48|8)\/(.+)$/i);
-  if (subfolderMatch) {
-    const candidate = `p/${subfolderMatch[1]}/${subfolderMatch[2]}`;
-    return LOCAL_LDRAW_FILES.has(candidate) ? candidate : null;
-  }
-  if (LOCAL_LDRAW_FILES.has(`parts/${core}`)) return `parts/${core}`;
-  if (LOCAL_LDRAW_FILES.has(`p/${core}`)) return `p/${core}`;
-  return null;
-}
-
+//
+// The manifest and the path resolver now live in connectors.js, which needs exactly the
+// same resolution to read a part's .dat for its connectors. Kept in one place rather than
+// duplicated, so the two can never disagree about where a file lives.
 // The current gkjohnson library keeps LDraw subparts in `parts/s/`, while the
 // Three.js LDrawLoader first probes `parts/<name>.dat` for a reference such as
 // `6015s01.dat`. Redirect only that subpart naming pattern; ordinary parts must
@@ -1344,15 +1317,13 @@ function getRestWorldPosition(part, target) {
 // after load.
 const restBoxMatrixScratch = new THREE.Matrix4();
 const restBoxCornerScratch = new THREE.Vector3();
-function getRestWorldAABB(part) {
-  if (part.userData.restWorldBox) return part.userData.restWorldBox;
-  const localBox = getLocalBoundingBox(part);
-  const box = new THREE.Box3();
-  if (localBox.isEmpty()) {
-    part.userData.restWorldBox = box;
-    return box;
-  }
-  let matrix = new THREE.Matrix4().compose(
+// The part's full REST transform, composed up the whole ancestor chain. Extracted because
+// the connector features have to be placed in world space through the EXACT same transform
+// the rest box is built from — otherwise a feature and the box could disagree about where
+// the part is, and every mating test downstream would inherit that disagreement.
+function getRestWorldMatrix(part) {
+  if (part.userData.restWorldMatrix) return part.userData.restWorldMatrix;
+  const matrix = new THREE.Matrix4().compose(
     part.userData.restPosition || part.position,
     part.userData.restQuaternion || part.quaternion,
     part.scale
@@ -1366,6 +1337,19 @@ function getRestWorldAABB(part) {
     matrix.premultiply(restBoxMatrixScratch);
     node = node.parent;
   }
+  part.userData.restWorldMatrix = matrix;
+  return matrix;
+}
+
+function getRestWorldAABB(part) {
+  if (part.userData.restWorldBox) return part.userData.restWorldBox;
+  const localBox = getLocalBoundingBox(part);
+  const box = new THREE.Box3();
+  if (localBox.isEmpty()) {
+    part.userData.restWorldBox = box;
+    return box;
+  }
+  const matrix = getRestWorldMatrix(part);
   BOX_CORNER_OFFSETS.forEach(([fx, fy, fz]) => {
     restBoxCornerScratch
       .set(fx ? localBox.max.x : localBox.min.x, fy ? localBox.max.y : localBox.min.y, fz ? localBox.max.z : localBox.min.z)
@@ -1376,7 +1360,109 @@ function getRestWorldAABB(part) {
   return box;
 }
 
+// --- Connector profiles -------------------------------------------------------------
+// Warmed once per model and cached on each part, so everything downstream can read a
+// part's real mating features synchronously. prepareAssembly is called from a dozen
+// handlers and is relied on to be synchronous, so the network work happens here instead
+// and the result is left where prepare can find it.
+let lastConnectorLoad = null;
+let lastMatingStats = null;
+let lastConnectionAxisCount = 0;
+// Parts where the known mating axis and the dimensional rod classifier disagree. Empty is the
+// expected state; entries mean one of the two is wrong about that part.
+let rodAxisDisagreements = [];
+// World axis of each join, per ordered pair: the outward direction on the first part's side.
+// Consumed by the approach-direction stage.
+let connectionAxisByPair = new Map();
+// How the known mating direction is turned into an approach direction.
+//
+// 'cardinal' — the default — does NOT travel along the join exactly. It orders the six fixed
+// axes by how well each agrees with the mating direction and takes the best available one, so
+// the piece still arrives from the physically correct SIDE while its final slide stays axis
+// aligned. 'exact' uses the mating direction as given, including non-cardinal ones.
+//
+// Exact sounds strictly better and measures worse. Build-through events, exact vs cardinal:
+//   scrambler  grid 98 vs 74,  circle 39 vs 45,  neat 116 vs 67,  random 90 vs 90
+//   Gorilla    grid 79 vs 73,  circle 115 vs 102, neat 55 vs 49,  random 105 vs 105
+// The reason is already written down further up, in the note on the stand-off: a second
+// control point placed diagonally makes the final run-in diagonal too, and a shallow diagonal
+// approach is the shape that cuts through whatever sits beside the target. An off-axis join is
+// real, but travelling to it off-axis costs more than it buys. Snapping keeps the part of the
+// mating axis that pays — knowing which side to come from — and drops the part that does not.
+const CONNECTION_AXIS_MODES = ['exact', 'cardinal'];
+let connectionAxisMode = 'cardinal';
+
+function attachConnectorProfiles(parts) {
+  let withFeatures = 0;
+  let withSockets = 0;
+  let noProfile = 0;
+  parts.forEach((part) => {
+    const name = partFileName(part);
+    const cached = name ? connectorProfileSync(name) : null;
+    if (!cached || !cached.ok) {
+      // No profile is not an error: this part simply contributes no features and whatever
+      // box-based fallback already existed still covers it.
+      part.userData.connectorProfile = null;
+      noProfile++;
+      return;
+    }
+    // Sockets are derived here rather than in connectors.js because they need the part's
+    // own local bounding box, which is the app's cached measurement of the rendered
+    // geometry — not something the .dat text knows.
+    const sockets = deriveSocketField(getLocalBoundingBox(part), cached.features);
+    part.userData.connectorProfile = { features: cached.features, sockets, reason: cached.reason };
+    if (cached.features.length) withFeatures++;
+    if (sockets) withSockets++;
+  });
+  return { parts: parts.length, withFeatures, withSockets, noProfile };
+}
+
+// getConnectorProfile is async; this reads only what is already resolved, so prepare never
+// waits. Anything not yet cached simply reads as absent on this pass and is picked up by
+// the re-attach after warmConnectorProfiles resolves.
+const resolvedProfiles = new Map();
+function connectorProfileSync(fileName) {
+  return resolvedProfiles.get(fileName) || null;
+}
+
+// Exposed so a measurement run can WAIT for the profiles instead of racing them. Without
+// this the audit ran its whole pass on the pre-profile prepare and reported that the mating
+// graph changed nothing — which was true of what it measured and false of the code.
+let connectorWarmPromise = null;
+async function warmConnectorProfiles(parts) {
+  const names = primeFromParts(parts);
+  const load = await ensureConnectorProfiles(names);
+  await Promise.all(names.map(async (name) => {
+    resolvedProfiles.set(name, await getConnectorProfile(name));
+  }));
+  lastConnectorLoad = { ...load, attached: attachConnectorProfiles(parts) };
+  return lastConnectorLoad;
+}
+
 // --- Scatter layouts ---
+// The randomness the scatter layouts draw on, indirected so an audit run can make a
+// prepare reproducible. Left as Math.random for normal use — a fresh scatter every time
+// is the intended feel — but swapped for a seeded stream by setScatterSeed().
+//
+// This exists because the layouts' own re-rolling is what made a whole layout
+// unmeasurable: repeat runs of the random layout gave 80/86/95 for the same code, so it
+// could not separate a real change from its own noise, and every measurement in this file
+// had to exclude it. Seeding removes that reason rather than contradicting it, and buys a
+// fourth obstacle distribution to test against.
+let scatterRandom = Math.random;
+function setScatterSeed(seed) {
+  if (seed === null || seed === undefined) { scatterRandom = Math.random; return; }
+  // Mulberry32: one multiply-xorshift round, uniform enough for placement jitter and
+  // reproducible across browsers, which Math.random explicitly is not.
+  let a = (seed >>> 0) || 1;
+  scatterRandom = function () {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 // Every layout keeps a "clearRadius" around `center` empty, so the main model being
 // built always has a clean, undisturbed stage — spare parts never sit on top of it.
 function computeRandomLayout(parts, center, clearRadius) {
@@ -1385,7 +1471,7 @@ function computeRandomLayout(parts, center, clearRadius) {
     getRestWorldPosition(part, worldPos);
     const dir = worldPos.clone().sub(center);
     if (dir.lengthSq() < 1e-6) {
-      dir.set(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5);
+      dir.set(scatterRandom() - 0.5, scatterRandom() - 0.5, scatterRandom() - 0.5);
     }
     dir.normalize();
     const pushDistance = Math.max(
@@ -1395,9 +1481,9 @@ function computeRandomLayout(parts, center, clearRadius) {
     const pos = center.clone().addScaledVector(dir, pushDistance);
     const quat = new THREE.Quaternion().setFromEuler(
       new THREE.Euler(
-        (Math.random() - 0.5) * Math.PI,
-        (Math.random() - 0.5) * Math.PI,
-        (Math.random() - 0.5) * Math.PI
+        (scatterRandom() - 0.5) * Math.PI,
+        (scatterRandom() - 0.5) * Math.PI,
+        (scatterRandom() - 0.5) * Math.PI
       )
     );
     return { pos, quat };
@@ -1501,7 +1587,7 @@ function computeRainLayout(parts, center, clearRadius) {
   const worldPos = new THREE.Vector3();
   return parts.map((part) => {
     getRestWorldPosition(part, worldPos);
-    const dropHeight = modelMaxDim * (1.2 + Math.random() * 0.6);
+    const dropHeight = modelMaxDim * (1.2 + scatterRandom() * 0.6);
     const pos = new THREE.Vector3(worldPos.x, worldPos.y + dropHeight, worldPos.z);
     return { pos, quat: new THREE.Quaternion() };
   });
@@ -1717,6 +1803,321 @@ function computeConnectionGraphs(parts, typicalPartDim) {
   return { supports, contacts };
 }
 
+// --- Mating graph, from real connector features -------------------------------------
+// What computeConnectionGraphs above can tell us is that two parts' boxes are close. What it
+// cannot tell us is whether they are JOINED, and the commit before this work named that as
+// the remaining error source in so many words: a box reports contact while the real join is
+// with a part still to come. A tile with no studs gets credited with holding up the plate
+// above it, because its box is right underneath.
+//
+// With real features (see connectors.js) the question becomes answerable: two parts are
+// joined when a connector on one MATES a compatible connector on the other. That also yields
+// the thing the approach-direction stage actually wants and has so far been inferring — the
+// axis the join is made along.
+//
+// The tolerance is not a new guess. It is the same 2 LDU this file already established by
+// measurement: real joins sit at 0-2 LDU surface-to-surface and the gaps that must NOT count
+// start at 3, so 2 lands in the empty band between them rather than on top of either.
+const MATE_TOL_LDU = 2;
+// Cell size >= 2x the tolerance, so the 27-cell neighbourhood provably covers the tolerance
+// ball and no pair can be missed by falling just outside a cell boundary.
+const MATE_CELL_LDU = 4;
+// How close to vertical a stud-into-socket join must be to count as gravity precedence
+// (~30 degrees). A side-mounted bracket or an upside-down plate is a real join but not a case
+// of one part resting on another, and forcing those into the precedence graph would order the
+// build by something other than what actually holds each piece up.
+const MATE_VERTICAL_DOT = 0.87;
+// How parallel two axes must be to count as shared. A pin in a hole is coaxial by
+// construction; this slack is for the composed transforms, not for admitting skewed pairs.
+const MATE_AXIAL_DOT = 0.95;
+// Slack added on top of the two parts' own reaches along the shared axis, for the composed
+// transforms and for a shaft that stops just short of its bore.
+const MATE_AXIAL_EXTENT_LDU = 8;
+
+// Every part's features and derived socket points, in world space through the SAME rest
+// matrix the rest box is built from — so a feature and a box can never disagree about where
+// their own part is.
+function collectWorldMatingSites(parts) {
+  const sites = [];
+  parts.forEach((part, index) => {
+    const profile = part.userData.connectorProfile;
+    if (!profile) return;
+    const matrix = getRestWorldMatrix(part);
+    const localBox = getLocalBoundingBox(part);
+    const halfSize = localBox.isEmpty()
+      ? new THREE.Vector3()
+      : localBox.getSize(new THREE.Vector3()).multiplyScalar(0.5);
+    profile.features.forEach((f) => {
+      // How far this part extends along the feature's own axis. An axial join needs it: a
+      // shaft's features sit at its ENDS while the bore it passes through can be anywhere
+      // along its length, so a fixed allowance rejected exactly the long axles it was meant
+      // to catch — an axle 4 spans 80 LDU and a beam 30 LDU along it was ruled out.
+      const reach = Math.abs(f.axis.x) * halfSize.x + Math.abs(f.axis.y) * halfSize.y + Math.abs(f.axis.z) * halfSize.z;
+      sites.push({
+        index,
+        part,
+        kind: f.kind,
+        reach,
+        pos: f.pos.clone().applyMatrix4(matrix),
+        axis: f.axis.clone().transformDirection(matrix).normalize(),
+      });
+    });
+    if (profile.sockets) {
+      const normal = profile.sockets.normal.clone().transformDirection(matrix).normalize();
+      profile.sockets.points.forEach((pt) => {
+        sites.push({ index, part, kind: KIND.SOCKET, reach: 0, pos: pt.clone().applyMatrix4(matrix), axis: normal.clone() });
+      });
+    }
+  });
+  return sites;
+}
+
+// Two surface features mate when they sit on top of each other and face INTO each other.
+// Every axis points outward from its own part, so a real pair is antiparallel.
+function coincidentMate(a, b) {
+  if (a.pos.distanceTo(b.pos) > MATE_TOL_LDU) return false;
+  return a.axis.dot(b.axis) < -0.9;
+}
+
+// A shaft in a bore does NOT put its two features in the same place: a pin's origin and its
+// hole's origin are offset along the axis they share, which is precisely why testing axial
+// pairs for coincidence finds nothing. What identifies them is the axis LINE — parallel,
+// close together, and overlapping along its length.
+const axialDeltaScratch = new THREE.Vector3();
+function axialMate(a, b) {
+  if (Math.abs(a.axis.dot(b.axis)) < MATE_AXIAL_DOT) return false;
+  axialDeltaScratch.copy(b.pos).sub(a.pos);
+  const along = axialDeltaScratch.dot(a.axis);
+  const perpSq = axialDeltaScratch.lengthSq() - along * along;   // distance between the lines
+  if (perpSq > MATE_TOL_LDU * MATE_TOL_LDU) return false;
+  // Engaged when the two features' own reaches overlap along the axis they share, so a long
+  // axle mates a hole anywhere along its length rather than only near its ends.
+  const reach = (a.reach || 0) + (b.reach || 0) + MATE_AXIAL_EXTENT_LDU;
+  return Math.abs(along) <= reach;
+}
+
+// Backstop for a part whose shape defeated the socket lattice (a wheel, a minifig torso, a
+// curved windscreen — see deriveSocketField's gate). Its receiving side is unknown, so a stud
+// is matched against that part's own bounding-box face instead: an exact plane match PLUS
+// containment inside the face. Far stricter than box-vs-box adjacency, which is what let a
+// long arm's box graze half a torso and be called a join.
+function studMeetsBoxFace(site, box) {
+  const comps = ['x', 'y', 'z'];
+  let best = 0;
+  for (let i = 1; i < 3; i++) {
+    if (Math.abs(site.axis[comps[i]]) > Math.abs(site.axis[comps[best]])) best = i;
+  }
+  const aKey = comps[best];
+  // The stud points INTO the other part, so it meets whichever face it points at.
+  const face = site.axis[aKey] > 0 ? box.min[aKey] : box.max[aKey];
+  if (Math.abs(site.pos[aKey] - face) > MATE_TOL_LDU) return false;
+  const uKey = comps[(best + 1) % 3];
+  const vKey = comps[(best + 2) % 3];
+  return site.pos[uKey] >= box.min[uKey] - MATE_TOL_LDU && site.pos[uKey] <= box.max[uKey] + MATE_TOL_LDU
+    && site.pos[vKey] >= box.min[vKey] - MATE_TOL_LDU && site.pos[vKey] <= box.max[vKey] + MATE_TOL_LDU;
+}
+
+// Per part, the parts it is genuinely joined to, with the world axis of each join.
+//
+// The axis convention, which the approach-direction stage depends on: the axis stored for X
+// against Y is the SEPARATION direction on X's side of the join — the way X travels to come
+// off Y, and therefore the side X has to arrive from. For a brick pressed onto studs below it
+// that is world up; for the brick underneath, looking at the very same join, it is world down.
+//
+// That is the NEGATION of the feature's own axis, and getting it backwards is easy: a feature
+// points outward from its part INTO the joint, so moving along it drives the parts together
+// rather than apart. Un-negated, every stacked brick reported that it should arrive from
+// underneath.
+function computeMatingGraph(parts) {
+  const t0 = performance.now();
+  const sites = collectWorldMatingSites(parts);
+  const buckets = new Map();
+  sites.forEach((site, i) => {
+    const key = `${Math.floor(site.pos.x / MATE_CELL_LDU)},${Math.floor(site.pos.y / MATE_CELL_LDU)},${Math.floor(site.pos.z / MATE_CELL_LDU)}`;
+    let list = buckets.get(key);
+    if (!list) { list = []; buckets.set(key, list); }
+    list.push(i);
+  });
+
+  const matings = new Map(parts.map((p) => [p, new Map()]));
+  const stats = { sites: sites.length, byKind: {}, pairs: 0, precedence: 0, viaFace: 0 };
+  const worldUp = new THREE.Vector3(0, 1, 0);
+
+  const record = (a, b, axisA, precedenceOn) => {
+    const forA = matings.get(a.part);
+    const forB = matings.get(b.part);
+    if (!forA || !forB) return;
+    if (!forA.has(b.part)) {
+      forA.set(b.part, { axis: axisA.clone(), precedence: false, kinds: [] });
+      stats.pairs++;
+    }
+    if (!forB.has(a.part)) forB.set(a.part, { axis: axisA.clone().negate(), precedence: false, kinds: [] });
+    const edgeA = forA.get(b.part);
+    const edgeB = forB.get(a.part);
+    if (edgeA.kinds.length < 6) edgeA.kinds.push(`${a.kind}:${b.kind}`);
+    if (edgeB.kinds.length < 6) edgeB.kinds.push(`${b.kind}:${a.kind}`);
+    // Precedence is recorded on the side that has to come SECOND.
+    if (precedenceOn === a.part && !edgeA.precedence) { edgeA.precedence = true; stats.precedence++; }
+    if (precedenceOn === b.part && !edgeB.precedence) { edgeB.precedence = true; stats.precedence++; }
+    const key = `${a.kind}+${b.kind}`;
+    stats.byKind[key] = (stats.byKind[key] || 0) + 1;
+  };
+
+  const cellOffsets = [];
+  for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) cellOffsets.push([dx, dy, dz]);
+
+  sites.forEach((a, i) => {
+    const cx = Math.floor(a.pos.x / MATE_CELL_LDU);
+    const cy = Math.floor(a.pos.y / MATE_CELL_LDU);
+    const cz = Math.floor(a.pos.z / MATE_CELL_LDU);
+    for (const [dx, dy, dz] of cellOffsets) {
+      const list = buckets.get(`${cx + dx},${cy + dy},${cz + dz}`);
+      if (!list) continue;
+      for (const j of list) {
+        if (j <= i) continue;                 // each unordered pair once
+        const b = sites[j];
+        if (b.index === a.index) continue;    // a part does not mate with itself
+        if (!kindsMate(a.kind, b.kind)) continue;
+
+        const axial = isAxialKind(a.kind) && isAxialKind(b.kind);
+        if (axial ? !axialMate(a, b) : !coincidentMate(a, b)) continue;
+
+        // Which side of this join goes down first. ONLY a near-vertical stud-into-socket join
+        // is gravity precedence: the socket owner sits on the stud owner and cannot be pressed
+        // onto studs that are not there yet. Everything else is eligibility only — a side clip
+        // or an inverted plate is genuinely attached without resting on anything, and the
+        // height tie-break in buildTierComparator already decides which of those goes first.
+        let precedenceOn = null;
+        if (!axial) {
+          const studSide = a.kind === KIND.STUD ? a : (b.kind === KIND.STUD ? b : null);
+          if (studSide && studSide.axis.dot(worldUp) > MATE_VERTICAL_DOT) {
+            precedenceOn = (studSide === a ? b : a).part;
+          }
+        }
+        // Separation direction on a's side = away from the joint = against a's own feature.
+        record(a, b, a.axis.clone().negate(), precedenceOn);
+      }
+    }
+  });
+
+  // The face backstop, only for parts the lattice could not describe, and only for studs that
+  // found no partner. Restricted to those parts so this stays linear in their count rather
+  // than quadratic in all parts.
+  const unlatticed = parts.filter((p) => {
+    const profile = p.userData.connectorProfile;
+    return !profile || !profile.sockets;
+  });
+  if (unlatticed.length) {
+    const boxes = new Map(unlatticed.map((p) => [p, getRestWorldAABB(p)]));
+    sites.forEach((site) => {
+      if (site.kind !== KIND.STUD) return;
+      unlatticed.forEach((other) => {
+        if (other === site.part) return;
+        const edges = matings.get(site.part);
+        if (edges && edges.has(other)) return;   // already joined by a real feature pair
+        const box = boxes.get(other);
+        if (!box || box.isEmpty()) return;
+        if (!studMeetsBoxFace(site, box)) return;
+        stats.viaFace++;
+        const receiver = site.axis.dot(worldUp) > MATE_VERTICAL_DOT ? other : null;
+        record(
+          site,
+          { index: -1, part: other, kind: KIND.SOCKET, reach: 0, pos: site.pos, axis: site.axis.clone().negate() },
+          site.axis.clone().negate(),
+          receiver
+        );
+      });
+    });
+  }
+
+  stats.ms = Math.round(performance.now() - t0);
+  return { matings, stats };
+}
+
+// Fold the feature-derived joins into the box-derived graphs.
+//
+// UNION is the default, and that is the safety property which makes this shippable at all:
+// feature edges only ADD constraints, so the ordering can become more constrained but never
+// less, and no part can lose an attachment it already had. The previous attempt at
+// geometry-verified eligibility REPLACED the box test globally in one step, and the record
+// above computeConnectionGraphs says what that cost — Vespa neat build clipping went 1 to 17.
+// 'features' mode is that same replacement, kept behind a switch so it can be measured rather
+// than assumed; 'aabb' is byte-for-byte the previous behaviour and is the A/B control.
+// 'aabb'     the previous behaviour, box-derived edges only. The A/B control.
+// 'axis'     the mating graph is computed and its CONNECTION AXES are used, but its edges are
+//            not merged, so the build order is exactly what it was — detached placements are
+//            unchanged on every model, which is the check that confirms it. The default,
+//            because it is the part of the connector work that pays for itself: each piece
+//            gets the real direction its join is made along, including non-cardinal ones,
+//            which the six fixed axes could not express at all (7 of 20 axis-bearing pieces
+//            on the Technic scrambler).
+//            Measured against the box-only baseline over 20 configurations: within a handful
+//            of events on 13, better on 6 (Vespa random -17 build / -25 LDU worst depth,
+//            Gorilla random -16, scrambler grid -15.5 LDU worst depth), and worse on one —
+//            scrambler/neat, +44 build-through. That one is a real cost, not noise: where
+//            several axes tie on obstruction the true axis now wins the tie, and the full
+//            path search sometimes then finds it was not the best of them. Kept anyway,
+//            because a piece arriving along the axis it is actually joined on is the point of
+//            the exercise, and the severity figures move the other way.
+// 'union'    edges added on top of the box ones. Measured, and it is a genuine trade rather
+//            than a win: on the 1057-part Vespa it removes 7 detached placements and cuts the
+//            worst build-through depth by 20-32 LDU, but adds 23-70 build-through events; on
+//            the Gorilla it adds 2 detached placements. Available, not default.
+// 'features' edges REPLACE the box ones wherever a part has real connectors. Clearly worse and
+//            not to be shipped: build-through up by 32-204 and unattached placements up by
+//            9-26, because the mating graph does not describe every part (179 of the Vespa's
+//            1057 find no mating), and those parts lose the attachment the boxes gave them.
+//            This is the same failure the note above computeConnectionGraphs records from the
+//            first attempt at geometry-verified eligibility, now with numbers.
+const CONNECTOR_GRAPH_MODES = ['aabb', 'axis', 'union', 'features'];
+let connectorGraphMode = 'axis';
+
+function mergeMatingIntoGraphs(parts, supports, contacts, matings, mode) {
+  const axisByPair = new Map(parts.map((p) => [p, new Map()]));
+  if (mode === 'aabb' || !matings) return { axisByPair, added: 0, replaced: 0 };
+  let added = 0;
+  let replaced = 0;
+
+  // 'axis' takes the axes and leaves the graphs alone, so the build order is untouched.
+  if (mode === 'axis') {
+    parts.forEach((part) => {
+      const edges = matings.get(part);
+      if (!edges) return;
+      edges.forEach((edge, other) => {
+        if (!contacts.has(other)) return;
+        axisByPair.get(part).set(other, edge.axis);
+      });
+    });
+    return { axisByPair, added: 0, replaced: 0 };
+  }
+
+  if (mode === 'features') {
+    // A part described by real features is described ENTIRELY by them; a part with none keeps
+    // the box behaviour, so coverage never goes backwards.
+    parts.forEach((part) => {
+      const edges = matings.get(part);
+      if (!edges || !edges.size) return;
+      supports.get(part).clear();
+      contacts.get(part).clear();
+      replaced++;
+    });
+  }
+
+  parts.forEach((part) => {
+    const edges = matings.get(part);
+    if (!edges || !edges.size) return;
+    edges.forEach((edge, other) => {
+      if (!contacts.has(other)) return;
+      if (!contacts.get(part).has(other)) added++;
+      contacts.get(part).add(other);
+      contacts.get(other).add(part);
+      if (edge.precedence) supports.get(part).add(other);
+      axisByPair.get(part).set(other, edge.axis);
+    });
+  });
+  return { axisByPair, added, replaced };
+}
+
 // Deterministic tie-break between parts with no ordering constraint relative to each other
 // (e.g. independent left/right supports on the same base). Priority: the LDraw file's own
 // `0 STEP` author intent (unless this build style prefers raw height, i.e. Rain) -> height
@@ -1848,11 +2249,51 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
 // one-time, prepare-time pass (not per-frame), but there's no reason to check every
 // part against every other part for models with hundreds/thousands of parts when only
 // spatially-close pairs can ever actually collide.
-function computeAssemblyNeighbors(entries, partMaxDims, medianDim) {
-  const RADIUS_FACTOR = 3.5;
+function computeAssemblyNeighbors(entries, partMaxDims, medianDim, arcHeightBase) {
+  // Selected by whether a neighbour's box can reach this piece's FLIGHT CORRIDOR, not by how
+  // close the two parts end up at rest.
+  //
+  // The distance filter this replaces compared rest position to rest position — and then
+  // pathCost went on to test those same neighbours at their SCATTER boxes, which is somewhere
+  // else entirely. On the Vespa the scatter ring sits several times the model's own size from
+  // its centre while the neighbour radius was a few median parts, so a piece whose heap
+  // position lay squarely across another's corridor was essentially never offered as an
+  // obstacle. The pile-contact figures quoted elsewhere in this file were taken over that
+  // truncated set.
+  //
+  // It went unnoticed because the moving part used to be proxied by a sphere of its box's half
+  // diagonal, which is far larger than the part; between the two errors the search behaved
+  // roughly sensibly. Replacing the sphere with the real box removed the compensation and left
+  // the narrow obstacle list exposed — measured, Iron Man neat went from 4 build-through
+  // events to 174 — which is what made this worth fixing rather than merely worth noting.
+  const corridor = new THREE.Box3();
+  const reach = new THREE.Vector3();
+  const boxes = entries.map((e, i) => {
+    // Everything the piece could occupy under ANY candidate path: it starts in the heap, ends
+    // at its rest pose, and may be lifted up to the search's ceiling in between. Padded by the
+    // piece's own extent, since the path positions its centre.
+    corridor.makeEmpty();
+    corridor.expandByPoint(e.restWorldFromPos);
+    corridor.expandByPoint(e.restWorldOrigin);
+    if (e.restBoxUsable) corridor.union(e.restWorldBox);
+    if (e.scatterBoxUsable) corridor.union(e.scatterWorldBox);
+    const maxLift = arcHeightBase * (1 + COLLISION_ARC_BUMP_FACTOR * COLLISION_MAX_ITERATIONS);
+    // Derived here rather than read off the entry: the approach stage that stores e.standoff
+    // runs AFTER this one, so reading it would silently pad the corridor by zero. It is a pure
+    // function of values already in hand.
+    const standoff = standoffFor(partMaxDims[i], medianDim, arcHeightBase);
+    const pad = Math.max(partMaxDims[i], medianDim) + standoff;
+    reach.set(pad, pad + maxLift, pad);
+    return corridor.clone().expandByVector(reach);
+  });
+
   entries.forEach((e, i) => {
-    const r = Math.max(partMaxDims[i], medianDim) * RADIUS_FACTOR;
-    e.nearby = entries.filter((c, j) => j !== i && e.restWorldPos.distanceTo(c.restWorldPos) < r + c.restRadius);
+    const mine = boxes[i];
+    e.nearby = entries.filter((c, j) => {
+      if (j === i) return false;
+      if (c.restBoxUsable && mine.intersectsBox(c.restWorldBox)) return true;
+      return c.scatterBoxUsable && mine.intersectsBox(c.scatterWorldBox);
+    });
   });
 }
 
@@ -1976,9 +2417,65 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
       && sorted[2] <= ROD_MAX_CROSS_SECTION_LDU
       && sorted[0] / Math.max(sorted[1], 1e-6) >= ROD_ELONGATION_MIN;
     const longAxisIndex = dims.indexOf(sorted[0]);
-    const axesToScore = isRod
-      ? APPROACH_AXES.filter((axis) => axis[longAxisIndex] !== 0)
-      : APPROACH_AXES;
+
+    // Where the join is actually known, it decides. The rod classifier above exists because
+    // the direction had to be INFERRED from the part's proportions, and it was validated
+    // across four models precisely because inference is all there was; a known mating axis is
+    // the thing that inference was approximating, so it supersedes it — and the two are
+    // cross-checked below rather than one silently overriding the other.
+    //
+    // The rod filter must not run in that case: it selects from the six cardinal axes only
+    // (APPROACH_AXES.filter on a component), so it would discard a true axis that is not
+    // cardinal — a hinge mating at 45 degrees, for instance. applyApproach already accepts an
+    // arbitrary direction, so nothing else in the path needs the axis to be cardinal.
+    const trueAxis = e.connectionAxis;
+    let axesToScore;
+    if (trueAxis) {
+      // The true axis is offered as an ADDITIONAL candidate, listed first so it wins ties.
+      // Every cardinal axis stays available behind it, ordered by how closely it agrees with
+      // the true one.
+      //
+      // Discarding the cardinals that point away from the mating direction was tried, on the
+      // reasoning that a piece has to travel in along its join rather than out of it. It is
+      // the single most damaging thing measured in this whole effort: build-through events
+      // went up by roughly 250 on the Vespa and 70-110 on every other stud model, because
+      // removing half the fallbacks removes precisely the ones that are still CLEAR when the
+      // mating side is enclosed. Between arriving from a side that reads slightly wrong and
+      // being driven through the finished model, the first is plainly the better failure.
+      const aligned = APPROACH_AXES
+        .map((axis) => ({ axis, dot: axis[0] * trueAxis.x + axis[1] * trueAxis.y + axis[2] * trueAxis.z }))
+        .sort((x, y) => y.dot - x.dot)
+        .map((c) => c.axis);
+      // 'cardinal' snaps the mating direction to the nearest of the six instead of using it
+      // as given. Kept switchable because an off-axis run-in is a plausible suspect whenever
+      // the exact direction measures worse: a stand-off placed diagonally makes the final
+      // slide diagonal too, and this file already records that a shallow diagonal approach is
+      // what clips most.
+      axesToScore = connectionAxisMode === 'cardinal'
+        ? aligned
+        : [[trueAxis.x, trueAxis.y, trueAxis.z], ...aligned];
+    } else if (isRod) {
+      axesToScore = APPROACH_AXES.filter((axis) => axis[longAxisIndex] !== 0);
+    } else {
+      axesToScore = APPROACH_AXES;
+    }
+
+    // Free cross-check: where both the mating axis and the rod classifier have an opinion,
+    // they should agree, because an axle's connection axis IS its long axis. A disagreement
+    // means one of them is wrong about a part, and it costs nothing to notice.
+    if (trueAxis && isRod) {
+      const longAxis = [0, 0, 0];
+      longAxis[longAxisIndex] = 1;
+      const agree = Math.abs(longAxis[0] * trueAxis.x + longAxis[1] * trueAxis.y + longAxis[2] * trueAxis.z);
+      if (agree < 0.9) {
+        rodAxisDisagreements.push({
+          part: e.part.name || e.part.uuid,
+          connectionAxis: trueAxis.toArray().map((v) => +v.toFixed(3)),
+          longAxisIndex,
+          agreement: +agree.toFixed(3),
+        });
+      }
+    }
 
     const scored = axesToScore.map((axis, rank) => {
       let blocked = 0;
@@ -1997,7 +2494,22 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
       return { axis, blocked, rank };
     });
 
-    // Stable by the listed order, so an unobstructed piece still defaults to top-down.
+    // Stable by the listed order, so an unobstructed piece still defaults to top-down — and,
+    // where a mating axis is known, to that axis, since it is listed first.
+    //
+    // The known axis is a PRIOR, not an override: it wins ties, and it loses to an axis whose
+    // corridor is measurably clearer. Pinning it ahead of the score was tried and is much
+    // worse — build-through events roughly doubled on the Vespa (grid 284 -> 556, circle
+    // 440 -> 634) and rose on every model except the Turtle. The reason is the one already
+    // written at the top of this section: a piece can only travel in along an axis nothing is
+    // occupying, so when the true mating side is enclosed by what is already built, insisting
+    // on it drives the piece straight through that geometry. Being the correct direction in
+    // principle does not make it a passable one at the moment the piece flies.
+    //
+    // What the prior does buy is the case the six cardinal guesses could not express at all:
+    // a non-cardinal join (measured, 7 of 20 axis-bearing pieces on the Technic scrambler)
+    // now has its real direction available as a candidate rather than being approximated by
+    // whichever axis happened to score best.
     scored.sort((a, b) => (a.blocked - b.blocked) || (a.rank - b.rank));
     // For a rod the ranking holds ONLY the two end-on directions — no sideways fallback.
     // Leaving them on the end as a last resort did not work: collision avoidance tries the
@@ -2047,7 +2559,7 @@ function applyApproach(e, axis, standoff) {
   e.approachWorld.set(axis[0], axis[1], axis[2]);
   e.approachLocal.set(axis[0], axis[1], axis[2]).transformDirection(e.invParent).normalize();
   e.ctrl2.copy(e.toPos).addScaledVector(e.approachLocal, standoff);
-  e.ctrl2World.copy(e.restWorldPos).addScaledVector(e.approachWorld, standoff);
+  e.ctrl2World.copy(e.restWorldOrigin).addScaledVector(e.approachWorld, standoff);
 }
 
 // First control point: one third along the straight run (the control point that would
@@ -2082,7 +2594,7 @@ function applyFlightLift(e) {
     e.ctrl1World = new THREE.Vector3();
   }
   e.ctrl1.copy(e.fromPos).lerp(e.toPos, DEPARTURE_LATERAL_FRACTION).addScaledVector(e.localUp, e.liftHeight);
-  e.ctrl1World.copy(e.restWorldFromPos).lerp(e.restWorldPos, DEPARTURE_LATERAL_FRACTION);
+  e.ctrl1World.copy(e.restWorldFromPos).lerp(e.restWorldOrigin, DEPARTURE_LATERAL_FRACTION);
   e.ctrl1World.y += e.liftHeight;
 }
 
@@ -2103,8 +2615,8 @@ const ARC_TABLE_SEGMENTS = 24;
 const arcSampleA = new THREE.Vector3();
 const arcSampleB = new THREE.Vector3();
 
-function buildArcLengthTable(e) {
-  if (!e.ctrl1) { e.arcTable = null; return; }
+function buildArcLengthTable(e, presnapScale = 0) {
+  if (!e.ctrl1) { e.arcTable = null; e.presnapDistFraction = 0; return; }
   // Reused rather than reallocated: collision avoidance rebuilds this for every candidate
   // path it tries, and a fresh array each time is pure garbage — profiling attributed most
   // of a 28s prepare on the Vespa to GC and native work rather than to any algorithm.
@@ -2120,7 +2632,28 @@ function buildArcLengthTable(e) {
     table[i] = total;
     arcSampleA.copy(arcSampleB);
   }
-  if (total <= 1e-6) { e.arcTable = null; return; } // degenerate path: nothing to even out
+  if (total <= 1e-6) { e.arcTable = null; e.presnapDistFraction = 0; return; } // degenerate
+
+  // The press band, in fractions of THIS path's own length. Derived here, with the total arc
+  // length that was already being computed and thrown away, because this is the single place
+  // both the runtime and the collision search reach it through: the search rebuilds the table
+  // for every candidate path it tries, so the pacing parameters are re-derived alongside the
+  // shape they belong to and the two cannot drift apart.
+  if (presnapScale > 0) {
+    const sPre = THREE.MathUtils.clamp(
+      (PRESNAP_DISTANCE_LDU * presnapScale) / total,
+      PRESNAP_MIN_FRACTION,
+      PRESNAP_MAX_FRACTION
+    );
+    const tPre = PRESNAP_TIME_GAIN * sPre;
+    e.presnapDistFraction = sPre;
+    e.presnapTimeFraction = tPre;
+    e.presnapSlopeA = PRESNAP_HANDOFF_RATIO * (sPre / tPre) * (1 - tPre) / (1 - sPre);
+  } else {
+    e.presnapDistFraction = 0;
+  }
+  e.arcLength = total;
+
   for (let i = 1; i <= ARC_TABLE_SEGMENTS; i++) table[i] /= total;
   e.arcTable = table;
 }
@@ -2144,6 +2677,125 @@ function arcProgressToParam(e, s) {
   return (lo + frac) / ARC_TABLE_SEGMENTS;
 }
 
+// The "Melayang" bob, as a signed distance along world up. Shared, for the same reason
+// flightProgressOf is: this is laid on top of the path at runtime, and the collision search
+// was blind to it — measured up to 39 LDU, about two studs, of displacement the search never
+// saw, so for this flight style it was scoring a path the piece does not fly. Returns 0 for
+// every other style, so nothing else is affected.
+//
+// Amplitude is a fraction of the piece's own clearance height, under a sin(pi*s) envelope
+// that is exactly zero at both ends, so it never disturbs the scatter pose or the landing.
+function flightBobOffset(e, eased, flightStyle, arcHeight) {
+  if (flightStyle !== 'float' || eased <= 0 || eased >= 1) return 0;
+  // Squared, so the envelope has zero VALUE and zero SLOPE at both ends. A plain sine is zero
+  // at eased = 1 but its derivative there is -pi, so the bob still contributed a downward
+  // velocity exactly at the click. That was masked while the base motion was fast at the end;
+  // with the pre-snap press arriving at zero speed, the leftover bob velocity becomes the
+  // dominant motion in the final frames and reads as a twitch.
+  const envelope = Math.sin(Math.PI * eased) ** 2;
+  const amplitude = (e.liftHeight !== undefined ? e.liftHeight : arcHeight) * 0.18;
+  return Math.sin(eased * Math.PI * FLOAT_BOB_CYCLES) * amplitude * envelope;
+}
+
+// --- Pre-snap: the last stretch is a press, not a glide ------------------------------
+// A part should arrive fast, decelerate, then push the final stud of travel home slowly. The
+// whole profile is one time -> distance curve, so the four phases are thresholds on a single
+// monotone function rather than four spliced pieces.
+//
+// ABSOLUTE LDU, not a fraction of the part or the flight, for the same reason
+// ROD_MAX_CROSS_SECTION_LDU is absolute: LDraw is a fixed unit system, and "the last stud of
+// travel" is a physically meaningful press distance for a 1x1 tile and a 32x32 baseplate
+// alike. The stand-off already scales with part size, so making the press scale too would
+// count it twice — and a baseplate pressing over 60 LDU reads as sliding, not clicking.
+// OFF by default, on measurement, and this is a genuine trade rather than a defect in the
+// profile — the curve is exactly as designed (press speed 0.40x average, peak 1.58x against a
+// predicted 1.59, C1 at the seam, and prepare and runtime agree to 0.0 LDU).
+//
+// It costs clipping. Against the same code with it off, build-through events per configuration:
+//   Iron Man   -5  -6  -2  -50   (better on all four)
+//   Turtle      0   0   0    0
+//   Gorilla   +45 +22   0    0
+//   Vespa     +31 +28  +20  -65
+//   scrambler  +3 +18  +68  +28
+// The mechanism is that stretching the last slice of distance over a much longer slice of time
+// leaves the fast middle of the flight — exactly where a piece crosses over the build — covered
+// by fewer, further-apart samples. Sampling the search uniformly in DISTANCE instead of time
+// was tried and recovered part of it on the Gorilla but not on the scrambler, so the shortfall
+// is not only a sampling artefact.
+//
+// The brief for this work put physical correctness above polish in as many words: a simple
+// animation that is physically right beats a cinematic one that still passes through geometry.
+// So the press waits until the search can pay for it, and the mechanism stays here, verified,
+// behind this switch.
+let presnapEnabled = false;
+
+const PRESNAP_DISTANCE_LDU = 20;   // one stud pitch
+const PRESNAP_MIN_FRACTION = 0.08; // a very long flight still gets a readable press
+const PRESNAP_MAX_FRACTION = 0.18; // a very short flight must not become all press
+const PRESNAP_TIME_GAIN = 2.5;     // that last slice of DISTANCE takes 2.5x as long
+const PRESNAP_HANDOFF_RATIO = 1.6; // speed entering the press, over the press average
+
+// THE time -> distance-fraction mapping. Every consumer goes through here: the runtime that
+// poses the part, the collision search that scores candidate paths, and the fidelity probe
+// that checks the two agree.
+//
+// It has one job today — apply the build style's easing — and could just as well be inlined.
+// It is a named function because the alternative has already been a bug in this file: the
+// note on pathCost records that sampling the curve at the eased value directly, rather than
+// through the arc-length mapping the runtime used, walked a different set of points along
+// the very same curve, so the search was checking positions the piece never occupies. One
+// function that both sides call makes that class of drift impossible rather than unlikely.
+function flightProgressOf(e, t, easeFn) {
+  const sPre = e.presnapDistFraction;
+  if (!(sPre > 0)) return easeFn(t);   // rain, a degenerate path, or not yet prepared
+
+  // Two segments joined with matching slope. The first accelerates from rest and hands over
+  // at a known speed; the second decays to rest at the click.
+  //
+  //   A(x; m) = x^2 ((3-m) + (m-2)x)   A(0)=0 A(1)=1 A'(0)=0 A'(1)=m
+  //   B(x; q) = 1 - (1-x)^q            B(0)=0 B(1)=1 B'(0)=q B'(1)=0
+  //
+  // with m chosen so the two slopes agree at the seam: the left slope is (sA/tA)*m and the
+  // right is (sPre/tPre)*q, so m = q*(sPre/tPre)*tA/sA makes them equal. C1 matters — a break
+  // in speed reads as a stutter, and it would show up as a spike in the audit's acceleration
+  // figure rather than as anything visible in a still.
+  //
+  // Worth noting A is a strict generalisation of what was here before: at m = 0 it is exactly
+  // 3x^2 - 2x^3, the smoothstep this replaced.
+  const tPre = e.presnapTimeFraction;
+  const tA = 1 - tPre;
+  const sA = 1 - sPre;
+  if (t <= tA) {
+    const x = t / tA;
+    const m = e.presnapSlopeA;
+    return sA * x * x * ((3 - m) + (m - 2) * x);
+  }
+  const x = (t - tA) / tPre;
+  return sA + sPre * (1 - Math.pow(1 - x, PRESNAP_HANDOFF_RATIO));
+}
+
+// Time at which the piece has covered `target` of its flight DISTANCE — the inverse of
+// flightProgressOf. Bisection rather than algebra because the forward map is piecewise and
+// composes with whichever easing the build style supplies; all of them are monotone, which is
+// all bisection needs. 24 halvings resolve it to about 1e-7 of the flight.
+//
+// This exists so the collision search can space its samples evenly along the PATH instead of
+// evenly along the clock. Those were the same thing while pacing was a plain smoothstep. They
+// stopped being the same thing once the pre-snap press stretched the last stretch of distance
+// over a much longer stretch of time: with samples uniform in time, the fast middle of the
+// flight — which is exactly where a piece crosses over the build — got sampled at coarser and
+// coarser distance intervals, and the search stopped seeing collisions there. Measured, that
+// cost 20-68 extra build-through events per configuration on the larger models.
+function flightTimeForProgress(e, target, easeFn) {
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 24; i++) {
+    const mid = (lo + hi) / 2;
+    if (flightProgressOf(e, mid, easeFn) < target) lo = mid; else hi = mid;
+  }
+  return (lo + hi) / 2;
+}
+
 // Cubic Bezier evaluation, allocation-free — called per part per frame.
 function evaluateFlightPath(out, p0, c1, c2, p3, u) {
   const iu = 1 - u;
@@ -2159,14 +2811,14 @@ function evaluateFlightPath(out, p0, c1, c2, p3, u) {
     .addScaledVector(p3, w3);
 }
 
-// Closest-point-on-AABB-to-sphere-center test — O(1), no allocation.
+// Closest-point-on-AABB-to-sphere-centre test — O(1), no allocation.
 function sphereIntersectsBox3(center, radius, box) {
-  // Same squared-distance-to-box test, written out rather than calling a clamp helper three
-  // times. This is the innermost operation of the whole prepare — millions of calls while
-  // the collision search scores candidate paths — and profiling put 3.5s of an 8.7s prepare
-  // here on the 1057-part Vespa, plus another 1.1s inside the clamp calls themselves.
-  // Accumulating per axis also allows bailing out as soon as the distance already exceeds
-  // the radius, which most non-overlapping pairs do on the first or second axis.
+  // Written out rather than calling a clamp helper three times. This is the innermost
+  // operation of the whole prepare — millions of calls while the collision search scores
+  // candidate paths — and profiling put 3.5s of an 8.7s prepare here on the 1057-part Vespa,
+  // plus another 1.1s inside the clamp calls themselves. Accumulating per axis also allows
+  // bailing out as soon as the distance already exceeds the radius, which most non-overlapping
+  // pairs do on the first or second axis.
   const rr = radius * radius;
   const min = box.min;
   const max = box.max;
@@ -2184,6 +2836,105 @@ function sphereIntersectsBox3(center, radius, box) {
   else if (v > max.z) { const g = v - max.z; d += g * g; }
   return d < rr;
 }
+
+// --- The moving part's own volume ----------------------------------------------------
+// The piece in flight used to be represented by a SPHERE of its bounding box's half
+// diagonal. For anything compact that is roughly fine; for a Technic axle it is about five
+// times the axle's own radius, so the search saw a fat ball where a thin rod was and could
+// neither fit it through a gap it does fit through, nor tell that it was passing through
+// something sideways. It is also unable to represent shape at all, which is the deeper
+// problem: no amount of radius tuning makes a sphere a 1x8 plate.
+//
+// Replaced by the part's real box, oriented as the part is actually oriented at that moment.
+// World half-extents of a rotated box come from the absolute-value matrix — hx = |m00|hx0 +
+// |m01|hy0 + |m02|hz0 — which is nine multiplies and no corner loop.
+const rotatedProxyMatrix = new THREE.Matrix3();
+const proxyMatrix4 = new THREE.Matrix4();
+const proxyQuat = new THREE.Quaternion();
+const proxySpinQuat = new THREE.Quaternion();
+const proxyCentreOffset = new THREE.Vector3();
+function rotatedBoxExtents(quat, halfSize, outHalf) {
+  rotatedProxyMatrix.setFromMatrix4(proxyMatrix4.makeRotationFromQuaternion(quat));
+  const m = rotatedProxyMatrix.elements;   // column-major
+  outHalf.set(
+    Math.abs(m[0]) * halfSize.x + Math.abs(m[3]) * halfSize.y + Math.abs(m[6]) * halfSize.z,
+    Math.abs(m[1]) * halfSize.x + Math.abs(m[4]) * halfSize.y + Math.abs(m[7]) * halfSize.z,
+    Math.abs(m[2]) * halfSize.x + Math.abs(m[5]) * halfSize.y + Math.abs(m[8]) * halfSize.z
+  );
+  return outHalf;
+}
+
+// Orientation is a function of eased progress ONLY — never of the path's shape — so the
+// proxy can be built once per entry and reused across every candidate path the search tries.
+// For the common case it is not even a function of progress: the grid, circle and neat
+// layouts all scatter parts at their REST orientation, so fromQuat equals toQuat and the
+// part simply translates. Only the random layout and the spin flight style rotate.
+function buildMovingProxy(e, { spinEnabled }) {
+  const localBox = e.localBox;
+  if (!localBox || localBox.isEmpty()) { e.proxyHalf = null; return; }
+  if (!e.proxyHalf) {
+    e.proxyHalf = new THREE.Vector3();
+    e.proxyOffset = new THREE.Vector3();
+  }
+  e.proxyRotates = spinEnabled || !e.fromQuat.equals(e.toQuat);
+  // Clearance is added to the LOCAL half-size, before rotation, so it stays a uniform skin
+  // around the part rather than growing on whichever axis happens to face the world axes.
+  e.proxyHalfSize = localBox.getSize(new THREE.Vector3()).multiplyScalar(0.5)
+    .addScalar(collisionClearanceLdu);
+  e.proxyLocalCentre = localBox.getCenter(new THREE.Vector3());
+  if (!e.proxyRotates) {
+    // Constant for the whole flight: compute once and never touch it again.
+    proxyQuat.copy(e.parentWorldQuat).multiply(e.toQuat);
+    rotatedBoxExtents(proxyQuat, e.proxyHalfSize, e.proxyHalf);
+    e.proxyOffset.copy(e.proxyLocalCentre).applyQuaternion(proxyQuat);
+  }
+}
+
+// Half-extents and centre offset of the moving part at eased progress `eased`. A no-op lookup
+// unless the part actually rotates.
+function proxyAt(e, eased, outHalf, outOffset) {
+  if (!e.proxyRotates) {
+    outHalf.copy(e.proxyHalf);
+    outOffset.copy(e.proxyOffset);
+    return;
+  }
+  // Same schedule the runtime uses, including the early completion — otherwise the shape the
+  // search tests stops matching the shape that flies.
+  proxyQuat.copy(e.fromQuat).slerp(e.toQuat, rotationProgress(eased));
+  if (e.proxySpinEnabled && eased < ROTATION_COMPLETE_AT) {
+    proxySpinQuat.setFromAxisAngle(spinAxisFor(e), spinAngleAt(eased));
+    proxyQuat.multiply(proxySpinQuat);
+  }
+  proxyQuat.premultiply(e.parentWorldQuat);
+  rotatedBoxExtents(proxyQuat, e.proxyHalfSize, outHalf);
+  outOffset.copy(e.proxyLocalCentre).applyQuaternion(proxyQuat);
+}
+
+// Box-vs-box, early-out per axis. Cheaper than the sphere test it replaces: six subtract-and
+// compares against that test's three branch pairs, three squares and three accumulates.
+// Whichever shape is in force. The box half-extents are computed either way — the floor test
+// wants them, and a plane is exactly where a box is the right description — so this only
+// chooses how the part is compared against another PART.
+function proxyOverlaps(e, centre, half, box) {
+  if (collisionProxyShape === 'sphere') {
+    return sphereIntersectsBox3(centre, e.restRadius, box);
+  }
+  return boxOverlapsProxy(centre.x, centre.y, centre.z, half.x, half.y, half.z, box);
+}
+
+function boxOverlapsProxy(cx, cy, cz, hx, hy, hz, box) {
+  if (cx + hx < box.min.x || cx - hx > box.max.x) return false;
+  if (cy + hy < box.min.y || cy - hy > box.max.y) return false;
+  if (cz + hz < box.min.z || cz - hz > box.max.z) return false;
+  return true;
+}
+
+// How far below the ground plane the piece may dip before it counts as going through the
+// floor. Reuses the 2 LDU band this file already established between real contact and a real
+// gap. Until now pathCost had no ground term at all: the approach-axis sweep penalises floor
+// penetration when choosing a side, but nothing checked the flight itself, so "never through
+// the floor" was simply unenforced for the path.
+const FLOOR_TOLERANCE_LDU = 2;
 
 // One-time prepare-time cost, not per-frame. Deliberately left UNIFORM over the flight:
 // packing extra samples into the final approach (where failures cluster) was tried and
@@ -2207,6 +2958,83 @@ const PILE_CLEARANCE_IGNORE_UNTIL = 0.18;
 // Step size on its own barely matters; the ceiling is the knob. 2.0x is the middle: it
 // roughly halves the jerkiness and leaves no piece pinned at the ceiling, for a moderate
 // rise in clipping. Move it up for fewer pass-throughs, down for smoother motion.
+// A piece is only reported when its best route is BADLY compromised, not merely non-zero.
+//
+// The search's own cost is a deliberately conservative number: obstacles are axis-aligned
+// boxes around whole parts, and the moving piece is a sphere wider than itself, so a cost of
+// one or two is the normal condition of a piece threading between its neighbours rather than
+// evidence of anything wrong. Reporting every non-zero cost flagged 95 of 95 pieces on Iron
+// Man and 94 of 94 on the Gorilla — true to the letter and useless, since a panel note that
+// fires on every model tells nobody anything.
+//
+// A quarter of the sampled path is the line between grazing and ploughing through.
+const CONFLICT_MIN_HITS = Math.ceil(COLLISION_SAMPLE_COUNT * 0.25);
+
+// Why a piece could not be given a clear path.
+//
+// The search already fell back to the least-bad candidate when nothing was clear — that part
+// is deliberate and unchanged, because the alternative is leaving the piece out and finishing
+// with a model that is missing geometry. What it did NOT do was say so. A model whose pieces
+// cannot all be brought in cleanly is a fact worth surfacing rather than one to animate over
+// quietly, in the same spirit as the unattached-placement count this sits beside.
+const ASSEMBLY_CONFLICT = {
+  // The piece's own resting volume already overlaps something that landed before it. No path
+  // exists and no reordering produces one, so this is worth separating from the rest: it is
+  // the model's geometry, not the search's choice of route.
+  ENCLOSED: 'enclosed',
+  // A route exists in principle but everything already built is in the way.
+  BLOCKED_BY_PLACED: 'blocked-by-placed',
+  // Blocked by pieces still lying in the parts pile rather than by the build.
+  BLOCKED_BY_PILE: 'blocked-by-pile',
+};
+
+let lastAssemblyConflicts = [];
+
+// Levels of binary subdivision inside a segment whose swept envelope reached an obstacle.
+// 0 disables the between-samples check entirely, which is how its effect was isolated:
+// with it off, real clipping was WORSE (Iron Man grid 127 vs 101, neat 174 vs 157), because
+// finding the crossings between samples is what makes the search work harder for those paths.
+const SWEEP_REFINE_DEPTH = 3;
+
+// Clearance added to the moving part's box on every side, in LDU.
+//
+// This exists because of what happened when the half-diagonal SPHERE was replaced by the
+// part's real box. The box is unambiguously the more accurate description — a sphere cannot
+// represent a 1x8 plate at all — and yet swapping it in made measured clipping much worse:
+// Iron Man grid 42 -> 127 build-through events, neat 4 -> 174. The sphere had been acting as
+// a large, silent, and highly anisotropic safety margin (for a 2x4 brick its radius exceeds
+// the box's own half-extent by 3 LDU along the length and 32 across it), and the search had
+// been tuned in its presence. Take the margin away and the search cheerfully accepts paths
+// that graze.
+//
+// So the margin stays, but as a named quantity rather than a side effect of the wrong shape:
+// uniform, shape-aware (a thin axle gets a thin box plus clearance, not a fat ball), and a
+// single number to sweep. Swept below; see the recorded table.
+let collisionClearanceLdu = 8;
+
+// Which shape stands in for the moving part when scoring a candidate path.
+//
+// 'box' is the accurate one — the part's real bounding box at its real orientation — and it is
+// NOT the default, on measurement. Swapping the old half-diagonal sphere for it made clipping
+// markedly worse and stayed worse through every attempt to rescue it:
+//   Iron Man, build-through events, baseline 42 grid / 20 circle / 4 neat / 146 random
+//     box, no clearance          76 /  40 / 107 / 255
+//     box + 8 LDU clearance     100 /  91 /  90 / 205
+//     box + 16 LDU clearance     79 /  65 /  33 / 158
+//     box + 24 LDU clearance     76 / 104 /  46 / 184
+//     box + 8 + corridor phase  124 / 114 / 139 / 416
+// The explanation is that the sphere's error was not neutral: a radius equal to the box's half
+// DIAGONAL exceeds the part on every axis and grossly so across a long one (32 LDU for a 2x4
+// brick), and the escalation ladder above was tuned in its presence. That much conservatism
+// pushes the search into lifting pieces clear and lowering them almost vertically, which is
+// inherently safe. Give it an accurate proxy and it finds cheaper, flatter paths that are clear
+// at the sampled instants and clip between them.
+//
+// Which is to say the accurate proxy is not wrong — the LADDER is what would have to be
+// re-tuned around it, and those constants each carry their own measured table. That is a
+// separate exercise, so the accurate shape is kept available and switched off.
+const COLLISION_PROXY_SHAPES = ['sphere', 'box'];
+let collisionProxyShape = 'sphere';
 const COLLISION_MAX_ITERATIONS = 5;
 const COLLISION_ARC_BUMP_FACTOR = 0.12;
 
@@ -2229,10 +3057,25 @@ const COLLISION_ARC_BUMP_FACTOR = 0.12;
 // residual clipping it was meant to cover, especially once the real fixes (bottom-up
 // support ordering, a correctly-sized scatter clear zone, and now approaching along the
 // actual connection axis) already eliminated most of what it was compensating for.
-function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc }) {
+function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc, flightStyle, groundY, presnapScale }) {
   if (!useArc) return;
   const sampleWorldPos = new THREE.Vector3();
+  const sampleHalf = new THREE.Vector3();
+  const envA = new THREE.Vector3();
+  const envB = new THREE.Vector3();
+  const envHalfA = new THREE.Vector3();
+  const envHalfB = new THREE.Vector3();
+  const midPos = new THREE.Vector3();
+  const midHalf = new THREE.Vector3();
   const dryRunOrder = [...entries].sort((a, b) => a.delay - b.delay);
+
+  // Built before the candidate search, once per entry: the orientation schedule depends only
+  // on progress, so no candidate path can invalidate it.
+  const spinEnabled = flightStyle === 'spin';
+  entries.forEach((e) => {
+    e.proxySpinEnabled = spinEnabled;
+    buildMovingProxy(e, { spinEnabled });
+  });
   const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
 
   // Cost, not just a yes/no: when no candidate path is completely clear, the search has to
@@ -2241,25 +3084,49 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   // beat the best one found so far — the exact count only matters while it is still lower.
   // The chosen candidate is unaffected: a candidate abandoned this way was already not
   // better. Profiling put 5.1s of a 28s prepare in here on the 1057-part Vespa.
+  // One sampled position of the moving part: where the centre of its volume is, and how far
+  // that volume reaches on each axis. Shared by the per-sample test and by the sub-sampling
+  // that closes the gaps between samples, so both look at the same geometry.
+  function proxySample(e, eased, outCentre, outHalf) {
+    evaluateFlightPath(
+      outCentre, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldOrigin,
+      arcProgressToParam(e, eased)
+    );
+    proxyAt(e, eased, outHalf, proxyCentreOffset);
+    outCentre.add(proxyCentreOffset);
+    // localUp is world +Y expressed in parent space, so in world space the bob is vertical.
+    outCentre.y += flightBobOffset(e, eased, flightStyle, arcHeightBase);
+    return eased;
+  }
+
+
   function pathCost(e, abortAtOrAbove) {
     const duration = partDurationOf(e);
     const limit = abortAtOrAbove === undefined ? Infinity : abortAtOrAbove;
     let hits = 0;
     let firstEasedT = null;
+    if (!e.proxyHalf) return { hits: 0, firstEasedT: null };
     for (let s = 0; s < COLLISION_SAMPLE_COUNT; s++) {
       if (hits >= limit) break;
-      const t = s / (COLLISION_SAMPLE_COUNT - 1);
-      const eased = easeFn(t);
+      // Uniform in DISTANCE, not in time: this is a geometric test, and it should look at
+      // evenly spaced points along the path whatever pacing is laid over it.
+      const eased = s / (COLLISION_SAMPLE_COUNT - 1);
+      const t = flightTimeForProgress(e, eased, easeFn);
       // Through the SAME arc-length mapping the runtime uses. Sampling the curve at the
       // eased value directly — as this did before pacing was evened out — walks a
       // different set of points along the very same curve, so the search was checking
       // positions the piece never actually occupies while missing ones it does. Any
       // collision result from a path the runtime does not follow is worthless.
-      evaluateFlightPath(
-        sampleWorldPos, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldPos,
-        arcProgressToParam(e, eased)
-      );
+      proxySample(e, eased, sampleWorldPos, sampleHalf);
       const absTime = e.delay + t * duration;
+
+      // The floor. Checked here rather than only when choosing an approach side, because a
+      // corridor that clears the ground at the stand-off can still dip through it mid-arc.
+      if (sampleWorldPos.y - sampleHalf.y < groundY - FLOOR_TOLERANCE_LDU) {
+        hits++;
+        if (firstEasedT === null) firstEasedT = eased;
+        if (hits >= limit) break;
+      }
       for (const c of e.nearby) {
         // Three states, and two of them are solid obstacles at DIFFERENT places: a
         // neighbour that has already landed occupies its rest box, one that has not
@@ -2284,13 +3151,72 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
           ? (c.scatterBoxUsable ? c.scatterWorldBox : null)
           : (absTime >= c.landTimeAbs ? (c.restBoxUsable ? c.restWorldBox : null) : null);
         if (!obstacle) continue;
-        if (sphereIntersectsBox3(sampleWorldPos, e.restRadius, obstacle)) {
+        if (proxyOverlaps(e, sampleWorldPos, sampleHalf, obstacle)) {
+          hits++;
+          if (firstEasedT === null) firstEasedT = eased;
+          continue;
+        }
+        // Nothing at this sample, but the piece may still have crossed the obstacle BETWEEN
+        // this sample and the last: 24 positions along a flight hundreds of LDU long leave
+        // gaps a brick fits through. Only entered when the segment's swept envelope — the
+        // union of the two end boxes, which strictly contains the true swept volume — reaches
+        // the obstacle, so the common case costs one extra box test and nothing else.
+        //
+        // The envelope is used to DECIDE WHETHER TO LOOK, not to count a hit: it is loose
+        // when a segment is long, and counting it directly would report collisions for gaps
+        // the piece passes cleanly through. Actual positions inside the segment are what get
+        // tested.
+        if (s === 0 || SWEEP_REFINE_DEPTH <= 0) continue;
+        const prevEased = (s - 1) / (COLLISION_SAMPLE_COUNT - 1);
+        if (!segmentEnvelopeReaches(e, prevEased, eased, obstacle)) continue;
+        if (segmentCrosses(e, prevEased, eased, obstacle, SWEEP_REFINE_DEPTH)) {
           hits++;
           if (firstEasedT === null) firstEasedT = eased;
         }
       }
     }
     return { hits, firstEasedT };
+  }
+
+  // Does the union of the two end boxes of this segment come near the obstacle at all?
+  //
+  // The envelope has to be built from the SAME extent the per-position test uses, or the gate
+  // rejects segments the test would have flagged. That was live for a while: the envelope used
+  // the part's box half-extents while the test used a sphere of the box's half DIAGONAL, which
+  // is much larger, so the between-samples check was gated out of exactly the cases it exists
+  // for. It only became visible once the pre-snap profile widened the mid-flight gaps between
+  // samples and the tunnelling it was supposed to catch started happening.
+  function gateHalf(e, half, out) {
+    if (collisionProxyShape === 'sphere') return out.set(e.restRadius, e.restRadius, e.restRadius);
+    return out.copy(half);
+  }
+
+  function segmentEnvelopeReaches(e, sA, sB, obstacle) {
+    proxySample(e, sA, envA, envHalfA);
+    gateHalf(e, envHalfA, envHalfA);
+    proxySample(e, sB, envB, envHalfB);
+    gateHalf(e, envHalfB, envHalfB);
+    const minX = Math.min(envA.x - envHalfA.x, envB.x - envHalfB.x);
+    const maxX = Math.max(envA.x + envHalfA.x, envB.x + envHalfB.x);
+    if (maxX < obstacle.min.x || minX > obstacle.max.x) return false;
+    const minY = Math.min(envA.y - envHalfA.y, envB.y - envHalfB.y);
+    const maxY = Math.max(envA.y + envHalfA.y, envB.y + envHalfB.y);
+    if (maxY < obstacle.min.y || minY > obstacle.max.y) return false;
+    const minZ = Math.min(envA.z - envHalfA.z, envB.z - envHalfB.z);
+    const maxZ = Math.max(envA.z + envHalfA.z, envB.z + envHalfB.z);
+    return !(maxZ < obstacle.min.z || minZ > obstacle.max.z);
+  }
+
+  // Binary subdivision of one segment, testing real positions. Depth 3 gives up to 8
+  // sub-positions, i.e. an effective 184 along the flight, but only inside segments whose
+  // envelope already reached the obstacle.
+  function segmentCrosses(e, sA, sB, obstacle, depth) {
+    if (depth <= 0) return false;
+    const mid = (sA + sB) / 2;
+    proxySample(e, mid, midPos, midHalf);
+    if (proxyOverlaps(e, midPos, midHalf, obstacle)) return true;
+    return segmentCrosses(e, sA, mid, obstacle, depth - 1)
+      || segmentCrosses(e, mid, sB, obstacle, depth - 1);
   }
 
   // Raising the lift is the strongest lever but it moves only the FIRST control point, so
@@ -2351,26 +3277,72 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       // Rebuilt per candidate: the mapping depends on the curve's shape, and each
       // candidate reshapes it. Without this the search would score every candidate through
       // whichever shape happened to be measured last.
-      buildArcLengthTable(e);
+      buildArcLengthTable(e, presnapScale);
     };
 
     let best = null;
+    e.firstCandidateCost = Infinity;
     for (const cfg of candidates) {
       apply(cfg);
+      // Unabridged for the first candidate: it is the baseline the "did escalating help at
+      // all" test compares against, and an aborted count is not comparable.
       const cost = pathCost(e, best === null ? undefined : best.cost).hits;
-      if (cost === 0) { prevLift = cfg.lift; return; } // clear — keep it and stop
+      if (e.firstCandidateCost === Infinity) e.firstCandidateCost = cost;
+      if (cost === 0) { e.conflict = null; prevLift = cfg.lift; return; } // clear — keep it
       if (best === null || cost < best.cost) best = { cfg, cost };
     }
     apply(best.cfg);
     prevLift = best.cfg.lift;
+
+    // Nothing was clear. Keep the least-bad route, as before, but record what beat it —
+    // and only when what remains is substantial.
+    e.conflict = best.cost >= CONFLICT_MIN_HITS ? describeConflict(e, best) : null;
   });
+
+  lastAssemblyConflicts = entries
+    .filter((e) => e.conflict)
+    .map((e) => ({ part: e.part.name || e.part.uuid, ...e.conflict }));
+
+  // Which already-solid neighbours the chosen route still runs through, and whether any route
+  // could have helped.
+  function describeConflict(e, best) {
+    // "Enclosed" is judged by whether the SEARCH could move the number, not by comparing rest
+    // boxes. Box overlap looked like the obvious test and is worthless here: a brick pressed
+    // onto the studs below it overlaps them by the full 4 LDU height of a stud, so on that
+    // test essentially every stacked piece in every model is enclosed. Whereas if lifting the
+    // piece higher and bringing it in from three different sides all score the same, the
+    // obstruction is at the destination rather than on the way to it, and no reordering or
+    // rerouting is going to help.
+    const enclosed = best.cost >= e.firstCandidateCost;
+
+    const blockers = [];
+    let piledBlockers = 0;
+    for (const c of e.nearby) {
+      if (c.delay > e.delay) { piledBlockers++; continue; }
+      if (blockers.length < 6) blockers.push(c.part.name || c.part.uuid);
+    }
+    return {
+      reason: enclosed
+        ? ASSEMBLY_CONFLICT.ENCLOSED
+        : (blockers.length ? ASSEMBLY_CONFLICT.BLOCKED_BY_PLACED : ASSEMBLY_CONFLICT.BLOCKED_BY_PILE),
+      residualHits: best.cost,
+      sampleCount: COLLISION_SAMPLE_COUNT,
+      axis: best.cfg.axis,
+      liftHeight: +best.cfg.lift.toFixed(1),
+      standoff: +best.cfg.standoff.toFixed(1),
+      blockers,
+      piledBlockers,
+    };
+  }
 }
 
 // Even out the pace along each finished path. Deliberately a separate pass AFTER the
 // search: the search reshapes the curve many times per piece, and the table only needs to
 // describe the shape that was actually kept.
-function buildArcLengthTables(entries) {
-  entries.forEach(buildArcLengthTable);
+function buildArcLengthTables(entries, presnapScale) {
+  // NOT entries.forEach(buildArcLengthTable): forEach passes the array INDEX as the second
+  // argument, which would silently become the pre-snap scale.
+  entries.forEach((e) => buildArcLengthTable(e, presnapScale));
 }
 
 function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
@@ -2449,6 +3421,10 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // spot (see the arc hump added in stepSimulation), clearing it in world "up",
   // whatever local axis that maps to under this model's own root rotation.
   const useArc = layoutKey !== 'rain';
+  // Rain is a straight vertical drop, and the whole point of it (see EASING_FNS) is that a
+  // falling object does NOT decelerate into place. Zero routes it back through the build
+  // style's own easing, byte-identical to before.
+  const presnapScale = (presnapEnabled && useArc) ? 1 : 0;
   const arcHeight = Math.max(footprintSize.y * 0.7, modelMaxDim * 0.2);
 
   const minAllowedY = ground.position.y + modelMaxDim * 0.01;
@@ -2535,6 +3511,31 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       durationScale,
       restWorldBox,
       restWorldPos,
+      // The part's rest-pose ORIGIN in world space, as distinct from restWorldPos above,
+      // which is the centre of its box. Both are needed and conflating them was a real
+      // defect: the world-space flight path was being built from restWorldFromPos (an
+      // ORIGIN, since the scatter layout positions origins) but aimed at restWorldPos (a
+      // CENTRE). For any part whose origin sits off-centre — and LDraw parts routinely
+      // pivot at bottom-of-studs, as the comment above says — the curve the collision
+      // search sampled was the true curve plus a fraction of that offset, ramping from 0 to
+      // full across the flight. It sampled the origin's path early and the centre's path
+      // late, so it was scoring positions the piece never occupies while missing ones it
+      // does. Endpoints must both be origins; restWorldPos stays the anchor for the
+      // neighbour query, which only needs a representative point.
+      restWorldOrigin: getRestWorldPosition(part, new THREE.Vector3()),
+      // The part's own box in its own frame, plus the parent rotation needed to put it into
+      // world space. Together these let the collision search test the part's real volume at
+      // whatever orientation it holds, instead of a sphere around it.
+      localBox: getLocalBoundingBox(part).clone(),
+      parentWorldQuat: parentWorldQuat.clone(),
+      // Constant offset from the part's origin to the centre of its volume, at rest
+      // orientation. The PATH is the origin's, because that is what the scatter layout and
+      // the rest pose both position; the collision PROXY belongs at the centre, because
+      // that is where the volume is. Keeping them as a path plus a fixed offset is what
+      // lets both be true at once, instead of the old blend that was neither.
+      boxOffsetWorld: restWorldBox.isEmpty()
+        ? new THREE.Vector3()
+        : restWorldBox.getCenter(new THREE.Vector3()).sub(getRestWorldPosition(part, new THREE.Vector3())),
       restRadius,
       // Scattered starting position in WORLD space, already adjusted for the
       // minAllowedY floor clamp above — the world-space counterpart of fromPos, needed
@@ -2570,6 +3571,16 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // quite enough even there).
   const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
   const { supports: supportGraph, contacts: contactGraph } = computeConnectionGraphs(targetParts, medianDim);
+  // Real joins, folded in on top of the box-derived graphs. Union by default, so this can
+  // only add constraints — see mergeMatingIntoGraphs for why that matters here.
+  const { matings, stats: matingStats } = connectorGraphMode === 'aabb'
+    ? { matings: null, stats: null }
+    : computeMatingGraph(targetParts);
+  // Note the graph is computed for every mode except 'aabb' — 'axis' needs it too, for the
+  // axes alone.
+  const merge = mergeMatingIntoGraphs(targetParts, supportGraph, contactGraph, matings, connectorGraphMode);
+  lastMatingStats = matingStats ? { ...matingStats, mode: connectorGraphMode, added: merge.added, replaced: merge.replaced } : null;
+  connectionAxisByPair = merge.axisByPair;
   // "On the ground" has to be a tolerance, not equality: the scatter floor clamp and the
   // model's own base sit a fraction of a part above the ground plane by design.
   const groundContactTol = Math.max(medianDim * 0.5, modelMaxDim * 0.01);
@@ -2585,9 +3596,33 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     targetParts, supportGraph, contactGraph, isGrounded, tierCompare
   );
   lastUnattachedPlacements = unattachedPlacements;
+  lastAssemblyConflicts = [];
   buildOrder.forEach((part, i) => {
     entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
   });
+
+  // The axis this piece is actually joined along, taken from its mating with whichever
+  // neighbour is placed EARLIEST. That is the join it has to be seated onto: by the time this
+  // piece flies, that neighbour is already there, so its axis is the direction the piece must
+  // come in from. A later-placed neighbour's axis would describe a join that does not exist
+  // yet at this moment in the build.
+  const slotOf = new Map(buildOrder.map((part, i) => [part, i]));
+  let axisFromMating = 0;
+  explodeParts.forEach((e) => {
+    e.connectionAxis = null;
+    const edges = connectionAxisByPair.get(e.part);
+    if (!edges || !edges.size) return;
+    const own = slotOf.get(e.part);
+    let bestSlot = Infinity;
+    let bestAxis = null;
+    edges.forEach((axis, other) => {
+      const slot = slotOf.get(other);
+      if (slot === undefined || slot >= own) return;   // not yet placed when this piece flies
+      if (slot < bestSlot) { bestSlot = slot; bestAxis = axis; }
+    });
+    if (bestAxis) { e.connectionAxis = bestAxis; axisFromMating++; }
+  });
+  lastConnectionAxisCount = axisFromMating;
 
   // Collision-aware movement: precomputed once here (not reactively per frame) so any
   // correction is a value already fixed and eased in continuously — see
@@ -2603,7 +3638,8 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     e.landTimeAbs = e.delay + perPartDuration * (e.durationScale || 1);
   });
 
-  computeAssemblyNeighbors(explodeParts, partMaxDims, medianDim);
+  rodAxisDisagreements = [];
+  computeAssemblyNeighbors(explodeParts, partMaxDims, medianDim, arcHeight);
   computeApproachDirections(explodeParts, {
     perPartDuration,
     groundY: ground.position.y,
@@ -2617,8 +3653,13 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     perPartDuration,
     easeFn: EASING_FNS[(activePreset && activePreset.easing) || 'smoothstep'] || easeAssembly,
     useArc,
+    // Known at prepare time — flightStyleEl re-prepares on change — so the search can
+    // account for the in-flight offset this style adds rather than ignoring it.
+    flightStyle: flightStyleEl.value,
+    groundY: ground.position.y,
+    presnapScale,
   });
-  buildArcLengthTables(explodeParts);
+  buildArcLengthTables(explodeParts, presnapScale);
 
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
@@ -3280,6 +4321,21 @@ function commitPendingImport() {
   renderer.shadowMap.needsUpdate = true;
   prepareAssembly(group);
   setStatus('Model dimuat. Tekan "Mulai rakit" untuk merakit.', 'ready');
+
+  // Connector profiles are disk/network work, so the model has to be usable before they
+  // arrive: the prepare above is the existing box-based behaviour, and nothing regresses if
+  // this never resolves at all. When it does, re-prepare so the ordering upgrades in place.
+  // Re-preparing is already a well-exercised, idempotent path — the layout dropdown does it
+  // on every change.
+  connectorWarmPromise = warmConnectorProfiles(collectParts(group))
+    .then((load) => {
+      // Bail if the user has moved on, and never yank the timeline out from under a run in
+      // progress.
+      if (model !== group || assemblyPhase === 'playing') return load;
+      prepareAssembly(group, currentAssemblyScope, { reframeCamera: false });
+      return load;
+    })
+    .catch(() => null);
   if (text) persistLastModel(text, fileLabel, recordingBaseName);
 }
 
@@ -4115,6 +5171,17 @@ resetViewBtn.addEventListener('click', () => {
 // (see orderByConnectedGrowth) — those are the pieces that will look like they land in
 // mid-air, and staying quiet about it is how that reads as an animation bug rather than
 // as geometry we could not resolve.
+// The unattached count is surfaced here and the residual-collision count deliberately is NOT.
+//
+// The two look like the same kind of fact and are not. "This piece landed touching nothing"
+// is decided against real geometry and comes out in single digits, so a reader can act on it.
+// "This piece has no clear path" is decided by the collision search, whose cost is a
+// deliberately conservative proxy — obstacles are boxes around whole parts, the moving piece
+// is a sphere wider than itself — and a substantial residual is simply the normal condition of
+// a piece threading between its neighbours. Measured, it flags 74 of 95 pieces on Iron Man and
+// 55 of 94 on the Gorilla, against roughly 50 real triangle-level events across the whole
+// build. A note that fires on most of the model on every model is noise wearing the costume of
+// a diagnostic, so it stays in __debugConflicts where its caveats can travel with it.
 function prepareReadyStatus() {
   if (lastUnattachedPlacements > 0) {
     return `Siap dirakit — catatan: ${lastUnattachedPlacements} bagian tidak ditemukan koneksinya, jadi akan terlihat melayang saat dipasang.`;
@@ -4685,7 +5752,98 @@ getPersistableControls().forEach((el) => {
 });
 
 layoutCanvasFrame();
-restoreLastModel();
+
+// --- Audit autopilot -----------------------------------------------------------------
+// `?audit=1&path=...&layout=grid&style=smooth&flight=straight&seed=1` loads one model,
+// prepares it, runs __debugAudit and parks the result on window for an external driver.
+// It takes an explicit `path` rather than a model name because loadBuiltinModel only
+// resolves names under models/, while the benchmark models live in samples/, which has no
+// manifest.
+async function runAuditMode(params) {
+  const path = params.get('path');
+  if (!path) { window.__auditError = 'missing path'; document.title = 'AUDIT-FAILED'; return; }
+  try {
+    const seed = params.get('seed');
+    if (seed !== null) { window.__auditSeed = Number(seed); setScatterSeed(Number(seed)); }
+    // Assigning a value a <select> has no option for silently leaves it as the empty
+    // string, and every reader then falls through to its default — so a typo in the query
+    // string produced a run that looked fine and measured something else.
+    const setSelect = (el, value, label) => {
+      if (!value) return;
+      const known = [...el.options].some((o) => o.value === value);
+      if (!known) throw new Error(`unknown ${label} "${value}"; options: ${[...el.options].map((o) => o.value).join(',')}`);
+      el.value = value;
+    };
+    // Graph mode is not a UI control, so it is validated the same way rather than assigned
+    // blindly: a typo here would silently measure the default mode under another name.
+    if (params.get('presnap')) presnapEnabled = params.get('presnap') === '1';
+    const axisMode = params.get('axisMode');
+    if (axisMode) {
+      if (CONNECTION_AXIS_MODES.indexOf(axisMode) === -1) throw new Error(`unknown axisMode "${axisMode}"`);
+      connectionAxisMode = axisMode;
+    }
+    const proxy = params.get('proxy');
+    if (proxy) {
+      if (COLLISION_PROXY_SHAPES.indexOf(proxy) === -1) throw new Error(`unknown proxy "${proxy}"`);
+      collisionProxyShape = proxy;
+    }
+    const clearance = params.get('clearance');
+    if (clearance !== null) {
+      const value = Number(clearance);
+      if (!Number.isFinite(value) || value < 0) throw new Error(`bad clearance "${clearance}"`);
+      collisionClearanceLdu = value;
+    }
+    const graph = params.get('graph');
+    if (graph) {
+      if (CONNECTOR_GRAPH_MODES.indexOf(graph) === -1) {
+        throw new Error(`unknown graph mode "${graph}"; expected ${CONNECTOR_GRAPH_MODES.join(',')}`);
+      }
+      connectorGraphMode = graph;
+    }
+    setSelect(scatterLayoutEl, params.get('layout'), 'layout');
+    setSelect(buildStyleEl, params.get('style'), 'style');
+    setSelect(flightStyleEl, params.get('flight'), 'flight');
+    [buildStyleEl, scatterLayoutEl, flightStyleEl].forEach((el) => el.dispatchEvent(new Event('change', { bubbles: true })));
+
+    const res = await fetch(path);
+    if (!res.ok) throw new Error(`fetch ${path}: ${res.status}`);
+    const text = await res.text();
+    loadLDrawText(text, path.split('/').pop(), path.split('/').pop(), { skipPreview: true });
+
+    // loadLDrawText finishes inside the loader's callback, which then prepares the
+    // assembly; poll for that rather than threading a promise through every caller.
+    const deadline = performance.now() + 180000;
+    while (performance.now() < deadline) {
+      if (explodeParts.length && (assemblyPhase === 'ready' || assemblyPhase === 'done')) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    if (!explodeParts.length) throw new Error('model never prepared');
+
+    // Wait for the connector profiles and the re-prepare they trigger. Auditing before they
+    // land measures the box-only ordering no matter which graph mode was asked for.
+    if (connectorWarmPromise) await connectorWarmPromise;
+    if (!explodeParts.length) throw new Error('model lost during connector warm-up');
+    // Escape hatch for debugging the harness itself: stop after the model is prepared so
+    // __debugAudit can be driven by hand, one phase at a time.
+    if (params.get('prepareOnly')) { document.title = 'AUDIT-PREPARED'; return; }
+
+    window.__auditResult = await window.__debugAudit({
+      partLimit: params.get('partLimit') ? Number(params.get('partLimit')) : 120,
+      label: `${path}|${scatterLayoutEl.value}|${buildStyleEl.value}|${flightStyleEl.value}`,
+    });
+    document.title = 'AUDIT-DONE';
+  } catch (err) {
+    window.__auditError = String((err && err.stack) || err);
+    document.title = 'AUDIT-FAILED';
+  }
+}
+
+const auditParams = new URLSearchParams(location.search);
+if (auditParams.get('audit')) {
+  runAuditMode(auditParams);
+} else {
+  restoreLastModel();
+}
 
 // --- TEMP TEST HOOK (read-only introspection for automated verification; no behavior change) ---
 window.__debug = {
@@ -4801,22 +5959,69 @@ function stepReveal(dt) {
 // overshoots its correct final orientation) — reads as a nice floaty spin instead of
 // a flat straight-line glide, without needing every scatter layout to itself assign
 // a random starting rotation just to get some motion.
-const SPIN_TRANSIT_TURNS = 1.5;
+const SPIN_TRANSIT_TURNS = 1.0;
 // "Melayang" flight style: how many up/down bob cycles a part completes over its own
 // flight — enough to read as a gentle hover/drift, not so many it looks jittery.
 const FLOAT_BOB_CYCLES = 2.5;
 // Fraction of the flight (in eased-progress terms) over which the spin decays to zero —
 // finishing well before t=1 so the part is already correctly oriented for its final
 // approach near neighboring parts, not still visibly tumbling through them.
-const SPIN_TRANSIT_END = 0.6;
+// Orientation is complete by this fraction of the DISTANCE, so the entire final run-in — and
+// all of the pre-snap press — happens at the part's exact final orientation. A part must never
+// be turning while it is already among its neighbours. This generalises what SPIN_TRANSIT_END
+// was already doing for the tumble overlay to the base slerp, which that comment assumed was
+// safe and which was in fact rotating right through the landing.
+//
+// Driven by DISTANCE rather than time, deliberately: "do not rotate near the target" is a
+// claim about where the part is, and 0.55 of the way along the path is a definite place while
+// 0.55 of the way through the clock is not. It also composes with the pre-snap profile for
+// free — both maps are C1, so the angular rate stays C1 in time and nothing stutters.
+const ROTATION_COMPLETE_AT = 0.55;
+function rotationProgress(s) {
+  if (s >= ROTATION_COMPLETE_AT) return 1;
+  const x = s / ROTATION_COMPLETE_AT;
+  return x * x * (3 - 2 * x);
+}
 const spinTransitQuat = new THREE.Quaternion();
 
-const BOUNCE_DURATION = 0.18; // seconds; kept short + low-amplitude so it reads as a
-const BOUNCE_AMPLITUDE_FACTOR = 0.02; // subtle "settle", not a cartoonish jiggle
+// The tumble rolls about the part's OWN APPROACH AXIS, not a random direction.
+//
+// It used to be a random axis rolled lazily on the first frame that needed it, which broke
+// determinism — and determinism is what any measurement of this animation rests on, since two
+// runs of identical code would tumble differently and so clip differently. A random tumble
+// also contradicts the whole point of the rest of this work: a part is supposed to arrive
+// already aligned with the connector it is going onto.
+//
+// Rolling about the mating axis instead is deterministic, re-derived correctly whenever the
+// collision search swaps that axis, physically legible (a bolt turning down its thread), and
+// kinematically the cheapest tumble available: it does not change the cross-section the part
+// presents to the corridor it is travelling down.
+const spinAxisFallback = new THREE.Vector3(0, 1, 0);
+function spinAxisFor(e) {
+  return e.approachLocal || spinAxisFallback;
+}
+function spinAngleAt(eased) {
+  const factor = Math.pow(Math.max(0, 1 - eased / ROTATION_COMPLETE_AT), 2);
+  return factor * Math.PI * 2 * SPIN_TRANSIT_TURNS;
+}
+
+// A single half-cycle of compression into the joint and back, not an oscillation. 1.2 full
+// cycles of sine read as a jiggle, and after a press that arrives at ZERO speed it reads as a
+// discontinuity rather than as a click. Kept rather than removed: it is the only visual
+// punctuation the landing has, and a slow press ending in nothing has none at all.
+const BOUNCE_DURATION = 0.10;
+const BOUNCE_AMPLITUDE_FACTOR = 0.02;
+const BOUNCE_MAX_LDU = 1.2;   // absolute: a sub-stud settle whatever the model's scale
 
 function applyLandingBounce(e) {
   if (e.bounceDir === undefined) {
-    const dir = e.toPos.clone().sub(e.fromPos);
+    // Along the axis the part actually arrived on. This used to be the straight line from
+    // scatter to rest, which has been stale since pieces started coming in along their
+    // connection axis: the settle was pushing along the wrong direction for every part that
+    // does not simply drop from above.
+    const dir = e.approachLocal
+      ? e.approachLocal.clone()
+      : e.toPos.clone().sub(e.fromPos);
     e.bounceDir = dir.lengthSq() > 1e-6 ? dir.normalize() : new THREE.Vector3(0, 1, 0);
     const box = getLocalBoundingBox(e.part);
     // using the box DIAGONAL blew up for large/flat parts (e.g. a big baseplate),
@@ -4827,14 +6032,22 @@ function applyLandingBounce(e) {
     // separate, distracting motion in the shot.
     const dims = box.isEmpty() ? null : box.getSize(new THREE.Vector3());
     const typicalDim = dims ? Math.min(dims.x, dims.y, dims.z) || Math.max(dims.x, dims.y, dims.z) : modelMaxDim * 0.05;
-    e.bounceAmplitude = Math.min(typicalDim * BOUNCE_AMPLITUDE_FACTOR * 3, modelMaxDim * 0.006);
+    e.bounceAmplitude = Math.min(typicalDim * BOUNCE_AMPLITUDE_FACTOR * 3, BOUNCE_MAX_LDU);
   }
   const bounceElapsed = explodeState.elapsed - e.landTime;
-  if (bounceElapsed >= BOUNCE_DURATION) return;
+  // A bounce cannot precede the landing that causes it. The live timeline only ever moves
+  // forward so this never fired in normal playback, but it made __debugPoseAt unusable as a
+  // random-access probe: pose a landed part at an earlier moment and bounceElapsed goes
+  // negative, at which point the (1 - bp) decay term GROWS instead of decaying — measured
+  // 127 LDU of phantom displacement on a part whose whole bounce amplitude is ~2 LDU, with
+  // the sign alternating from the sine. Anything sampling out of order silently measured
+  // that instead of the flight path.
+  if (bounceElapsed < 0 || bounceElapsed >= BOUNCE_DURATION) return;
   const bp = bounceElapsed / BOUNCE_DURATION;
   // a quick decaying oscillation layered on top of the already-landed position — the
   // main lerp/slerp already put the part exactly at rest; this is pure polish on top
-  const wobble = Math.sin(bp * Math.PI * 2.4) * (1 - bp) * e.bounceAmplitude;
+  // One half cycle INTO the joint and back out: a compression, not a wobble.
+  const wobble = -Math.sin(bp * Math.PI) * (1 - bp) * e.bounceAmplitude;
   e.part.position.addScaledVector(e.bounceDir, wobble);
 }
 
@@ -4856,6 +6069,323 @@ window.__debugAssemblyBoxes = function () {
     };
   });
 };
+// Debug-only: connector coverage, plus the one assertion that validates the whole
+// extraction against real models.
+//
+// Everything the connector work rests on is the assumption that a part Object3D's LOCAL
+// space IS the coordinate system of its .dat file. If that were false — a wrapper group
+// with its own transform, a nested submodel, a decal container — every feature position
+// would be silently displaced and every mating test downstream would inherit the error
+// without anything failing loudly.
+//
+// It is checkable without any ground truth: a stud sits ON the surface of the part, so
+// transformed to world it must land on the rest-pose bounding box face its own axis points
+// through, and inside that face laterally.
+//
+// Distance to the bounding-box FACE turned out to be the wrong test, and the way it failed
+// is worth keeping written down. First, a stud's ORIGIN is its base while the box is drawn
+// around its TIP, so every correctly-placed stud sits ~4 LDU inside the face and a 1 LDU
+// tolerance rejected 100% of studs in every model. Loosening it to one stud height still
+// failed 51% of the Vespa — because a box face is a PLANE and a great many parts do not put
+// their studs on one: the studs along 2445's curved panel step 5.2, 5.5, 5.9, 6.2, 6.6 LDU
+// from the flat face, an inverted slope's sit 8 LDU in, and a side-stud bracket's 32. Those
+// are correct geometry, not displacement, and no threshold separates them from it.
+//
+// What DOES separate them: a stud belongs to its part, so it must lie inside the part's own
+// rest bounding box. A part whose frame were misread — displaced by a body height, or read
+// with rows and columns transposed — would throw studs clean outside the box. That is the
+// gate. The off-face distance is still reported, as a distribution rather than a pass/fail,
+// because it describes the part's shape rather than the correctness of the transform.
+// A stud may sit anywhere inside its own part, so this only has to absorb the rounding in
+// composing the rest transform, not any real geometry.
+const STUD_INSIDE_TOLERANCE_LDU = 1;
+// Debug-only: does the flight path the collision search SAMPLES match the one the runtime
+// actually flies?
+//
+// Nothing measured about clipping means anything unless it does. The search scores candidate
+// paths by sampling a world-space curve at prepare time; the runtime then poses the part
+// from local-space control points. If those two curves differ, the search is rejecting and
+// accepting positions the piece never occupies — and the error is invisible, because both
+// halves look self-consistent.
+//
+// This drives the app's own posing through __debugPoseAt and compares the part's real world
+// origin against the prepare-time prediction, in LDU.
+//
+// Reported per flight style, and EVERY style has to come out near zero. `float` adds a bob
+// and `spin` a tumble, but both are closed-form functions of progress that are known at
+// prepare time, so "the search cannot see them" was a defect rather than a fact about them:
+// the bob is now shared between the runtime and the search (flightBobOffset), and a spin
+// rotates the part about its own origin, which leaves that origin's path untouched.
+// Every piece whose best route still carries a substantial residual cost, with what stood in
+// the way.
+//
+// Read this as a RELATIVE measure, not an absolute one. The cost behind it is the collision
+// search's own, which is conservative by construction, so the count is high on every model
+// (74 of 95 on Iron Man) and always will be. It is useful for comparing one configuration
+// against another and for finding which neighbours a specific piece is fighting; it is not a
+// count of pieces that visibly clip. For that, run the audit harness, which measures real
+// triangles — see scripts/audit.mjs.
+window.__debugConflicts = function () {
+  return {
+    total: lastAssemblyConflicts.length,
+    byReason: lastAssemblyConflicts.reduce((acc, c) => {
+      acc[c.reason] = (acc[c.reason] || 0) + 1;
+      return acc;
+    }, {}),
+    conflicts: lastAssemblyConflicts,
+  };
+};
+
+window.__debugPathFidelity = function (samples = 24) {
+  if (!explodeParts.length) return { error: 'no prepared assembly' };
+  const easeFn = EASING_FNS[(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).easing || 'smoothstep'] || easeAssembly;
+  const predicted = new THREE.Vector3();
+  const actual = new THREE.Vector3();
+  const errors = [];
+  const worst = [];
+  const prevPhase = assemblyPhase;
+
+  // In delay order, so posing walks forward in time the way playback does.
+  [...explodeParts].sort((a, b) => a.delay - b.delay).forEach((e) => {
+    if (!e.ctrl1World) return;
+    const index = explodeParts.indexOf(e);
+    const duration = perPartDuration * (e.durationScale || 1);
+    for (let k = 1; k < samples - 1; k++) {
+      const t = k / (samples - 1);
+      if (!window.__debugPoseAt(e.delay + t * duration)) continue;
+      const eased = flightProgressOf(e, t, easeFn);
+      evaluateFlightPath(
+        predicted, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldOrigin,
+        arcProgressToParam(e, eased)
+      );
+      predicted.y += flightBobOffset(e, eased, flightStyleEl.value, explodeState.arcHeight);
+      e.part.getWorldPosition(actual);
+      const err = actual.distanceTo(predicted);
+      errors.push(err);
+      if (worst.length < 10 || err > worst[worst.length - 1].errLDU) {
+        worst.push({
+          // A model routinely contains several instances of the same part, so the name
+          // alone cannot identify which one this is.
+          part: `${e.part.name || e.part.uuid}#${index}`, t: +t.toFixed(3), errLDU: +err.toFixed(3),
+          actual: actual.toArray().map((v) => +v.toFixed(1)),
+          predicted: predicted.toArray().map((v) => +v.toFixed(1)),
+          restWorldOrigin: e.restWorldOrigin.toArray().map((v) => +v.toFixed(1)),
+          parentName: (e.part.parent && (e.part.parent.name || e.part.parent.type)) || null,
+          parentIsPart: !!(e.part.parent && e.part.parent.userData && e.part.parent.userData.type === 'Part'),
+        });
+        worst.sort((a, b) => b.errLDU - a.errLDU);
+        worst.length = Math.min(worst.length, 10);
+      }
+    }
+  });
+  assemblyPhase = prevPhase;
+  explodeParts.forEach((e) => { e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat); });
+  if (model) model.updateMatrixWorld(true);
+
+  if (!errors.length) return { samples: 0 };
+  const sorted = errors.slice().sort((a, b) => a - b);
+  return {
+    flightStyle: flightStyleEl.value,
+    layout: scatterLayoutEl.value,
+    samples: errors.length,
+    meanLDU: +(errors.reduce((a, b) => a + b, 0) / errors.length).toFixed(3),
+    p95LDU: +sorted[Math.floor(sorted.length * 0.95)].toFixed(3),
+    maxLDU: +sorted[sorted.length - 1].toFixed(3),
+    worst,
+  };
+};
+
+window.__debugConnectorStats = function () {
+  const parts = model ? collectParts(model) : [];
+  const byReason = {};
+  const kinds = {};
+  let studsChecked = 0;
+  let studViolations = 0;      // studs falling outside their own part's box: a real defect
+  const offFaceSamples = [];   // shape descriptor, not a gate
+  let latticeChecked = 0;
+  let latticeMismatch = 0;
+  const violations = [];
+  const worldPos = new THREE.Vector3();
+
+  parts.forEach((part) => {
+    const profile = part.userData.connectorProfile;
+    const reason = profile ? profile.reason : 'none';
+    byReason[reason] = (byReason[reason] || 0) + 1;
+    if (!profile) return;
+    profile.features.forEach((f) => { kinds[f.kind] = (kinds[f.kind] || 0) + 1; });
+
+    const box = getRestWorldAABB(part);
+    if (box.isEmpty()) return;
+    const matrix = getRestWorldMatrix(part);
+    profile.features.forEach((f) => {
+      if (f.kind !== KIND.STUD) return;
+      studsChecked++;
+      worldPos.copy(f.pos).applyMatrix4(matrix);
+      // Which box face this stud's axis points through, in WORLD space. The model root
+      // carries the LDraw Y-down flip, so the axis has to be transformed too rather than
+      // compared against the part-local direction.
+      const axisWorld = f.axis.clone().transformDirection(matrix).normalize();
+      const comps = ['x', 'y', 'z'];
+      let bestAxis = 0;
+      for (let i = 1; i < 3; i++) {
+        if (Math.abs(axisWorld[comps[i]]) > Math.abs(axisWorld[comps[bestAxis]])) bestAxis = i;
+      }
+      const aKey = comps[bestAxis];
+      const face = axisWorld[aKey] > 0 ? box.max[aKey] : box.min[aKey];
+      const offFace = Math.abs(worldPos[aKey] - face);
+      const uKey = comps[(bestAxis + 1) % 3];
+      const vKey = comps[(bestAxis + 2) % 3];
+      const inside = worldPos[uKey] >= box.min[uKey] - 1 && worldPos[uKey] <= box.max[uKey] + 1
+        && worldPos[vKey] >= box.min[vKey] - 1 && worldPos[vKey] <= box.max[vKey] + 1;
+      offFaceSamples.push(offFace);
+      // The gate: is the stud inside the part it belongs to?
+      const withinBox = worldPos.x >= box.min.x - STUD_INSIDE_TOLERANCE_LDU && worldPos.x <= box.max.x + STUD_INSIDE_TOLERANCE_LDU
+        && worldPos.y >= box.min.y - STUD_INSIDE_TOLERANCE_LDU && worldPos.y <= box.max.y + STUD_INSIDE_TOLERANCE_LDU
+        && worldPos.z >= box.min.z - STUD_INSIDE_TOLERANCE_LDU && worldPos.z <= box.max.z + STUD_INSIDE_TOLERANCE_LDU;
+      if (!withinBox) {
+        studViolations++;
+        if (violations.length < 20) {
+          violations.push({
+            part: part.name || part.uuid, src: f.src,
+            offFaceLDU: +offFace.toFixed(2), insideFace: inside, withinBox,
+            pos: worldPos.toArray().map((v) => +v.toFixed(1)),
+            box: [box.min.toArray().map((v) => +v.toFixed(1)), box.max.toArray().map((v) => +v.toFixed(1))],
+          });
+        }
+      }
+    });
+
+    // Free self-check on the socket derivation: for a part that HAS explicit studs, the
+    // derived lattice should reproduce their in-plane positions. A rise here is the
+    // earliest signal that the derivation has broken.
+    if (profile.sockets && profile.features.some((f) => f.kind === KIND.STUD)) {
+      const { points, axisIndex } = profile.sockets;
+      const comps = ['x', 'y', 'z'];
+      const uKey = comps[(axisIndex + 1) % 3];
+      const vKey = comps[(axisIndex + 2) % 3];
+      profile.features.filter((f) => f.kind === KIND.STUD).forEach((f) => {
+        latticeChecked++;
+        const hit = points.some((pt) => Math.abs(pt[uKey] - f.pos[uKey]) <= 1 && Math.abs(pt[vKey] - f.pos[vKey]) <= 1);
+        if (!hit) latticeMismatch++;
+      });
+    }
+  });
+
+  return {
+    load: lastConnectorLoad,
+    parts: parts.length,
+    byReason,
+    kinds,
+    coveragePct: parts.length ? +(100 * (parts.length - (byReason.none || 0)) / parts.length).toFixed(1) : 0,
+    studsChecked,
+    studViolations,
+    studViolationPct: studsChecked ? +(100 * studViolations / studsChecked).toFixed(2) : 0,
+    // Expected to cluster tightly at one stud height (4 LDU). A different centre means the
+    // features are systematically displaced even if the pass rate looks fine.
+    offFace: offFaceSamples.length ? {
+      mean: +(offFaceSamples.reduce((a, b) => a + b, 0) / offFaceSamples.length).toFixed(2),
+      median: +offFaceSamples.slice().sort((a, b) => a - b)[Math.floor(offFaceSamples.length / 2)].toFixed(2),
+      max: +Math.max(...offFaceSamples).toFixed(2),
+      histogram: offFaceSamples.reduce((acc, v) => {
+        const bucket = v < 1 ? '0-1' : v < 3 ? '1-3' : v < 5 ? '3-5' : v < 10 ? '5-10' : v < 25 ? '10-25' : '25+';
+        acc[bucket] = (acc[bucket] || 0) + 1;
+        return acc;
+      }, {}),
+    } : null,
+    latticeChecked,
+    latticeMismatch,
+    latticeMismatchPct: latticeChecked ? +(100 * latticeMismatch / latticeChecked).toFixed(2) : 0,
+    violations,
+    fetch: connectorStats(),
+  };
+};
+
+// Debug-only: what the mating graph found, and the one check that says whether it is
+// discovering real joins or inventing them.
+//
+// A feature-derived edge between two parts whose BOXES are nowhere near each other is a bug,
+// not a discovery — a real join needs the parts to touch, so a feature pair that claims one
+// across a gap means the feature positions are wrong. That distance is therefore reported as
+// a distribution: every feature edge should sit at essentially zero box separation.
+window.__debugConnectionGraph = function () {
+  if (!model || !explodeParts.length) return { error: 'no prepared assembly' };
+  const parts = explodeParts.map((e) => e.part);
+  const { matings, stats } = computeMatingGraph(parts);
+  const boxes = new Map(parts.map((p) => [p, getRestWorldAABB(p)]));
+  const separations = [];
+  const suspect = [];
+  let edges = 0;
+  let precedenceEdges = 0;
+
+  parts.forEach((part) => {
+    const map = matings.get(part);
+    if (!map) return;
+    map.forEach((edge, other) => {
+      edges++;
+      if (edge.precedence) precedenceEdges++;
+      const a = boxes.get(part);
+      const b = boxes.get(other);
+      if (!a || !b || a.isEmpty() || b.isEmpty()) return;
+      // Gap between the two boxes: zero when they touch or overlap.
+      const gap = Math.max(0,
+        Math.max(a.min.x - b.max.x, b.min.x - a.max.x),
+        Math.max(a.min.y - b.max.y, b.min.y - a.max.y),
+        Math.max(a.min.z - b.max.z, b.min.z - a.max.z));
+      separations.push(gap);
+      if (gap > MATE_TOL_LDU && suspect.length < 20) {
+        suspect.push({ a: part.name, b: other.name, boxGapLDU: +gap.toFixed(2), kinds: edge.kinds });
+      }
+    });
+  });
+
+  const sorted = separations.slice().sort((x, y) => x - y);
+  const unjoined = parts.filter((p) => { const m = matings.get(p); return !m || !m.size; });
+  return {
+    mode: connectorGraphMode,
+    stats,
+    parts: parts.length,
+    // Each join is stored from both sides, so this counts directed edges.
+    directedEdges: edges,
+    precedenceEdges,
+    partsWithNoMating: unjoined.length,
+    partsWithNoMatingNames: unjoined.slice(0, 20).map((p) => p.name),
+    boxGap: sorted.length ? {
+      mean: +(sorted.reduce((x, y) => x + y, 0) / sorted.length).toFixed(3),
+      p95: +sorted[Math.floor(sorted.length * 0.95)].toFixed(3),
+      max: +sorted[sorted.length - 1].toFixed(3),
+      overToleranceCount: separations.filter((g) => g > MATE_TOL_LDU).length,
+    } : null,
+    suspect,
+    merge: lastMatingStats,
+  };
+};
+
+// A/B switch. Re-prepares, so the caller sees the ordering that mode produces.
+window.__debugConnectorMode = function (mode) {
+  if (CONNECTOR_GRAPH_MODES.indexOf(mode) === -1) {
+    return { error: `mode must be one of ${CONNECTOR_GRAPH_MODES.join(', ')}` };
+  }
+  connectorGraphMode = mode;
+  if (model) prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  return { mode: connectorGraphMode, merge: lastMatingStats };
+};
+
+window.__debugConnectorProfile = function (partName) {
+  const parts = model ? collectParts(model) : [];
+  const part = parts.find((p) => (p.name || '') === partName) || parts[0];
+  if (!part) return null;
+  const profile = part.userData.connectorProfile;
+  return {
+    part: part.name,
+    reason: profile ? profile.reason : 'none',
+    features: profile ? profile.features.map((f) => ({
+      kind: f.kind, src: f.src, pos: f.pos.toArray(), axis: f.axis.toArray(),
+    })) : [],
+    socketPoints: profile && profile.sockets ? profile.sockets.points.map((p) => p.toArray()) : null,
+    socketNormal: profile && profile.sockets ? profile.sockets.normal.toArray() : null,
+  };
+};
+
 window.__debugCaptureCadence = function () {
   const v = captureTickIntervals.slice(1); // first entry spans start-up, not a real gap
   if (!v.length) return { frames: 0 };
@@ -4910,11 +6440,537 @@ window.__debugPoseAt = function (t) {
   const prevPhase = assemblyPhase;
   assemblyPhase = 'playing';
   explodeState.elapsed = t;
+  // `landed` is latched during normal playback, which is correct for a timeline that only
+  // moves forward but wrong for a probe that jumps around: a part landed by an earlier call
+  // stayed landed when posed at an earlier moment. Derive it from the requested time instead,
+  // so posing at time t gives the same result regardless of what was posed before it.
+  explodeParts.forEach((e) => {
+    const end = e.delay + perPartDuration * (e.durationScale || 1);
+    e.landed = t >= end;
+    e.landTime = end;
+  });
   stepSimulation(0, false);
   assemblyPhase = prevPhase;
   model.updateMatrixWorld(true);
   return true;
 };
+
+// --- Audit harness -------------------------------------------------------------------
+// Every tuning decision recorded in this file rests on a measurement, and several of the
+// comments above are records of a measurement that turned out to be wrong. The four
+// failures documented at computeConnectionGraphs are worth restating, because this harness
+// exists to not repeat them: tolerance-expanded AABB touch reported zero everywhere; a
+// 300-sample point cloud was too sparse for its own threshold; a raycast probe failed
+// exactly where surfaces are COINCIDENT, which is what a real join looks like; and striding
+// two point clouds independently can skip the coincident pair that proves a join.
+//
+// So: penetration is measured on real triangles, never on boxes; joins that exist at the
+// REST pose are subtracted rather than counted; and nothing is strided except the choice of
+// which moments to look at.
+//
+// Note this samples non-uniformly (extra samples in the final approach) while
+// COLLISION_SAMPLE_COUNT above deliberately does not. That is not a contradiction: the
+// sampler up there SCORES candidate paths, and over-weighting one segment biases which path
+// gets picked. This one only measures. Different job, opposite requirement.
+const AUDIT_PENETRATION_THRESHOLD_LDU = 2;   // the empty band between real joins and real
+                                             // gaps — same number, same reason, as the
+                                             // detached-placement threshold below
+const AUDIT_UNIFORM_SAMPLES = 24;
+const AUDIT_PRESNAP_SAMPLES = 16;            // concentrated in the final approach, where
+                                             // ground-truth measurement put ~81% of contacts
+const AUDIT_PRESNAP_BAND = 0.25;             // the tail of t those extra samples cover
+
+// Meshes of one part with their geometry, skipping the line segments that draw LDraw's
+// edges — those carry no surface and would pollute both metrics.
+function auditCollectMeshes(part) {
+  const meshes = [];
+  part.traverse((node) => {
+    if (node.isMesh && node.geometry && !node.isLineSegments) meshes.push(node);
+  });
+  return meshes;
+}
+
+// World-space vertex positions of a part at its CURRENT pose. Full vertex set, never
+// strided: striding is what produced false positives at exactly 1.00 LDU when this was
+// last attempted, because it can skip the coincident pair that proves a join.
+const auditVertexScratch = new THREE.Vector3();
+function auditWorldVertices(part, out) {
+  out.length = 0;
+  auditCollectMeshes(part).forEach((mesh) => {
+    const pos = mesh.geometry.getAttribute('position');
+    if (!pos) return;
+    mesh.updateWorldMatrix(true, false);
+    const m = mesh.matrixWorld;
+    for (let i = 0; i < pos.count; i++) {
+      auditVertexScratch.fromBufferAttribute(pos, i).applyMatrix4(m);
+      out.push(auditVertexScratch.x, auditVertexScratch.y, auditVertexScratch.z);
+    }
+  });
+  return out;
+}
+
+// Minimum surface distance between two parts, approximated vertex-to-vertex over the FULL
+// vertex sets via a cell hash. Only ever asked "is this within `limit`", which is what the
+// 2 LDU threshold needs — a real join sits at 0-2 LDU and a real gap starts at 3, so the
+// answer lands in the empty band rather than on top of either.
+// The cell hash over one part's vertices, built once and reused for every pair that part
+// takes part in. Rebuilding it per pair is what turns this pass quadratic in vertex count
+// on a thousand-part model rather than in part count.
+function auditVertexBuckets(verts, cell) {
+  const buckets = new Map();
+  for (let i = 0; i < verts.length; i += 3) {
+    const key = `${Math.floor(verts[i] / cell)},${Math.floor(verts[i + 1] / cell)},${Math.floor(verts[i + 2] / cell)}`;
+    let list = buckets.get(key);
+    if (!list) { list = []; buckets.set(key, list); }
+    list.push(i);
+  }
+  return buckets;
+}
+
+function auditMinVertexDistance(vertsA, vertsB, buckets, limit) {
+  if (!vertsA.length || !vertsB.length) return Infinity;
+  const cell = Math.max(limit, 1e-3);
+  let best = Infinity;
+  const limitSq = limit * limit;
+  for (let i = 0; i < vertsA.length; i += 3) {
+    const ax = vertsA[i], ay = vertsA[i + 1], az = vertsA[i + 2];
+    const cx = Math.floor(ax / cell), cy = Math.floor(ay / cell), cz = Math.floor(az / cell);
+    for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+      const list = buckets.get(`${cx + dx},${cy + dy},${cz + dz}`);
+      if (!list) continue;
+      for (let k = 0; k < list.length; k++) {
+        const j = list[k];
+        const ddx = ax - vertsB[j], ddy = ay - vertsB[j + 1], ddz = az - vertsB[j + 2];
+        const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+        if (d2 < best) { best = d2; if (best <= 1e-12) return 0; }
+      }
+    }
+    if (best <= limitSq && best <= 1e-12) break;
+  }
+  return best === Infinity ? Infinity : Math.sqrt(best);
+}
+
+window.__debugAudit = async function (opts = {}) {
+  if (!explodeParts.length) return { error: 'no prepared assembly' };
+  const t0 = performance.now();
+  const partLimit = opts.partLimit || 0;
+  const threshold = opts.threshold || AUDIT_PENETRATION_THRESHOLD_LDU;
+
+  // Phase timings, because "the audit is slow" is not actionable and this harness is
+  // supposed to be run routinely across five models and four layouts.
+  const phases = [];
+  let phaseMark = performance.now();
+  const phase = (name) => {
+    const ms = Math.round(performance.now() - phaseMark);
+    phases.push({ name, ms });
+    if (opts.verbose) console.log(`[audit] ${name}: ${ms}ms`);
+    phaseMark = performance.now();
+  };
+
+  const { MeshBVH } = await import('https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js');
+  phase('import');
+
+  const durationOf = (e) => perPartDuration * (e.durationScale || 1);
+  const entries = explodeParts;
+  const indexOf = new Map(entries.map((e, i) => [e, i]));
+
+  // ---- BVHs, built once per part from its rest geometry ----
+  // LDrawLoader produces NON-INDEXED geometry, and handing that straight to MeshBVH hangs
+  // outright — not slowly, not with an error: a 508-triangle part never returns. So the BVH
+  // is built over a wrapper that SHARES the position buffer (no copy, no extra memory for a
+  // thousand-part model) and owns a trivial sequential index, which MeshBVH is free to
+  // reorder because nothing else references it. With the index supplied, the same part
+  // builds in 6ms.
+  const bvhOf = entries.map((e) => auditCollectMeshes(e.part).map((mesh) => {
+    if (!mesh.geometry.__auditBVH) {
+      let source = mesh.geometry;
+      if (!source.index) {
+        const pos = source.getAttribute('position');
+        const wrapper = new THREE.BufferGeometry();
+        wrapper.setAttribute('position', pos);
+        const n = pos.count;
+        const idx = n > 65535 ? new Uint32Array(n) : new Uint16Array(n);
+        for (let k = 0; k < n; k++) idx[k] = k;
+        wrapper.setIndex(new THREE.BufferAttribute(idx, 1));
+        source = wrapper;
+      }
+      mesh.geometry.__auditBVH = new MeshBVH(source);
+    }
+    return { mesh, bvh: mesh.geometry.__auditBVH };
+  }));
+  phase('bvh');
+
+  // ---- Rest-pose baseline: pairs that already interpenetrate when the model is finished.
+  // LDraw parts are open shells and a stud tube genuinely passes into the brick above it,
+  // so without this every landed joint reads as a penetration event and the metric is
+  // noise. A pair excluded here is a legal join by definition.
+  const restPairs = new Set();
+  const pairKey = (i, j) => (i < j ? `${i}:${j}` : `${j}:${i}`);
+  entries.forEach((e, i) => {
+    if (!e.restBoxUsable) return;
+    entries.forEach((c, j) => {
+      if (j <= i || !c.restBoxUsable) return;
+      if (!e.restWorldBox.intersectsBox(c.restWorldBox)) return;
+      restPairs.add(pairKey(i, j));
+    });
+  });
+  phase('restPairs');
+
+  // ---- Which moments to look at. Sampling in WALL-CLOCK time covers a long model very
+  // unevenly (120 samples caught barely a tenth of the Vespa and reported a clean zero that
+  // was really a coverage gap), so times are drawn from each part's OWN flight window. A
+  // stride keeps the count sane on large models; every part in flight at a sampled moment
+  // is still measured, so coverage is far wider than the stride alone suggests.
+  const stride = partLimit > 0 && entries.length > partLimit ? Math.ceil(entries.length / partLimit) : 1;
+  const times = new Set();
+  entries.forEach((e, i) => {
+    if (i % stride !== 0) return;
+    const dur = durationOf(e);
+    for (let s = 0; s < AUDIT_UNIFORM_SAMPLES; s++) {
+      times.add(e.delay + dur * (s / (AUDIT_UNIFORM_SAMPLES - 1)) * 0.9999);
+    }
+    for (let s = 0; s < AUDIT_PRESNAP_SAMPLES; s++) {
+      const frac = 1 - AUDIT_PRESNAP_BAND + AUDIT_PRESNAP_BAND * (s / (AUDIT_PRESNAP_SAMPLES - 1));
+      times.add(e.delay + dur * frac * 0.9999);
+    }
+  });
+  const sampleTimes = [...times].sort((a, b) => a - b);
+  phase('sampleTimes');
+
+  // ---- Penetration + trajectory sampling ----
+  const perPart = entries.map((e) => ({
+    name: e.part.name || e.part.uuid,
+    penetrationEvents: 0,
+    // Split the way this file's own comments talk about it — "build contacts" against what
+    // is already assembled, "pile contacts" against pieces still waiting their turn. They
+    // are not equally bad and the search does not treat them equally: brushing the heap
+    // while being lifted out of it is explicitly tolerated (PILE_CLEARANCE_IGNORE_UNTIL),
+    // so counting it alongside a piece driven through the finished model would measure
+    // something different from what the search optimises.
+    buildEvents: 0,
+    pileEvents: 0,
+    pileEventsTolerated: 0,   // inside the lift-out window the search ignores by design
+    maxDepthLDU: 0,
+    maxBuildDepthLDU: 0,
+    trianglePairs: 0,
+    blockers: new Set(),
+    samples: [],
+  }));
+
+  const movingBox = new THREE.Box3();
+  const obstacleBox = new THREE.Box3();
+  const worldPos = new THREE.Vector3();
+  const planeScratch = new THREE.Plane();
+  const bvhMatrix = new THREE.Matrix4();
+
+  const prevPhase = assemblyPhase;
+  for (const time of sampleTimes) {
+    if (!window.__debugPoseAt(time)) continue;
+
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const dur = durationOf(e);
+      const t = (time - e.delay) / dur;
+      if (t <= 0 || t >= 1) continue;   // only while this part is actually in flight
+
+      e.part.getWorldPosition(worldPos);
+      perPart[i].samples.push({ t, x: worldPos.x, y: worldPos.y, z: worldPos.z });
+
+      movingBox.setFromObject(e.part);
+      if (movingBox.isEmpty()) continue;
+
+      for (let j = 0; j < entries.length; j++) {
+        if (j === i) continue;
+        if (restPairs.has(pairKey(i, j))) continue;   // legal join, not a collision
+        const c = entries[j];
+        // Same three-state rule the collision search uses: a neighbour that has landed
+        // occupies its rest box, one that has not launched is still lying in the pile, and
+        // one mid-flight is skipped because two things passing in the air is not clipping.
+        const stillPiled = c.delay > time;
+        if (stillPiled) {
+          if (!c.scatterBoxUsable) continue;
+          obstacleBox.copy(c.scatterWorldBox);
+        } else if (time >= c.landTimeAbs && c.restBoxUsable) {
+          obstacleBox.copy(c.restWorldBox);
+        } else {
+          continue;
+        }
+        // Box overlap is NECESSARY for triangles to intersect, so this prefilter is exact
+        // — it never hides a real event, and it is what makes a triangle-level metric
+        // affordable on a thousand-part model.
+        if (!movingBox.intersectsBox(obstacleBox)) continue;
+
+        // Both parts are already posed by __debugPoseAt — the mover mid-flight, the
+        // obstacle either at rest or still lying in the pile — so the triangle test just
+        // reads their current world matrices.
+        const depth = auditTrianglePenetration(bvhOf[i], bvhOf[j], bvhMatrix, planeScratch);
+        if (depth.pairs > 0) {
+          perPart[i].trianglePairs += depth.pairs;
+          if (depth.depth > perPart[i].maxDepthLDU) perPart[i].maxDepthLDU = depth.depth;
+          if (depth.depth > threshold) {
+            perPart[i].penetrationEvents++;
+            perPart[i].blockers.add(c.part.name || c.part.uuid);
+            if (stillPiled) {
+              perPart[i].pileEvents++;
+              if (t < PILE_CLEARANCE_IGNORE_UNTIL) perPart[i].pileEventsTolerated++;
+            } else {
+              perPart[i].buildEvents++;
+              if (depth.depth > perPart[i].maxBuildDepthLDU) perPart[i].maxBuildDepthLDU = depth.depth;
+            }
+          }
+        }
+      }
+    }
+  }
+  assemblyPhase = prevPhase;
+  phase('penetration');
+
+  // ---- Detached placements: at the moment a part lands, is anything it truly touches
+  // already there? Measured by real minimum surface distance at 2 LDU, identical to the
+  // method the recorded per-model counts came from, so those stay directly comparable.
+  const restOrder = entries.map((e, i) => i).sort((a, b) => entries[a].delay - entries[b].delay);
+  let detachedGeometric = 0;
+  const detachedNames = [];
+  const vertsA = [];
+  const vertsB = [];
+  // Pose everything at rest so vertices are read at the assembled pose.
+  entries.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); });
+  model.updateMatrixWorld(true);
+  const restVerts = new Map();
+  const restBuckets = new Map();
+  const vertsFor = (i) => {
+    if (!restVerts.has(i)) restVerts.set(i, auditWorldVertices(entries[i].part, []));
+    return restVerts.get(i);
+  };
+  const bucketsFor = (i) => {
+    if (!restBuckets.has(i)) {
+      restBuckets.set(i, auditVertexBuckets(vertsFor(i), Math.max(AUDIT_PENETRATION_THRESHOLD_LDU, 1e-3)));
+    }
+    return restBuckets.get(i);
+  };
+  for (let k = 0; k < restOrder.length; k++) {
+    const i = restOrder[k];
+    const e = entries[i];
+    if (!e.restBoxUsable) continue;
+    let attached = false;
+    for (let m = 0; m < k && !attached; m++) {
+      const j = restOrder[m];
+      const c = entries[j];
+      if (!c.restBoxUsable) continue;
+      obstacleBox.copy(c.restWorldBox).expandByScalar(AUDIT_PENETRATION_THRESHOLD_LDU);
+      if (!obstacleBox.intersectsBox(e.restWorldBox)) continue;
+      const d = auditMinVertexDistance(vertsFor(i), vertsFor(j), bucketsFor(j), AUDIT_PENETRATION_THRESHOLD_LDU);
+      if (d <= AUDIT_PENETRATION_THRESHOLD_LDU) attached = true;
+    }
+    if (!attached && k > 0) {
+      detachedGeometric++;
+      if (detachedNames.length < 40) detachedNames.push(e.part.name || e.part.uuid);
+    }
+  }
+
+  phase('detached');
+
+  // ---- Trajectory metrics, derived from the sampled positions rather than re-deriving
+  // the curve: a probe that duplicates the curve maths has already been wrong here.
+  const straightness = [];   // one worst-swing figure per part
+  const peakOverMean = [];
+  // Sample times are the UNION of every part's own schedule, so an individual part sees
+  // them at irregular spacing — sometimes two moments a hair apart. A segment spanning
+  // almost no time gives a meaningless speed, and one spanning almost no distance gives a
+  // meaningless direction, so both metrics have to be built on adequately-spaced samples
+  // rather than on whatever the union happened to contain.
+  const MIN_SAMPLE_DT = 1 / (AUDIT_UNIFORM_SAMPLES * 2);
+  perPart.forEach((p) => {
+    const all = p.samples.sort((a, b) => a.t - b.t);
+    if (all.length < 4) return;
+    // Greedy decimation to a floor on spacing, always keeping the last sample so the
+    // arrival direction is still measured at the very end of the flight.
+    const s = [all[0]];
+    for (let k = 1; k < all.length; k++) {
+      if (all[k].t - s[s.length - 1].t >= MIN_SAMPLE_DT) s.push(all[k]);
+    }
+    if (s[s.length - 1] !== all[all.length - 1]) s.push(all[all.length - 1]);
+    if (s.length < 4) return;
+
+    const segs = [];
+    for (let k = 1; k < s.length; k++) {
+      const dx = s[k].x - s[k - 1].x, dy = s[k].y - s[k - 1].y, dz = s[k].z - s[k - 1].z;
+      const len = Math.hypot(dx, dy, dz);
+      const dt = s[k].t - s[k - 1].t;
+      segs.push({ len, dt, dir: len > 0 ? [dx / len, dy / len, dz / len] : null });
+    }
+    const total = segs.reduce((a, b) => a + b.len, 0);
+    if (total <= 1e-6) return;
+    // A direction is only trusted from a segment that actually covers ground. Without this
+    // floor a sub-LDU segment's rounding noise reads as a 70 degree swing.
+    const minDirLen = total * 0.005;
+
+    // Run-in straightness: over the final 12% of DISTANCE, how far does the direction of
+    // travel swing from the direction it finally arrives on? The generous stand-off is
+    // justified above by the claim that this run-in is nearly straight along the connection
+    // axis; this is the first number that actually checks it.
+    // The arrival direction: the last segment long enough to define one.
+    let finalDir = null;
+    for (let k = segs.length - 1; k >= 0 && finalDir === null; k--) {
+      if (segs[k].dir && segs[k].len >= minDirLen) finalDir = segs[k].dir;
+    }
+    if (finalDir) {
+      let acc = 0;
+      let worst = 0;
+      for (let k = segs.length - 1; k >= 0 && acc < total * 0.12; k--) {
+        acc += segs[k].len;
+        const d = segs[k].dir;
+        if (!d || segs[k].len < minDirLen) continue;
+        const dot = THREE.MathUtils.clamp(d[0] * finalDir[0] + d[1] * finalDir[1] + d[2] * finalDir[2], -1, 1);
+        const deg = THREE.MathUtils.radToDeg(Math.acos(dot));
+        if (deg > worst) worst = deg;
+      }
+      straightness.push(worst);
+      p.runInSwingDeg = +worst.toFixed(2);
+    }
+
+    const speeds = segs.filter((x) => x.dt > 1e-9).map((x) => x.len / x.dt);
+    if (speeds.length) {
+      const mean = speeds.reduce((a, b) => a + b, 0) / speeds.length;
+      if (mean > 1e-9) peakOverMean.push(Math.max(...speeds) / mean);
+    }
+  });
+
+  // ---- Smoothness of the sequence: how far each piece's clearance jumps from the piece
+  // placed before it. Defined exactly as the recorded 0.555 / 0.302 / 0.190 figures were,
+  // so those stay comparable.
+  const byDelay = [...entries].sort((a, b) => a.delay - b.delay);
+  const arcBase = explodeState.arcHeight || 1;
+  const jumps = [];
+  for (let k = 1; k < byDelay.length; k++) {
+    jumps.push(Math.abs((byDelay[k].liftHeight || 0) - (byDelay[k - 1].liftHeight || 0)) / arcBase);
+  }
+
+  // p95 alongside max, because one pathological piece should not be able to hide what the
+  // typical piece is doing — the mistake a single max-only figure invites.
+  const stat = (arr) => {
+    if (!arr.length) return { mean: 0, p95: 0, max: 0, min: 0 };
+    const sorted = [...arr].sort((a, b) => a - b);
+    const at = (f) => sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * f))];
+    return {
+      mean: +(arr.reduce((a, b) => a + b, 0) / arr.length).toFixed(4),
+      p95: +at(0.95).toFixed(4),
+      max: +sorted[sorted.length - 1].toFixed(4),
+      min: +sorted[0].toFixed(4),
+    };
+  };
+
+  const totalEvents = perPart.reduce((a, p) => a + p.penetrationEvents, 0);
+  const worst = perPart.filter((p) => p.penetrationEvents > 0)
+    .sort((a, b) => b.maxBuildDepthLDU - a.maxBuildDepthLDU || b.maxDepthLDU - a.maxDepthLDU).slice(0, 20)
+    .map((p) => ({
+      name: p.name, events: p.penetrationEvents, build: p.buildEvents, pile: p.pileEvents,
+      maxDepthLDU: +p.maxDepthLDU.toFixed(2), maxBuildDepthLDU: +p.maxBuildDepthLDU.toFixed(2),
+      blockers: [...p.blockers].slice(0, 5),
+    }));
+  const worstSwing = perPart.filter((p) => p.runInSwingDeg !== undefined)
+    .sort((a, b) => b.runInSwingDeg - a.runInSwingDeg).slice(0, 10)
+    .map((p) => ({ name: p.name, swingDeg: p.runInSwingDeg }));
+
+  // restore the scattered/prepared pose the audit disturbed
+  entries.forEach((e) => { e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat); });
+  model.updateMatrixWorld(true);
+
+  return {
+    label: opts.label || '',
+    parts: entries.length,
+    partsSampled: perPart.filter((p) => p.samples.length).length,
+    sampleTimes: sampleTimes.length,
+    stride,
+    thresholdLDU: threshold,
+    graphMode: connectorGraphMode,
+    proxyShape: collisionProxyShape,
+    presnap: presnapEnabled,
+    axisMode: connectionAxisMode,
+    clearanceLdu: collisionClearanceLdu,
+    mating: lastMatingStats,
+    // How many pieces fly in along a known mating axis rather than a guessed cardinal one.
+    connectionAxisParts: lastConnectionAxisCount,
+    rodAxisDisagreements: rodAxisDisagreements.length,
+    phases,
+    // Depth here is a local-plane distance, not a true Minkowski penetration depth: for a
+    // near-tangential pair it can be off by roughly half the larger triangle's edge, i.e.
+    // +/-2-4 LDU on typical LDraw primitives, and tessellated curves add ~0.5 LDU of
+    // sagitta. Trustworthy as a comparative count of events above the threshold. NOT
+    // trustworthy as an absolute "zero clipping" claim. Compare only at equal sample density.
+    penetrationEvents: totalEvents,
+    penetrationParts: perPart.filter((p) => p.penetrationEvents > 0).length,
+    // The number that matters most: a piece driven through the model that is already built.
+    buildEvents: perPart.reduce((a, p) => a + p.buildEvents, 0),
+    buildParts: perPart.filter((p) => p.buildEvents > 0).length,
+    maxBuildDepthLDU: +Math.max(0, ...perPart.map((p) => p.maxBuildDepthLDU)).toFixed(2),
+    pileEvents: perPart.reduce((a, p) => a + p.pileEvents, 0),
+    // Reported separately rather than dropped, so the exemption stays visible instead of
+    // being quietly baked into the total.
+    pileEventsTolerated: perPart.reduce((a, p) => a + p.pileEventsTolerated, 0),
+    maxDepthLDU: +Math.max(0, ...perPart.map((p) => p.maxDepthLDU)).toFixed(2),
+    // Reported alongside the depth so a change in EXTENT stays visible separately from a
+    // change in how deep any one contact goes.
+    intersectingTrianglePairs: perPart.reduce((a, p) => a + p.trianglePairs, 0),
+    detachedGeometric,
+    detachedNames,
+    // How far the direction of travel swings over the final 12% of DISTANCE. The generous
+    // stand-off is justified above by the claim that this run-in is nearly straight along
+    // the connection axis; this is the first number that checks it, and on the baseline it
+    // does not hold for every piece — the shortened-stand-off candidates the search falls
+    // back to are exactly the shallow diagonal the comment there warns about.
+    runInSwingDeg: stat(straightness),
+    peakOverMeanSpeed: stat(peakOverMean),
+    liftJump: stat(jumps),
+    unattachedPlacements: lastUnattachedPlacements,
+    assemblyConflicts: lastAssemblyConflicts.length,
+    assemblyConflictsByReason: lastAssemblyConflicts.reduce((acc, c) => {
+      acc[c.reason] = (acc[c.reason] || 0) + 1;
+      return acc;
+    }, {}),
+    ms: Math.round(performance.now() - t0),
+    worst,
+    worstSwing,
+  };
+};
+
+// Triangle-level test between two parts at their CURRENT world poses. Returns the number of
+// intersecting triangle pairs and the deepest penetration among them. Depth per pair is the
+// smaller of the two one-sided plane depths, which is the cheaper direction to separate.
+function auditTrianglePenetration(meshesA, meshesB, matrixScratch, planeScratch) {
+  let pairs = 0;
+  let deepest = 0;
+  for (const a of meshesA) {
+    a.mesh.updateWorldMatrix(true, false);
+    for (const b of meshesB) {
+      b.mesh.updateWorldMatrix(true, false);
+      // b's local frame expressed in a's, which is what bvhcast wants.
+      matrixScratch.copy(a.mesh.matrixWorld).invert().multiply(b.mesh.matrixWorld);
+      a.bvh.bvhcast(b.bvh, matrixScratch, {
+        intersectsTriangles(tri1, tri2) {
+          pairs++;
+          // How far each triangle's vertices lie behind the other's plane.
+          let d1 = 0;
+          tri2.getPlane(planeScratch);
+          [tri1.a, tri1.b, tri1.c].forEach((v) => {
+            const d = -planeScratch.distanceToPoint(v);
+            if (d > d1) d1 = d;
+          });
+          let d2 = 0;
+          tri1.getPlane(planeScratch);
+          [tri2.a, tri2.b, tri2.c].forEach((v) => {
+            const d = -planeScratch.distanceToPoint(v);
+            if (d > d2) d2 = d;
+          });
+          const d = Math.min(d1, d2);
+          if (d > deepest) deepest = d;
+          return false; // keep counting; we want the extent, not just the first hit
+        },
+      });
+    }
+  }
+  return { pairs, depth: deepest };
+}
 
 function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
@@ -4938,7 +6994,7 @@ function stepSimulation(dt, isRecordingStep) {
         e.landTime = explodeState.elapsed;
         playSnapSound();
       }
-      const eased = easeFn(t);
+      const eased = flightProgressOf(e, t, easeFn);
       // Cubic Bezier through the part's own precomputed control points: lifted out of the
       // pile by the first, brought in along its actual connection axis by the second (see
       // buildFlightPaths / computeApproachDirections). Endpoints are the untouched scatter
@@ -4952,30 +7008,18 @@ function stepSimulation(dt, isRecordingStep) {
         e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
       }
       if (flightStyle === 'float' && t < 1) {
-        // "Melayang": a gentle extra bob layered on top of the base path — a few soft
-        // up/down cycles under a sin(pi*eased) envelope that is exactly zero at both t=0
-        // and t=1, so it never disturbs the scatter pose, the landing, or the approach
-        // axis the path arrives on; it just reads as a light hovering drift on the way.
-        const envelope = Math.sin(Math.PI * eased);
-        const bobAmplitude = (e.liftHeight !== undefined ? e.liftHeight : explodeState.arcHeight) * 0.18;
-        const bob = Math.sin(eased * Math.PI * FLOAT_BOB_CYCLES) * bobAmplitude * envelope;
-        e.part.position.addScaledVector(e.localUp, bob);
+        // Shared with the collision search (see flightBobOffset) so the path it scores is
+        // the path this poses.
+        e.part.position.addScaledVector(e.localUp, flightBobOffset(e, eased, flightStyle, explodeState.arcHeight));
       }
-      e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, eased);
+      e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, rotationProgress(eased));
       if (spinInTransit && t < 1) {
-        if (e.spinAxis === undefined) {
-          e.spinAxis = new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize();
-        }
-        // Tapers to fully zero by SPIN_TRANSIT_END instead of riding all the way to
-        // t=1: measured against real models, the plain (1-eased) falloff still left a
-        // sizeable ~80-90° of extra tumble at eased≈0.8 — right as the part is closing
-        // in on its landing spot next to already-placed neighbors, sweeping its bounding
-        // volume through them. Ending the spin earlier means it's already settled into
-        // the correct orientation well before the final approach, while still keeping
-        // the tumble during the earlier, safely-elevated part of the flight.
-        const spinFactor = Math.pow(Math.max(0, 1 - eased / SPIN_TRANSIT_END), 2);
-        const spinAngle = spinFactor * Math.PI * 2 * SPIN_TRANSIT_TURNS;
-        spinTransitQuat.setFromAxisAngle(e.spinAxis, spinAngle);
+        // Tapers to zero by ROTATION_COMPLETE_AT rather than riding to t=1: the plain
+        // (1-eased) falloff left ~80-90 degrees of extra tumble at eased 0.8, right as the
+        // part closes on its landing spot beside already-placed neighbours. The base slerp
+        // now finishes at that same point, so the entire final run-in happens at the part's
+        // exact final orientation.
+        spinTransitQuat.setFromAxisAngle(spinAxisFor(e), spinAngleAt(eased));
         e.part.quaternion.multiply(spinTransitQuat);
       }
       if (e.landed) applyLandingBounce(e);

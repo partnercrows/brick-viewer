@@ -1,0 +1,237 @@
+{
+  "label": "samples/3057_a_scrambler.ldr|grid|smooth|normal",
+  "parts": 43,
+  "partsSampled": 43,
+  "sampleTimes": 1677,
+  "stride": 1,
+  "thresholdLDU": 2,
+  "phases": [
+    {
+      "name": "import",
+      "ms": 583
+    },
+    {
+      "name": "bvh",
+      "ms": 22
+    },
+    {
+      "name": "restPairs",
+      "ms": 1
+    },
+    {
+      "name": "sampleTimes",
+      "ms": 1
+    },
+    {
+      "name": "penetration",
+      "ms": 389
+    },
+    {
+      "name": "detached",
+      "ms": 1544
+    }
+  ],
+  "penetrationEvents": 95,
+  "penetrationParts": 10,
+  "buildEvents": 77,
+  "buildParts": 5,
+  "maxBuildDepthLDU": 44.67,
+  "pileEvents": 18,
+  "pileEventsTolerated": 8,
+  "maxDepthLDU": 44.67,
+  "intersectingTrianglePairs": 372712,
+  "detachedGeometric": 8,
+  "detachedNames": [
+    "3705.DAT",
+    "32193.DAT",
+    "4519.DAT",
+    "32039.DAT",
+    "6536.DAT",
+    "32073.DAT",
+    "32016.DAT",
+    "32310.DAT"
+  ],
+  "runInSwingDeg": {
+    "mean": 41.6772,
+    "p95": 87.255,
+    "max": 160.5904,
+    "min": 3.3049
+  },
+  "peakOverMeanSpeed": {
+    "mean": 1.5639,
+    "p95": 1.6439,
+    "max": 1.6614,
+    "min": 1.3938
+  },
+  "liftJump": {
+    "mean": 0.3314,
+    "p95": 0.6,
+    "max": 0.6,
+    "min": 0
+  },
+  "unattachedPlacements": 0,
+  "ms": 2545,
+  "worst": [
+    {
+      "name": "32250.DAT",
+      "events": 37,
+      "build": 37,
+      "pile": 0,
+      "maxDepthLDU": 44.67,
+      "maxBuildDepthLDU": 44.67,
+      "blockers": [
+        "32016.DAT",
+        "6632.DAT",
+        "32039.DAT",
+        "4519.DAT",
+        "32062.DAT"
+      ]
+    },
+    {
+      "name": "32250.DAT",
+      "events": 13,
+      "build": 13,
+      "pile": 0,
+      "maxDepthLDU": 28.63,
+      "maxBuildDepthLDU": 28.63,
+      "blockers": [
+        "32123A.DAT",
+        "3705.DAT"
+      ]
+    },
+    {
+      "name": "32062.DAT",
+      "events": 12,
+      "build": 12,
+      "pile": 0,
+      "maxDepthLDU": 21.56,
+      "maxBuildDepthLDU": 21.56,
+      "blockers": [
+        "3705.DAT"
+      ]
+    },
+    {
+      "name": "32016.DAT",
+      "events": 4,
+      "build": 4,
+      "pile": 0,
+      "maxDepthLDU": 16.83,
+      "maxBuildDepthLDU": 16.83,
+      "blockers": [
+        "32016.DAT"
+      ]
+    },
+    {
+      "name": "4519.DAT",
+      "events": 14,
+      "build": 11,
+      "pile": 3,
+      "maxDepthLDU": 16.58,
+      "maxBuildDepthLDU": 16.58,
+      "blockers": [
+        "32250.DAT",
+        "32016.DAT",
+        "3749.DAT"
+      ]
+    },
+    {
+      "name": "32062.DAT",
+      "events": 5,
+      "build": 0,
+      "pile": 5,
+      "maxDepthLDU": 26.27,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "32250.DAT"
+      ]
+    },
+    {
+      "name": "3749.DAT",
+      "events": 4,
+      "build": 0,
+      "pile": 4,
+      "maxDepthLDU": 21.77,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "2825.DAT"
+      ]
+    },
+    {
+      "name": "6632.DAT",
+      "events": 1,
+      "build": 0,
+      "pile": 1,
+      "maxDepthLDU": 12.85,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "32250.DAT"
+      ]
+    },
+    {
+      "name": "3749.DAT",
+      "events": 3,
+      "build": 0,
+      "pile": 3,
+      "maxDepthLDU": 11.92,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "32250.DAT"
+      ]
+    },
+    {
+      "name": "32193.DAT",
+      "events": 2,
+      "build": 0,
+      "pile": 2,
+      "maxDepthLDU": 7.47,
+      "maxBuildDepthLDU": 0,
+      "blockers": [
+        "2736.DAT"
+      ]
+    }
+  ],
+  "worstSwing": [
+    {
+      "name": "3705.DAT",
+      "swingDeg": 160.59
+    },
+    {
+      "name": "4519.DAT",
+      "swingDeg": 94.42
+    },
+    {
+      "name": "6632.DAT",
+      "swingDeg": 87.25
+    },
+    {
+      "name": "6536.DAT",
+      "swingDeg": 71.96
+    },
+    {
+      "name": "2736.DAT",
+      "swingDeg": 67.66
+    },
+    {
+      "name": "6553.DAT",
+      "swingDeg": 66.15
+    },
+    {
+      "name": "32015.DAT",
+      "swingDeg": 65.77
+    },
+    {
+      "name": "3749.DAT",
+      "swingDeg": 65.62
+    },
+    {
+      "name": "32123A.DAT",
+      "swingDeg": 63.78
+    },
+    {
+      "name": "32016.DAT",
+      "swingDeg": 63.24
+    }
+  ],
+  "model": "scrambler",
+  "layout": "grid"
+}

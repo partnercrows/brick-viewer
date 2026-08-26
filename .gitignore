@@ -3,3 +3,13 @@ samples/ldrawunf/
 samples/Result/
 scripts/.catalog-cache/
 scripts/.catalog-cache-log.txt
+
+# Audit runs. The `baseline` set is the reference every later stage is compared against, so
+# it is kept; per-stage tags are throwaway output of a local run.
+scripts/audit-results/*
+!scripts/audit-results/baseline/
+
+# Screen recordings produced by the app's own capture feature. These land in samples/ next to
+# the models they were recorded from, and there are hundreds of megabytes of them - they are
+# output, not source.
+*.mp4
