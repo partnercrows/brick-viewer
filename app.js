@@ -640,6 +640,30 @@ function updateLightForModelScale(scaleOverride) {
   dirLight.shadow.camera.near = Math.max(0.1, lightDist - scale * 3);
   dirLight.shadow.camera.far = lightDist + scale * 3;
   dirLight.shadow.camera.updateProjectionMatrix();
+
+  // Keep the shadow catcher strictly INSIDE the shadow frustum.
+  //
+  // A receiver that extends past the frustum edge leaves a hairline across the backdrop, and
+  // it is a VSM artifact specifically: the blur that makes those shadows smooth reads outside
+  // the depth map at the border, where the texture clamps, and turns the boundary into a
+  // visible step. Measured on Iron Man, a 13-unit brightness jump one pixel tall. PCF, PCF-soft
+  // and basic shadows all render it cleanly, but VSM is here for a reason — it filters the
+  // moving shadow continuously instead of switching between a few taps, which is what stops
+  // the shadow crawling as the model turns — so the fix belongs on the receiver, not the type.
+  //
+  // Enlarging the frustum and shrinking the blur each make the line go away too, and both were
+  // measured doing so. Neither is kept: they only push the border out of the current shot or
+  // soften it, and another camera angle brings it back. Ending the receiver before the border
+  // means there is no border to see from anywhere.
+  //
+  // Only the catcher shrinks. The visible floor stays as wide as it was, so the horizon does
+  // not move — and since the catcher is transparent except where something shadows it, ending
+  // it early costs nothing except shadows very far from the model, where there are none.
+  const catcherSize = shadowCatcher.geometry.parameters.width;
+  const catcherScale = (2 * frustumSize * SHADOW_CATCHER_FRUSTUM_FRACTION) / catcherSize;
+  shadowCatcher.scale.set(catcherScale, catcherScale, 1);
+  shadowCatcher.updateMatrixWorld(true);
+
   renderer.shadowMap.needsUpdate = true;
 }
 
@@ -672,6 +696,9 @@ const shadowCatcherMat = new THREE.ShadowMaterial({
   polygonOffsetFactor: -4,
   polygonOffsetUnits: -4,
 });
+// How much of the shadow frustum the catcher is allowed to cover. Just inside, so the blur
+// kernel at its edge still samples real depth rather than the clamped border.
+const SHADOW_CATCHER_FRUSTUM_FRACTION = 0.95;
 const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3, 64, 64), shadowCatcherMat);
 shadowCatcher.receiveShadow = true;
 ground.add(shadowCatcher);
@@ -6665,6 +6692,8 @@ window.__debug = {
   get assemblyPhase() { return assemblyPhase; },
   get explodeParts() { return explodeParts; },
   get driveWheels() { return driveWheels; },
+  get dirLight() { return dirLight; },
+  get ground() { return ground; },
   get connectionAxisByPair() { return connectionAxisByPair; },
   get driveKeys() { return [...driveKeys]; },
   get driveState() { return { ...driveState }; },
