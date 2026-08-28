@@ -34,6 +34,10 @@ const MODELS = {
   vespa: 'samples/10298-1 vespa.mpd',
   scrambler: 'samples/3057_a_scrambler.ldr',
   turtle: 'samples/In Progress/3223-1_Turtle.mpd',
+  // A 48-part Technic dump truck: axles, pins, bushes and beam holes, i.e. the case where a
+  // piece has to be inserted INTO another rather than set down on it. Added as a benchmark
+  // because it is where sideways-entering axles showed up.
+  dumptruck: 'samples/26082026/Repro/3057_i_dumptruck.ldr',
 };
 // Rain is excluded: it is a straight vertical drop that skips the arc and the collision
 // search entirely, so it measures a different code path, not a different configuration.
@@ -106,6 +110,8 @@ async function main() {
   const proxy = arg('proxy', null);
   const presnap = arg('presnap', null);
   const axisMode = arg('axisMode', null);
+  const seat = arg('seat', null);
+  const axialLock = arg('axialLock', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
   if (missing.length) console.warn(`skipping (file not found): ${missing.join(', ')}`);
@@ -131,7 +137,9 @@ async function main() {
         + `${clearance !== null ? `&clearance=${clearance}` : ''}`
         + `${proxy ? `&proxy=${proxy}` : ''}`
         + `${presnap !== null ? `&presnap=${presnap}` : ''}`
-        + `${axisMode ? `&axisMode=${axisMode}` : ''}`;
+        + `${axisMode ? `&axisMode=${axisMode}` : ''}`
+        + `${seat !== null ? `&seat=${seat}` : ''}`
+        + `${axialLock !== null ? `&axialLock=${axialLock}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
       const started = Date.now();
       try {

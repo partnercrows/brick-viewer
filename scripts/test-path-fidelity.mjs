@@ -27,6 +27,10 @@ const MODELS = {
   vespa: 'samples/10298-1 vespa.mpd',
   scrambler: 'samples/3057_a_scrambler.ldr',
   turtle: 'samples/In Progress/3223-1_Turtle.mpd',
+  // A 48-part Technic dump truck: axles, pins, bushes and beam holes, i.e. the case where a
+  // piece has to be inserted INTO another rather than set down on it. Added as a benchmark
+  // because it is where sideways-entering axles showed up.
+  dumptruck: 'samples/26082026/Repro/3057_i_dumptruck.ldr',
 };
 const MIME = {
   '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript',

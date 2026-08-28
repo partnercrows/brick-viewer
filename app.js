@@ -1491,9 +1491,7 @@ function computeRandomLayout(parts, center, clearRadius) {
 }
 
 function computeGridLayout(parts, center, clearRadius) {
-  const n = parts.length;
-  const cols = Math.ceil(Math.sqrt(n));
-  const rows = Math.ceil(n / cols);
+  const y = ground.position.y;
   // The per-cell padding is what keeps a piece from grazing its neighbours in the heap on
   // the way out. At 0.05 the grid packed tight enough that flights from the far cells ran
   // through the near ones and on into the build: measured on Iron Man (95/95 parts, per-part
@@ -1504,16 +1502,43 @@ function computeGridLayout(parts, center, clearRadius) {
   // The same loosening was tried on the neat ring layout and REJECTED: pile contacts fell
   // 10 -> 6 but build contacts rose 1 -> 3, and cutting through the model reads far worse
   // than brushing the heap.
+  //
+  // Laid out as TWO blocks, one either side of the model, rather than one block off to the
+  // right. What makes a heap read as far away is not the gap in front of it — that is set by
+  // clearRadius and is small — but how far the far corner ends up: a single square block of
+  // 95 pieces put its outermost piece nearly 11 times the model's own half size from the
+  // centre. Splitting it in two takes roughly a factor of sqrt(2) off each block's width, and
+  // the halves sit on opposite sides so neither has to reach as far. It also looks like how a
+  // person actually works, with the parts laid out either side of what they are building.
+  const perSide = Math.ceil(parts.length / 2);
+  const cols = Math.max(1, Math.ceil(Math.sqrt(perSide)));
+  const rows = Math.max(1, Math.ceil(perSide / cols));
+  // Sizing the cell to the PARTS rather than to the model was tried here and measured worse.
+  // The reasoning was that on a model whose pieces are large relative to the whole, cells come
+  // out narrower than the pieces and resolveLayoutOverlaps has to shove them apart, leaving
+  // the rows both untidy and spread. That is true, and fixing it makes the heap BIGGER, not
+  // smaller: 95 pieces that each need a wide cell need a wide grid, and Iron Man's outermost
+  // piece went from 8.8 to 13.6 times the model's half size. The floor on how compact a tidy
+  // grid can be is the total area of the pieces, and no arrangement of rows beats that.
   const cellSize = (modelMaxDim * 1.2) / Math.max(cols, rows) + modelMaxDim * 0.14;
-  const y = ground.position.y;
-  // shift the whole neat grid sideways, clear of the build zone, instead of centering
-  // it on top of where the main model is being assembled
-  const gridRadius = Math.hypot((cols * cellSize) / 2, (rows * cellSize) / 2);
-  const offsetX = clearRadius + gridRadius;
+  // Only the block's own HALF-WIDTH matters for how far sideways it starts, because it is
+  // offset along X alone. Using its diagonal instead — as this did — pushed it out by a
+  // further factor of about 1.4, which on a squarish block is a stretch of empty floor as
+  // wide as a good part of the block itself.
+  //
+  // Closing that gap does not risk the build zone: clearRadius is the model's own half
+  // footprint plus a 15% margin, and pushScatterClearOfBuildZone runs afterwards and moves any
+  // individual piece that still overlaps it. The guarantee lives there, not in this offset.
+  const offsetX = clearRadius + (cols * cellSize) / 2;
+
   return parts.map((part, i) => {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const x = center.x + offsetX + (col - (cols - 1) / 2) * cellSize;
+    // Alternating sides rather than first-half/second-half, so the two blocks fill evenly and
+    // pieces that are placed close together in the build also sit close together in the heap.
+    const side = i % 2 === 0 ? 1 : -1;
+    const indexOnSide = Math.floor(i / 2);
+    const col = indexOnSide % cols;
+    const row = Math.floor(indexOnSide / cols);
+    const x = center.x + side * (offsetX + (col - (cols - 1) / 2) * cellSize);
     const z = center.z + (row - (rows - 1) / 2) * cellSize;
     // Keep each part in its own REST orientation (not identity) — an LDraw part's
     // local frame rarely happens to already read as "sitting flat, right side up"
@@ -1948,12 +1973,16 @@ function computeMatingGraph(parts) {
     const forB = matings.get(b.part);
     if (!forA || !forB) return;
     if (!forA.has(b.part)) {
-      forA.set(b.part, { axis: axisA.clone(), precedence: false, kinds: [] });
+      forA.set(b.part, { axis: axisA.clone(), precedence: false, axial: false, kinds: [] });
       stats.pairs++;
     }
-    if (!forB.has(a.part)) forB.set(a.part, { axis: axisA.clone().negate(), precedence: false, kinds: [] });
+    if (!forB.has(a.part)) forB.set(a.part, { axis: axisA.clone().negate(), precedence: false, axial: false, kinds: [] });
     const edgeA = forA.get(b.part);
     const edgeB = forB.get(a.part);
+    // A shaft in a bore is a different kind of join from a stud in a socket, and the
+    // difference decides how the piece is allowed to travel: a stud can be brought down onto
+    // its socket from a range of directions, a shaft can only go in along the bore.
+    if (isAxialKind(a.kind) && isAxialKind(b.kind)) { edgeA.axial = true; edgeB.axial = true; }
     if (edgeA.kinds.length < 6) edgeA.kinds.push(`${a.kind}:${b.kind}`);
     if (edgeB.kinds.length < 6) edgeB.kinds.push(`${b.kind}:${a.kind}`);
     // Precedence is recorded on the side that has to come SECOND.
@@ -2085,7 +2114,7 @@ function mergeMatingIntoGraphs(parts, supports, contacts, matings, mode) {
       if (!edges) return;
       edges.forEach((edge, other) => {
         if (!contacts.has(other)) return;
-        axisByPair.get(part).set(other, edge.axis);
+        axisByPair.get(part).set(other, { axis: edge.axis, axial: edge.axial });
       });
     });
     return { axisByPair, added: 0, replaced: 0 };
@@ -2112,7 +2141,7 @@ function mergeMatingIntoGraphs(parts, supports, contacts, matings, mode) {
       contacts.get(part).add(other);
       contacts.get(other).add(part);
       if (edge.precedence) supports.get(part).add(other);
-      axisByPair.get(part).set(other, edge.axis);
+      axisByPair.get(part).set(other, { axis: edge.axis, axial: edge.axial });
     });
   });
   return { axisByPair, added, replaced };
@@ -2135,7 +2164,7 @@ function mergeMatingIntoGraphs(parts, supports, contacts, matings, mode) {
 // per-piece by the approach-axis search (computeApproachDirections), which picks a side
 // that is actually clear at the moment the piece flies rather than inferring one from a
 // global inside/outside ranking.
-function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1 }) {
+function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1, insertFirst = null }) {
   const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
   const indexByPart = new Map(parts.map((p, i) => [p, i]));
 
@@ -2144,6 +2173,19 @@ function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1 }) {
       const sa = (a.userData && typeof a.userData.startingBuildingStep === 'number') ? a.userData.startingBuildingStep : 0;
       const sb = (b.userData && typeof b.userData.startingBuildingStep === 'number') ? b.userData.startingBuildingStep : 0;
       if (sa !== sb) return sa - sb;
+    }
+    // Shafts before everything else they are otherwise tied with.
+    //
+    // A shaft can only enter along its bore, so unlike a brick it has no choice of direction
+    // to fall back on when that line fills up — and it fills up with the very pieces the shaft
+    // is holding together. Placed at its natural tier, an axle has to travel in through
+    // whatever has already been built along the bore; placed as soon as it is eligible, the
+    // line is still open. This is what a person does too: the pin goes in while you can still
+    // reach the hole.
+    if (insertFirst) {
+      const ia = insertFirst.has(a) ? 0 : 1;
+      const ib = insertFirst.has(b) ? 0 : 1;
+      if (ia !== ib) return ia - ib;
     }
     const pa = posByPart.get(a);
     const pb = posByPart.get(b);
@@ -2337,6 +2379,33 @@ const ROD_ELONGATION_MIN = 1.8;
 const APPROACH_STANDOFF_MIN_FACTOR = 2;
 const APPROACH_STANDOFF_MAX_FACTOR = 1.2;
 
+// A SHORT run-in for axial insertions was tried here and measured slightly worse (scrambler
+// grid 237 -> 248, dump truck 135 -> 168), so it is not used. Kept written down because the
+// reasoning is sound and only the outcome is not: the general stand-off is long in order to
+// make the final approach straight, an axial insertion is already exactly straight, and the
+// long corridor costs a shaft three times its own length of travel through whatever the model
+// has along that line. That should have paid and did not, which says the corridor length is
+// not what those events are about.
+//
+// UNUSED — kept for the note above.
+//
+// The general stand-off is deliberately generous, and the note above records why: with the
+// arrival control point far out, the curve holds its offset until late and then runs almost
+// straight in, which is what keeps a top-down approach clear. Shortening it globally made the
+// Vespa far worse.
+//
+// None of that reasoning applies to a shaft going into a bore. The long corridor buys a
+// straight final approach, and an axial insertion is already exactly straight — its direction
+// is the bore, not a compromise. What the long corridor costs, though, is real: an axle with
+// the general stand-off starts its run three times its own length back and travels that whole
+// distance in a straight line through whatever the model has along that line. On the Technic
+// models that is most of the build. A hand inserting an axle starts just outside the hole.
+const AXIAL_STANDOFF_FACTOR = 1.35;
+
+function axialStandoffForUnused(partMaxDim, medianDim) {
+  return Math.max(partMaxDim * AXIAL_STANDOFF_FACTOR, medianDim * 0.75);
+}
+
 function standoffFor(partMaxDim, medianDim, arcHeightBase) {
   return THREE.MathUtils.clamp(
     partMaxDim * 3,
@@ -2451,9 +2520,30 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
       // the exact direction measures worse: a stand-off placed diagonally makes the final
       // slide diagonal too, and this file already records that a shallow diagonal approach is
       // what clips most.
-      axesToScore = connectionAxisMode === 'cardinal'
-        ? aligned
-        : [[trueAxis.x, trueAxis.y, trueAxis.z], ...aligned];
+      if (e.connectionAxial && axialInsertionLock) {
+        // A shaft goes in along its bore, and that is geometry rather than preference. Every
+        // other direction is not a worse way in, it is an impossible one — no amount of clear
+        // space to the side lets an axle enter a beam sideways.
+        //
+        // The dimensional rod classifier below used to enforce this and was switched off for
+        // parts with a known mating axis, on the reasoning that a real axis supersedes an
+        // inferred one. That was half right: the axis it supplies is better, but dropping the
+        // RESTRICTION with it let the six cardinals back into the ranking, where they promptly
+        // won — an axle's target sits inside the beam's bounding box, so every direction
+        // scores as blocked and the ordering falls through to the listed one. Measured on the
+        // 3057 dump truck, 9 of 20 shaft-like pieces were arriving at right angles to their
+        // own length, which is the "part passes through instead of inserting" this is meant to
+        // prevent.
+        const primary = connectionAxisMode === 'cardinal'
+          ? aligned[0]
+          : [trueAxis.x, trueAxis.y, trueAxis.z];
+        // Both ends of the bore: if one is capped or obstructed the other may still be open.
+        axesToScore = [primary, [-primary[0], -primary[1], -primary[2]]];
+      } else {
+        axesToScore = connectionAxisMode === 'cardinal'
+          ? aligned
+          : [[trueAxis.x, trueAxis.y, trueAxis.z], ...aligned];
+      }
     } else if (isRod) {
       axesToScore = APPROACH_AXES.filter((axis) => axis[longAxisIndex] !== 0);
     } else {
@@ -2989,6 +3079,47 @@ const ASSEMBLY_CONFLICT = {
 };
 
 let lastAssemblyConflicts = [];
+let lastAxialPartCount = 0;
+
+// Past this much of the flight, a piece is no longer travelling TOWARDS its neighbours, it is
+// seating into them, and overlapping the ones it is joined to is what a join is.
+//
+// Obstacles are axis-aligned boxes around whole parts, so a Technic beam's box includes its
+// holes. An axle whose home is inside one of those holes therefore ends its flight inside the
+// obstacle, and the search counted every one of those samples as a collision. It cannot fix
+// them — that is where the part goes — so it burned through the whole candidate ladder and
+// kept the least bad option, which is how a piece ends up threaded through a beam rather than
+// slid into it.
+//
+// Only pairs that are genuinely JOINED are exempt, and only over this last stretch: the piece
+// still has to reach the hole without cutting through anything on the way, including through
+// the part it is about to join.
+let SEATING_EXEMPT_FROM = 0.85;
+// Whether a known shaft-in-bore join restricts the approach to its own axis.
+//
+// ON, and this one is a deliberate trade AGAINST the clipping metric rather than for it.
+//
+// With it off, a shaft is offered the six fixed axes alongside its real one, and it loses:
+// an axle's target sits inside the beam's bounding box, so every direction scores as blocked
+// and the ranking falls through to the listed order. Measured, 17 of 18 shafts on the 3057
+// dump truck and 14 of 20 on the scrambler were arriving ACROSS their own bore — entering the
+// beam through its wall instead of sliding into the hole. That is the defect this was reported
+// for, and it is not marginal; it is nearly every shaft in a Technic model.
+//
+// The audit could not see it. Penetration is measured with pairs that overlap at REST excluded,
+// because a stud genuinely does sit inside the brick above it — and an axle seated in a bore is
+// exactly such a pair. So the one metric that would have caught this is blind to it by
+// construction, and the numbers said the broken version was better.
+//
+// Turning it on costs real en-route clipping: dump truck neat 159 -> 257 build-through events,
+// scrambler grid 63 -> 237. Three attempts to recover that all measured worse still — a short
+// axial run-in (237 -> 248), and placing shafts as early as they are eligible (135 -> 225, plus
+// two more detached placements). The cause is build ORDER: a shaft can only travel along its
+// bore, and by the time it flies, that line has been filled in by the very pieces it fastens.
+// A person inserts the pin while the hole is still reachable. Fixing it properly needs the
+// accessibility-driven reordering that was left out of this pass; until then this is one
+// visible defect traded for a less specific one, chosen deliberately.
+let axialInsertionLock = true;
 
 // Levels of binary subdivision inside a segment whose swept envelope reached an obstacle.
 // 0 disables the between-samples check entirely, which is how its effect was isolated:
@@ -3151,6 +3282,8 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
           ? (c.scatterBoxUsable ? c.scatterWorldBox : null)
           : (absTime >= c.landTimeAbs ? (c.restBoxUsable ? c.restWorldBox : null) : null);
         if (!obstacle) continue;
+        // Seating into something this piece is actually joined to.
+        if (eased >= SEATING_EXEMPT_FROM && e.mateEntries && e.mateEntries.has(c)) continue;
         if (proxyOverlaps(e, sampleWorldPos, sampleHalf, obstacle)) {
           hits++;
           if (firstEasedT === null) firstEasedT = eased;
@@ -3588,6 +3721,20 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     const box = getRestWorldAABB(part);
     return !box.isEmpty() && (box.min.y - ground.position.y) <= groundContactTol;
   };
+  // Parts joined to something by a shaft-in-bore, which is the join that cannot choose its
+  // approach direction and therefore cannot wait.
+  const axialParts = new Set();
+  connectionAxisByPair.forEach((edges, part) => {
+    edges.forEach((edge) => { if (edge && edge.axial) axialParts.add(part); });
+  });
+  lastAxialPartCount = axialParts.size;
+
+  // Placing shafts as early as they are eligible was tried and measured worse on every
+  // configuration (dump truck grid 135 -> 225 build-through, and it cost two more detached
+  // placements), so insertFirst stays unused. The reasoning still looks right — a shaft cannot
+  // choose its direction, so it cannot afford to wait while its bore fills up — which suggests
+  // what is missing is not a better tie-break but the accessibility check that would tell the
+  // order WHICH shafts are actually about to be sealed in.
   const tierCompare = buildTierComparator(targetParts, {
     preferBuildStep: !preferHeight,
     heightTolerance: Math.max(medianDim * 0.15, 1),
@@ -3610,17 +3757,22 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   let axisFromMating = 0;
   explodeParts.forEach((e) => {
     e.connectionAxis = null;
+    e.connectionAxial = false;
+    // Every part this one is genuinely joined to. Its final resting volume is SUPPOSED to
+    // overlap these, so the collision search must not read seating into them as clipping.
+    e.mates = new Set();
     const edges = connectionAxisByPair.get(e.part);
     if (!edges || !edges.size) return;
     const own = slotOf.get(e.part);
     let bestSlot = Infinity;
-    let bestAxis = null;
-    edges.forEach((axis, other) => {
+    let best = null;
+    edges.forEach((edge, other) => {
+      e.mates.add(other);
       const slot = slotOf.get(other);
       if (slot === undefined || slot >= own) return;   // not yet placed when this piece flies
-      if (slot < bestSlot) { bestSlot = slot; bestAxis = axis; }
+      if (slot < bestSlot) { bestSlot = slot; best = edge; }
     });
-    if (bestAxis) { e.connectionAxis = bestAxis; axisFromMating++; }
+    if (best) { e.connectionAxis = best.axis; e.connectionAxial = !!best.axial; axisFromMating++; }
   });
   lastConnectionAxisCount = axisFromMating;
 
@@ -3640,6 +3792,13 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
 
   rodAxisDisagreements = [];
   computeAssemblyNeighbors(explodeParts, partMaxDims, medianDim, arcHeight);
+  // Resolved once, after neighbours are known: the collision inner loop runs millions of
+  // times and must not be doing Set lookups on Object3D references.
+  explodeParts.forEach((e) => {
+    e.mateEntries = new Set();
+    if (!e.mates) return;
+    (e.nearby || []).forEach((c) => { if (e.mates.has(c.part)) e.mateEntries.add(c); });
+  });
   computeApproachDirections(explodeParts, {
     perPartDuration,
     groundY: ground.position.y,
@@ -5777,6 +5936,8 @@ async function runAuditMode(params) {
     // Graph mode is not a UI control, so it is validated the same way rather than assigned
     // blindly: a typo here would silently measure the default mode under another name.
     if (params.get('presnap')) presnapEnabled = params.get('presnap') === '1';
+    if (params.get('seat')) SEATING_EXEMPT_FROM = Number(params.get('seat'));
+    if (params.get('axialLock')) axialInsertionLock = params.get('axialLock') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
       if (CONNECTION_AXIS_MODES.indexOf(axisMode) === -1) throw new Error(`unknown axisMode "${axisMode}"`);
@@ -6923,6 +7084,7 @@ window.__debugAudit = async function (opts = {}) {
     peakOverMeanSpeed: stat(peakOverMean),
     liftJump: stat(jumps),
     unattachedPlacements: lastUnattachedPlacements,
+    axialParts: lastAxialPartCount,
     assemblyConflicts: lastAssemblyConflicts.length,
     assemblyConflictsByReason: lastAssemblyConflicts.reduce((acc, c) => {
       acc[c.reason] = (acc[c.reason] || 0) + 1;
