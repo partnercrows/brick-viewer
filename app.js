@@ -2446,6 +2446,15 @@ const REPAIR_MAX_MOVES_FRACTION = 0.25;
 //   0.35         1583   5
 //   0.5          1660   6
 //   unlimited    1465   7
+// Re-swept after the repair was narrowed to shafts, since the original reason for limiting it
+// was the disruption of 361 promotions and that no longer applies. Total over the two Technic
+// models, and detached on the dump truck:
+//   0.2   1502   5     0.5   1662   6     unlimited   1339   6
+// Unlimited wins the total again, on the strength of the scrambler alone (617 -> 353), and
+// again loses on the model this was reported against: the dump truck goes 885 -> 986 and picks
+// up a detached placement. The pattern is consistent enough to be worth naming — a long
+// promotion buys one model a lot and costs another steadily — and until there is a way to tell
+// which case is which, the setting that protects the reported model wins.
 // Unlimited wins on the total and loses everywhere it matters: it takes the dump truck — the
 // model this was reported against — from 135 to 197 on grid and 177 to 234 on random, and puts
 // two more pieces in mid-air, all to buy a large improvement on one other model. 0.2 improves
