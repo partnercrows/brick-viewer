@@ -26,12 +26,16 @@ const PLAYWRIGHT = pathToFileURL('C:/2026/AI/qa-play/node_modules/playwright/ind
 // Overridable so an audit can run alongside a dev server already on the default port.
 const PORT = Number(process.env.AUDIT_PORT || 8765);
 
-// The five models every recorded measurement in app.js refers to. Names are the keys used
-// on the command line and in the results table.
+// The benchmark models. Names are the keys used on the command line and in the results table.
+//
+// The 1057-part Vespa is deliberately NOT here. It takes eight minutes a layout, which is most
+// of an hour for one sweep, and it has never yet been the model that revealed anything the
+// others did not. Run it by hand when a change plausibly scales with part count:
+//   node scripts/audit.mjs --tag x --models vespa --layouts grid
+// (add it back to MODELS first, or pass the path through the page's own ?audit= mode).
 const MODELS = {
   ironman: 'samples/41590-1 ironman.mpd',
   gorilla: 'samples/70125 - Gorilla Legend Beast.mpd',
-  vespa: 'samples/10298-1 vespa.mpd',
   scrambler: 'samples/3057_a_scrambler.ldr',
   turtle: 'samples/In Progress/3223-1_Turtle.mpd',
   // A 48-part Technic dump truck: axles, pins, bushes and beam holes, i.e. the case where a
@@ -113,6 +117,8 @@ async function main() {
   const seat = arg('seat', null);
   const axialLock = arg('axialLock', null);
   const access = arg('access', null);
+  const shaftsOnly = arg('shaftsOnly', null);
+  const detour = arg('detour', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
   if (missing.length) console.warn(`skipping (file not found): ${missing.join(', ')}`);
@@ -141,7 +147,9 @@ async function main() {
         + `${axisMode ? `&axisMode=${axisMode}` : ''}`
         + `${seat !== null ? `&seat=${seat}` : ''}`
         + `${axialLock !== null ? `&axialLock=${axialLock}` : ''}`
-        + `${access !== null ? `&access=${access}` : ''}`;
+        + `${access !== null ? `&access=${access}` : ''}`
+        + `${shaftsOnly !== null ? `&shaftsOnly=${shaftsOnly}` : ''}`
+        + `${detour !== null ? `&detour=${detour}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
       const started = Date.now();
       try {

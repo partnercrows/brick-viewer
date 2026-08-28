@@ -3169,10 +3169,10 @@ function buildArcLengthTable(e, presnapScale = 0) {
     ? e.arcTable
     : new Float32Array(ARC_TABLE_SEGMENTS + 1);
   table[0] = 0;
-  evaluateFlightPath(arcSampleA, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, 0);
+  evaluatePath(arcSampleA, e, 0, false);
   let total = 0;
   for (let i = 1; i <= ARC_TABLE_SEGMENTS; i++) {
-    evaluateFlightPath(arcSampleB, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, i / ARC_TABLE_SEGMENTS);
+    evaluatePath(arcSampleB, e, i / ARC_TABLE_SEGMENTS, false);
     total += arcSampleA.distanceTo(arcSampleB);
     table[i] = total;
     arcSampleA.copy(arcSampleB);
@@ -3339,6 +3339,79 @@ function flightTimeForProgress(e, target, easeFn) {
     if (flightProgressOf(e, mid, easeFn) < target) lo = mid; else hi = mid;
   }
   return (lo + hi) / 2;
+}
+
+// --- Carrying a piece over, rather than cutting the corner ----------------------------
+// A single cubic blends "rise out of the heap" and "slide in along the join" into one curve,
+// and a curve that has to do both cuts the corner between them. For a piece landing on top
+// that is harmless: the corner it cuts is empty air. For a piece joining from the side it is
+// not — the curve leans in early and crosses whatever sits beside the target, which is where
+// the deep penetrations come from (measured up to 118 LDU on the Vespa, i.e. six studs of
+// solid brick).
+//
+// A person carries the piece up, over, down beside where it goes, and only then moves it in.
+// That is three phases and one cubic cannot express it. So when nothing else works, the path
+// gets a waypoint directly above its stand-off point and becomes two cubics: up and over to
+// the waypoint, then down and in. The second segment still arrives exactly along the approach
+// axis, so everything the stand-off buys is preserved.
+//
+// The tangents are made continuous at the waypoint by reflecting the control points about it,
+// so there is no visible corner despite the path being in two pieces.
+function applyDetour(e, heightAboveStandoff) {
+  if (!e.detourWorld) {
+    e.detour = new THREE.Vector3();
+    e.detourWorld = new THREE.Vector3();
+    e.dA1 = new THREE.Vector3(); e.dA2 = new THREE.Vector3();
+    e.dB1 = new THREE.Vector3();
+    e.dA1World = new THREE.Vector3(); e.dA2World = new THREE.Vector3();
+    e.dB1World = new THREE.Vector3();
+  }
+  // The waypoint: above the point the final slide starts from.
+  e.detour.copy(e.ctrl2).addScaledVector(e.localUp, heightAboveStandoff);
+  e.detourWorld.copy(e.ctrl2World);
+  e.detourWorld.y += heightAboveStandoff;
+
+  // Segment one, out of the heap and across to the waypoint.
+  e.dA1.copy(e.fromPos).lerp(e.detour, DEPARTURE_LATERAL_FRACTION).addScaledVector(e.localUp, e.liftHeight);
+  e.dA1World.copy(e.restWorldFromPos).lerp(e.detourWorld, DEPARTURE_LATERAL_FRACTION);
+  e.dA1World.y += e.liftHeight;
+  // Arrive at the waypoint travelling horizontally, so the turn downward happens there.
+  const approachBack = detourScratch.copy(e.approachLocal).multiplyScalar(heightAboveStandoff * 0.5);
+  e.dA2.copy(e.detour).add(approachBack);
+  e.dA2World.copy(e.detourWorld).addScaledVector(e.approachWorld, heightAboveStandoff * 0.5);
+  // Segment two leaves the waypoint along the reflection of that, which is what makes the
+  // tangent continuous across the join.
+  e.dB1.copy(e.detour).sub(approachBack);
+  e.dB1World.copy(e.detourWorld).addScaledVector(e.approachWorld, -heightAboveStandoff * 0.5);
+
+  e.hasDetour = true;
+}
+const detourScratch = new THREE.Vector3();
+
+function clearDetour(e) { e.hasDetour = false; }
+
+// The one path evaluator. Straight through to the single cubic unless the piece has a
+// waypoint, in which case the parameter is split between the two segments.
+//
+// Everything goes through here — the runtime, the arc-length table, the collision sampler and
+// the fidelity probe — for the same reason the pacing has one function: the moment two of them
+// disagree about the shape of the path, every collision result taken from it is worthless.
+function evaluatePath(out, e, u, world) {
+  if (!e.hasDetour) {
+    return world
+      ? evaluateFlightPath(out, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldOrigin, u)
+      : evaluateFlightPath(out, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, u);
+  }
+  if (u <= 0.5) {
+    const v = u * 2;
+    return world
+      ? evaluateFlightPath(out, e.restWorldFromPos, e.dA1World, e.dA2World, e.detourWorld, v)
+      : evaluateFlightPath(out, e.fromPos, e.dA1, e.dA2, e.detour, v);
+  }
+  const v = (u - 0.5) * 2;
+  return world
+    ? evaluateFlightPath(out, e.detourWorld, e.dB1World, e.ctrl2World, e.restWorldOrigin, v)
+    : evaluateFlightPath(out, e.detour, e.dB1, e.ctrl2, e.toPos, v);
 }
 
 // Cubic Bezier evaluation, allocation-free — called per part per frame.
@@ -3543,6 +3616,8 @@ let accessOrderingEnabled = true;
 let lastContactVerify = { checked: 0, dropped: 0, ms: 0 };
 // Whether box-adjacent contacts are checked against real surfaces before being believed.
 let contactVerifyEnabled = true;
+// Whether the sealed-in repair is limited to shafts. See the note above it.
+let repairShaftsOnly = true;
 
 // Past this much of the flight, a piece is no longer travelling TOWARDS its neighbours, it is
 // seating into them, and overlapping the ones it is joined to is what a join is.
@@ -3589,6 +3664,10 @@ let axialInsertionLock = true;
 // with it off, real clipping was WORSE (Iron Man grid 127 vs 101, neat 174 vs 157), because
 // finding the crossings between samples is what makes the search work harder for those paths.
 const SWEEP_REFINE_DEPTH = 3;
+// Waypoint heights above the stand-off point, as multiples of the natural arc height.
+const DETOUR_HEIGHTS = [0.6, 1.2];
+let detourEnabled = true;
+let lastDetourCount = 0;
 
 // Clearance added to the moving part's box on every side, in LDU.
 //
@@ -3661,6 +3740,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   const envHalfB = new THREE.Vector3();
   const midPos = new THREE.Vector3();
   const midHalf = new THREE.Vector3();
+  lastDetourCount = 0;
   const dryRunOrder = [...entries].sort((a, b) => a.delay - b.delay);
 
   // Built before the candidate search, once per entry: the orientation schedule depends only
@@ -3682,10 +3762,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   // that volume reaches on each axis. Shared by the per-sample test and by the sub-sampling
   // that closes the gaps between samples, so both look at the same geometry.
   function proxySample(e, eased, outCentre, outHalf) {
-    evaluateFlightPath(
-      outCentre, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldOrigin,
-      arcProgressToParam(e, eased)
-    );
+    evaluatePath(outCentre, e, arcProgressToParam(e, eased), true);
     proxyAt(e, eased, outHalf, proxyCentreOffset);
     outCentre.add(proxyCentreOffset);
     // localUp is world +Y expressed in parent space, so in world space the bob is vertical.
@@ -3848,6 +3925,17 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     [0.55, 0.3, 0.12, 0].forEach((factor) =>
       candidates.push({ lift: maxLift, axis: ranking[0], standoff: baseStandoff * factor, axisRank: 0 })
     );
+    // Last: carry it over and lower it in. Offered only after every single-curve option has
+    // failed, because a two-segment path is a bigger departure from the plain arc than any
+    // amount of extra height, and most pieces never need it.
+    if (detourEnabled) {
+      axesToTry.forEach((axis, axisRank) => {
+        DETOUR_HEIGHTS.forEach((factor) => candidates.push({
+          lift: maxLift, axis, standoff: baseStandoff, axisRank,
+          detour: arcHeightBase * factor,
+        }));
+      });
+    }
 
     // Lowest clearance first, and for each height every plausible approach side before
     // adding more height — so a piece that just needed to come in from another side is not
@@ -3861,15 +3949,18 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     // narrowing the escalation range (see COLLISION_ARC_BUMP_FACTOR) is what makes the
     // sequence even without exaggerating every arc.
     candidates.sort((x, y) =>
+      ((x.detour ? 1 : 0) - (y.detour ? 1 : 0)) ||
       (x.lift - y.lift) ||
       (x.axisRank - y.axisRank) ||
-      (y.standoff - x.standoff)
+      (y.standoff - x.standoff) ||
+      ((x.detour || 0) - (y.detour || 0))
     );
 
     const apply = (cfg) => {
       e.liftHeight = cfg.lift;
       applyApproach(e, cfg.axis, cfg.standoff);
       applyFlightLift(e);
+      if (cfg.detour) applyDetour(e, cfg.detour); else clearDetour(e);
       // Rebuilt per candidate: the mapping depends on the curve's shape, and each
       // candidate reshapes it. Without this the search would score every candidate through
       // whichever shape happened to be measured last.
@@ -3884,11 +3975,17 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       // all" test compares against, and an aborted count is not comparable.
       const cost = pathCost(e, best === null ? undefined : best.cost).hits;
       if (e.firstCandidateCost === Infinity) e.firstCandidateCost = cost;
-      if (cost === 0) { e.conflict = null; prevLift = cfg.lift; return; } // clear — keep it
+      if (cost === 0) {
+        e.conflict = null;
+        prevLift = cfg.lift;
+        if (cfg.detour) lastDetourCount++;
+        return;   // clear — keep it
+      }
       if (best === null || cost < best.cost) best = { cfg, cost };
     }
     apply(best.cfg);
     prevLift = best.cfg.lift;
+    if (best.cfg.detour) lastDetourCount++;
 
     // Nothing was clear. Keep the least-bad route, as before, but record what beat it —
     // and only when what remains is substantial.
@@ -4239,10 +4336,12 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     // rarely sealed in any real sense; a shaft has exactly one, along its bore, and is sealed
     // the moment anything lands in that line. Restricting the repair to the pieces that
     // genuinely cannot choose another way keeps it to a handful per model.
-    const repairable = new Set();
-    connectionAxisByPair.forEach((edges, part) => {
-      edges.forEach((edge) => { if (edge && edge.axial) repairable.add(part); });
-    });
+    const repairable = repairShaftsOnly ? new Set() : null;
+    if (repairable) {
+      connectionAxisByPair.forEach((edges, part) => {
+        edges.forEach((edge) => { if (edge && edge.axial) repairable.add(part); });
+      });
+    }
 
     const repaired = repairSealedPlacements(buildOrder, {
       supportGraph, contactGraph, accessAxes, accessStandoff, accessExempt, medianDim,
@@ -6455,6 +6554,8 @@ async function runAuditMode(params) {
     if (params.get('axialLock')) axialInsertionLock = params.get('axialLock') === '1';
     if (params.get('access')) accessOrderingEnabled = params.get('access') === '1';
     if (params.get('verify')) contactVerifyEnabled = params.get('verify') === '1';
+    if (params.get('shaftsOnly')) repairShaftsOnly = params.get('shaftsOnly') === '1';
+    if (params.get('detour')) detourEnabled = params.get('detour') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
       if (CONNECTION_AXIS_MODES.indexOf(axisMode) === -1) throw new Error(`unknown axisMode "${axisMode}"`);
@@ -6832,10 +6933,7 @@ window.__debugPathFidelity = function (samples = 24) {
       const t = k / (samples - 1);
       if (!window.__debugPoseAt(e.delay + t * duration)) continue;
       const eased = flightProgressOf(e, t, easeFn);
-      evaluateFlightPath(
-        predicted, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldOrigin,
-        arcProgressToParam(e, eased)
-      );
+      evaluatePath(predicted, e, arcProgressToParam(e, eased), true);
       predicted.y += flightBobOffset(e, eased, flightStyleEl.value, explodeState.arcHeight);
       e.part.getWorldPosition(actual);
       const err = actual.distanceTo(predicted);
@@ -7602,6 +7700,7 @@ window.__debugAudit = async function (opts = {}) {
     liftJump: stat(jumps),
     unattachedPlacements: lastUnattachedPlacements,
     axialParts: lastAxialPartCount,
+    detours: lastDetourCount,
     contactsChecked: lastContactVerify.checked,
     contactsDropped: lastContactVerify.dropped,
     contactVerifyMs: lastContactVerify.ms,
@@ -7688,7 +7787,7 @@ function stepSimulation(dt, isRecordingStep) {
         // Eased progress is a fraction of the DISTANCE, mapped to the curve parameter that
         // has covered it, so the piece keeps an even pace along the curve instead of
         // crawling through the middle and rushing the end (see buildArcLengthTable).
-        evaluateFlightPath(e.part.position, e.fromPos, e.ctrl1, e.ctrl2, e.toPos, arcProgressToParam(e, eased));
+        evaluatePath(e.part.position, e, arcProgressToParam(e, eased), false);
       } else {
         e.part.position.lerpVectors(e.fromPos, e.toPos, eased);
       }

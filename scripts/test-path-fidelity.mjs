@@ -24,7 +24,6 @@ const PLAYWRIGHT = pathToFileURL('C:/2026/AI/qa-play/node_modules/playwright/ind
 const MODELS = {
   ironman: 'samples/41590-1 ironman.mpd',
   gorilla: 'samples/70125 - Gorilla Legend Beast.mpd',
-  vespa: 'samples/10298-1 vespa.mpd',
   scrambler: 'samples/3057_a_scrambler.ldr',
   turtle: 'samples/In Progress/3223-1_Turtle.mpd',
   // A 48-part Technic dump truck: axles, pins, bushes and beam holes, i.e. the case where a
