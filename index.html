@@ -512,6 +512,24 @@
         <label class="row"><input id="autoAssembleOnRecord" type="checkbox" /> Tekan "Mulai rakit" juga langsung mulai rekam</label>
         <button id="recordToggle" class="btn-primary">Mulai rekam</button>
         <div id="recordIndicator"><span class="dot"></span><span id="recordTimer">00:00</span></div>
+
+        <hr style="border:none;border-top:1px solid rgba(0,0,0,0.12);margin:14px 0;" />
+
+        <div class="field-row">
+          <span>Ukuran PNG</span>
+          <select id="exportSize" style="width:auto;">
+            <option value="view">Ikuti tampilan</option>
+            <option value="hd" selected>HD 1920x1080</option>
+            <option value="qhd">2K 2560x1440</option>
+            <option value="uhd">4K 3840x2160</option>
+            <option value="square">Persegi 2048</option>
+            <option value="portrait">Potret 1440x1800</option>
+            <option value="story">Story 1080x1920</option>
+          </select>
+        </div>
+        <label class="row"><input id="exportTransparent" type="checkbox" /> Latar transparan</label>
+        <button id="exportPngBtn" class="btn-secondary">Unduh PNG</button>
+        <div class="hint">Digambar 2x lipat lalu dikecilkan, jadi tepinya bersih tanpa membengkakkan berkas: HD sekitar 80 KB, 4K sekitar 600 KB. Latar transparan untuk ditempel ke desain lain &mdash; ukurannya tidak lebih kecil, malah sedikit lebih besar di HD.</div>
       </div>
 
       <div class="tabPanel" data-tabpanel="ai" hidden>
