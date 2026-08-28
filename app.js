@@ -2524,8 +2524,38 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
   //
   // What does work is leaving this loop alone and repairing its output afterwards, where a
   // piece can be moved EARLIER rather than later. See repairSealedPlacements.
+  // Prefer a piece that touches what is already built over one that merely stands on the
+  // floor.
+  //
+  // Being on the ground makes a piece eligible with no neighbour at all, which is right — a
+  // build has to start somewhere — but it applies to every grounded piece, not just the first.
+  // So the order was free to start a second and third island in other corners of the baseplate
+  // and only join them up later, and a piece opening a fresh island lands touching nothing.
+  // Measured, that is most of what remains: the Gorilla's second and third pieces both had a
+  // partner at 0 LDU that was not placed until much later, and the same on the Turtle.
+  //
+  // Grounded-only eligibility stays as the fallback, because it is what lets the very first
+  // piece go down and what recovers when the contact graph cannot connect the model.
+  const pickAttachedFirst = (pool) => {
+    let bestTouching = null;
+    let bestGrounded = null;
+    for (const p of pool) {
+      if (placed.has(p)) continue;
+      let touches = false;
+      for (const c of contactGraph.get(p)) {
+        if (placed.has(c)) { touches = true; break; }
+      }
+      if (touches) {
+        if (bestTouching === null || tierCompare(p, bestTouching) < 0) bestTouching = p;
+      } else if (bestGrounded === null || tierCompare(p, bestGrounded) < 0) {
+        bestGrounded = p;
+      }
+    }
+    return bestTouching || bestGrounded;
+  };
+
   while (result.length < parts.length) {
-    let next = pickFrom(frontier);
+    let next = pickAttachedFirst(frontier);
     if (next === null) {
       // Nothing is both supported and attached, so SOMETHING has to give — deferring is
       // not an option here, since nothing can become attachable until another piece goes
@@ -6905,6 +6935,10 @@ const STUD_INSIDE_TOLERANCE_LDU = 1;
 // against another and for finding which neighbours a specific piece is fighting; it is not a
 // count of pieces that visibly clip. For that, run the audit harness, which measures real
 // triangles — see scripts/audit.mjs.
+// Exposes the cached rest-pose vertex set, so a probe can measure real surface distances
+// without reimplementing how a part's geometry is gathered.
+window.__debugRestVerts = function (part) { return getRestWorldVertices(part); };
+
 window.__debugConflicts = function () {
   return {
     total: lastAssemblyConflicts.length,
