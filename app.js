@@ -8248,6 +8248,7 @@ const DRIVE_MAX_STEP = 1 / 30;    // seconds; longest frame integrated as one st
 let driveActive = false;
 let driveWheels = [];
 let driveBase = null;
+let driveForwardLocal = new THREE.Vector3(0, 0, 1);
 const driveKeys = new Set();
 const driveState = { x: 0, z: 0, heading: 0, speed: 0, y: 0, vy: 0, steer: 0, airborne: false };
 
@@ -8353,7 +8354,12 @@ function collectDriveWheels(parts) {
   });
 
   groupConcentricWheels(wheels);
-  return wheels;
+
+  // Which way the vehicle points, in WORLD space. Its long horizontal axis — a car is longer
+  // than it is wide, and that holds for anything with wheels — signed toward the end the
+  // steering wheels are on, since that is the front by definition here.
+  const forwardWorld = new THREE.Vector3(forwardIsX ? 1 : 0, 0, forwardIsX ? 0 : 1);
+  return { wheels, forwardWorld };
 }
 
 // A rim inside a tyre is one wheel, not two.
@@ -8395,8 +8401,17 @@ function setDriveMode(on) {
     explodeParts.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); });
     model.updateMatrixWorld(true);
 
-    driveWheels = collectDriveWheels(explodeParts.map((e) => e.part));
-    driveBase = { pos: model.position.clone(), rotY: model.rotation.y };
+    const collected = collectDriveWheels(explodeParts.map((e) => e.part));
+    driveWheels = collected.wheels;
+    // Held in the MODEL's own space and put back through its matrix each frame, rather than
+    // rebuilt from sin/cos of the heading. The model root carries LDraw's Y-down flip, so a
+    // heading applied as rotation.y does not turn about world up in the direction the raw
+    // angle suggests; reading the direction out of the matrix that is actually in force cannot
+    // get that wrong, whatever rotations sit above it.
+    driveForwardLocal = collected.forwardWorld.clone()
+      .transformDirection(new THREE.Matrix4().copy(model.matrixWorld).invert())
+      .normalize();
+    driveBase = { pos: model.position.clone(), quat: model.quaternion.clone() };
     Object.assign(driveState, { x: 0, z: 0, heading: 0, speed: 0, y: 0, vy: 0, steer: 0, airborne: false });
     driveActive = true;
     // The checkbox keeps focus after being clicked, and a focused control swallows the space
@@ -8411,7 +8426,7 @@ function setDriveMode(on) {
     driveKeys.clear();
     if (model && driveBase) {
       model.position.copy(driveBase.pos);
-      model.rotation.y = driveBase.rotY;
+      model.quaternion.copy(driveBase.quat);
     }
     // Put every wheel back exactly where the assembly left it.
     driveWheels.forEach((w) => {
@@ -8430,6 +8445,8 @@ const driveSpinQuat = new THREE.Quaternion();
 const driveSteerQuat = new THREE.Quaternion();
 const driveTurnQuat = new THREE.Quaternion();
 const driveOffset = new THREE.Vector3();
+const driveHeadingDir = new THREE.Vector3();
+const driveHeadingQuat = new THREE.Quaternion();
 const driveUpAxis = new THREE.Vector3(0, 1, 0);
 
 function stepDrive(rawDt) {
@@ -8464,8 +8481,25 @@ function stepDrive(rawDt) {
   driveState.steer += (steerTarget - driveState.steer) * (1 - Math.exp(-DRIVE_STEER_RETURN * dt));
 
   const travel = driveState.speed * dt;
-  driveState.x += Math.sin(driveState.heading) * travel;
-  driveState.z += Math.cos(driveState.heading) * travel;
+  // Turn first, so the direction read below is the one the model is facing THIS frame.
+  //
+  // Applied as a rotation about the PARENT's up axis rather than by setting rotation.y. The
+  // model root carries LDraw's Y-down flip, so its local +Y points at world down and a
+  // rotation.y of +58 degrees turned the vehicle 30 degrees the other way — steering left sent
+  // it right. Pre-multiplying a rotation about the axis that is actually up cannot invert,
+  // whatever rotations the model itself carries.
+  driveHeadingQuat.setFromAxisAngle(driveUpAxis, driveState.heading);
+  model.quaternion.copy(driveBase.quat).premultiply(driveHeadingQuat);
+  model.updateMatrix();
+  // The vehicle's own forward, expressed in the space its position lives in. This is the fix
+  // for driving sideways: the long axis was worked out but only ever used to pick which wheels
+  // steer, while the movement itself always ran along world +Z regardless of which way the
+  // model was actually pointing.
+  driveHeadingDir.copy(driveForwardLocal).transformDirection(model.matrix);
+  driveHeadingDir.y = 0;
+  if (driveHeadingDir.lengthSq() < 1e-9) driveHeadingDir.set(0, 0, 1); else driveHeadingDir.normalize();
+  driveState.x += driveHeadingDir.x * travel;
+  driveState.z += driveHeadingDir.z * travel;
 
   if (driveKeys.has(' ') && !driveState.airborne) {
     driveState.vy = DRIVE_JUMP_SPEED;
@@ -8482,7 +8516,6 @@ function stepDrive(rawDt) {
     driveBase.pos.y + driveState.y,
     driveBase.pos.z + driveState.z
   );
-  model.rotation.y = driveBase.rotY + driveState.heading;
 
   // Wheels turn by the distance covered rather than by a fixed rate, so they stay in step with
   // the ground however fast the model is going — the thing that reads as wrong the instant it
