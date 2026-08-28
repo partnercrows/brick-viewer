@@ -516,6 +516,19 @@
         <hr style="border:none;border-top:1px solid rgba(0,0,0,0.12);margin:14px 0;" />
 
         <label class="row"><input id="driveMode" type="checkbox" /> Mode gerak (WASD + Space)</label>
+        <div class="field-row">
+          <span>Arah depan</span>
+          <select id="driveForward" style="width:auto;">
+            <option value="auto" selected>Otomatis</option>
+            <option value="+x">+X</option>
+            <option value="-x">&minus;X</option>
+            <option value="+z">+Z</option>
+            <option value="-z">&minus;Z</option>
+          </select>
+        </div>
+        <div class="hint">Otomatis memakai sisi terpanjang model, tapi ujung mana yang jadi <i>hidung</i> hanya bisa ditebak &mdash; kalau W ternyata mundur atau A/D tertukar, pilih arahnya di sini. Status bar menyebut arah yang sedang dipakai.</div>
+        <label class="row"><input id="driveFly" type="checkbox" /> Tahan Space untuk terbang</label>
+        <div class="hint">Tanpa ini Space adalah lompat sekali tekan. Dengan ini Space jadi dorongan naik selama ditahan, dan turun begitu dilepas. Roda berhenti digerakkan saat melayang &mdash; tidak ada lantai untuk digigit.</div>
         <div class="hint">Menjalankan model yang sudah jadi: <b>W/S</b> maju-mundur, <b>A/D</b> belok, <b>Space</b> lompat. Roda dikenali dari nomor part, dan berputar mengikuti jarak tempuh &mdash; bukan laju tetap &mdash; jadi tetap sinkron dengan lantai. Roda depan ikut membelok.</div>
 
         <hr style="border:none;border-top:1px solid rgba(0,0,0,0.12);margin:14px 0;" />

@@ -389,6 +389,8 @@ const watermarkLogoNameEl = document.getElementById('watermarkLogoName');
 const clearWatermarkBtn = document.getElementById('clearWatermark');
 const recordAspectEl = document.getElementById('recordAspect');
 const driveModeEl = document.getElementById('driveMode');
+const driveForwardEl = document.getElementById('driveForward');
+const driveFlyEl = document.getElementById('driveFly');
 const exportSizeEl = document.getElementById('exportSize');
 const exportTransparentEl = document.getElementById('exportTransparent');
 const exportPngBtn = document.getElementById('exportPngBtn');
@@ -6439,6 +6441,15 @@ function syncScatterLayoutAvailability() {
 recordAspectEl.addEventListener('change', () => applyAspectPreset(recordAspectEl.value));
 
 driveModeEl.addEventListener('change', () => setDriveMode(driveModeEl.checked));
+driveForwardEl.addEventListener('change', () => {
+  // Re-enter the mode so the new front is picked up, including which wheels steer. Cheap, and
+  // it puts the model back at its starting spot, which is what you want while working out
+  // which direction is which.
+  if (!driveActive) return;
+  setDriveMode(false);
+  driveModeEl.checked = true;
+  setDriveMode(true);
+});
 
 exportPngBtn.addEventListener('click', exportPNG);
 
@@ -8244,11 +8255,18 @@ const DRIVE_STEER_RETURN = 6;     // per second, how fast the steering centres i
 const DRIVE_GRAVITY = 2600;       // LDU/s^2
 const DRIVE_JUMP_SPEED = 780;     // LDU/s
 const DRIVE_MAX_STEP = 1 / 30;    // seconds; longest frame integrated as one step
+// Hold-to-fly. Lift has to beat gravity for the model to climb at all, and the margin between
+// them is what sets how briskly it rises; the fall cap keeps a release from height readable
+// rather than instant.
+const DRIVE_LIFT = 4200;          // LDU/s^2 while space is held
+const DRIVE_MAX_CLIMB = 700;      // LDU/s
+const DRIVE_MAX_FALL = 1400;      // LDU/s
 
 let driveActive = false;
 let driveWheels = [];
 let driveBase = null;
 let driveForwardLocal = new THREE.Vector3(0, 0, 1);
+let driveMaxAltitude = 400;
 const driveKeys = new Set();
 const driveState = { x: 0, z: 0, heading: 0, speed: 0, y: 0, vy: 0, steer: 0, airborne: false };
 
@@ -8269,17 +8287,30 @@ function isWheelPart(part) {
 
 // Everything needed to turn one wheel: the axis in its own parent's space, and whether it is
 // near the front, which is what decides if it also steers.
-function collectDriveWheels(parts) {
+// `forwardChoice` is 'auto' or one of the four horizontal directions. Which end counts as the
+// front decides both the way W drives and which wheels steer, and auto-detection can only ever
+// guess it — a vehicle's long axis is obvious, but which end of it is the nose is not, so the
+// guess is right about half the time. Hence the override.
+const DRIVE_FORWARD_VECTORS = {
+  '+x': [1, 0, 0], '-x': [-1, 0, 0], '+z': [0, 0, 1], '-z': [0, 0, -1],
+};
+
+function collectDriveWheels(parts, forwardChoice) {
   const wheels = [];
-  if (!parts.length) return wheels;
+  if (!parts.length) return { wheels, forwardWorld: new THREE.Vector3(0, 0, 1) };
 
   const modelBox = new THREE.Box3();
   parts.forEach((part) => modelBox.union(getRestWorldAABB(part)));
   const centre = modelBox.getCenter(new THREE.Vector3());
   const size = modelBox.getSize(new THREE.Vector3());
   // The model drives along whichever horizontal axis it is longer on — a car is longer than
-  // it is wide, and that holds for essentially anything with wheels.
-  const forwardIsX = size.x >= size.z;
+  // it is wide, and that holds for essentially anything with wheels — unless told otherwise.
+  const chosen = DRIVE_FORWARD_VECTORS[forwardChoice];
+  const forwardWorld = chosen
+    ? new THREE.Vector3(chosen[0], chosen[1], chosen[2])
+    : new THREE.Vector3(size.x >= size.z ? 1 : 0, 0, size.x >= size.z ? 0 : 1);
+  const forwardIsX = Math.abs(forwardWorld.x) > Math.abs(forwardWorld.z);
+  const forwardSign = (forwardIsX ? forwardWorld.x : forwardWorld.z) >= 0 ? 1 : -1;
 
   parts.forEach((part) => {
     if (!isWheelPart(part)) return;
@@ -8338,13 +8369,16 @@ function collectDriveWheels(parts) {
     const centreLocal = centreWorld.clone().applyMatrix4(invParent);
     const restPos = (part.userData.restPosition || part.position).clone();
 
-    const along = forwardIsX ? pos.x - centre.x : pos.z - centre.z;
+    // Measured along the chosen forward, so the wheels that steer are the ones at the nose
+    // whichever end that turns out to be.
+    const along = (forwardIsX ? pos.x - centre.x : pos.z - centre.z) * forwardSign;
     wheels.push({
       part,
       axisLocal,
       radius,
       steers: along > size[forwardIsX ? 'x' : 'z'] * 0.1,
       restQuat: (part.userData.restQuaternion || part.quaternion).clone(),
+      rate: 0,
       restPos,
       centreLocal,
       centreWorld,
@@ -8355,10 +8389,6 @@ function collectDriveWheels(parts) {
 
   groupConcentricWheels(wheels);
 
-  // Which way the vehicle points, in WORLD space. Its long horizontal axis — a car is longer
-  // than it is wide, and that holds for anything with wheels — signed toward the end the
-  // steering wheels are on, since that is the front by definition here.
-  const forwardWorld = new THREE.Vector3(forwardIsX ? 1 : 0, 0, forwardIsX ? 0 : 1);
   return { wheels, forwardWorld };
 }
 
@@ -8401,7 +8431,7 @@ function setDriveMode(on) {
     explodeParts.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); });
     model.updateMatrixWorld(true);
 
-    const collected = collectDriveWheels(explodeParts.map((e) => e.part));
+    const collected = collectDriveWheels(explodeParts.map((e) => e.part), driveForwardEl.value);
     driveWheels = collected.wheels;
     // Held in the MODEL's own space and put back through its matrix each frame, rather than
     // rebuilt from sin/cos of the heading. The model root carries LDraw's Y-down flip, so a
@@ -8412,14 +8442,24 @@ function setDriveMode(on) {
       .transformDirection(new THREE.Matrix4().copy(model.matrixWorld).invert())
       .normalize();
     driveBase = { pos: model.position.clone(), quat: model.quaternion.clone() };
+    // Room to fly well clear of the build without reaching the backdrop sphere, which from the
+    // inside would look like hitting a wall made of sky.
+    driveMaxAltitude = Math.max(modelMaxDim * 6, 400);
     Object.assign(driveState, { x: 0, z: 0, heading: 0, speed: 0, y: 0, vy: 0, steer: 0, airborne: false });
     driveActive = true;
     // The checkbox keeps focus after being clicked, and a focused control swallows the space
     // bar as "toggle me" before it can ever mean "jump".
     if (driveModeEl && driveModeEl.blur) driveModeEl.blur();
-    setStatus(driveWheels.length
-      ? `Mode gerak aktif — WASD untuk jalan, Space untuk lompat. ${driveWheels.length} roda terdeteksi.`
-      : 'Mode gerak aktif — WASD untuk jalan, Space untuk lompat. Tidak ada roda terdeteksi, model bergeser tanpa roda berputar.',
+    const facing = collected.forwardWorld;
+    const facingName = Math.abs(facing.x) > Math.abs(facing.z)
+      ? (facing.x >= 0 ? '+X' : '-X')
+      : (facing.z >= 0 ? '+Z' : '-Z');
+    const steering = driveWheels.filter((w) => w.steers).length;
+    setStatus(
+      `Mode gerak aktif — WASD jalan, Space lompat. Depan ${facingName}`
+      + (driveForwardEl.value === 'auto' ? ' (otomatis)' : ' (diatur)')
+      + `, ${driveWheels.length} roda, ${steering} membelok.`
+      + (driveWheels.length ? '' : ' Tidak ada roda terdeteksi, model bergeser tanpa roda berputar.'),
       'ready');
   } else {
     driveActive = false;
@@ -8501,14 +8541,32 @@ function stepDrive(rawDt) {
   driveState.x += driveHeadingDir.x * travel;
   driveState.z += driveHeadingDir.z * travel;
 
-  if (driveKeys.has(' ') && !driveState.airborne) {
-    driveState.vy = DRIVE_JUMP_SPEED;
-    driveState.airborne = true;
-  }
-  if (driveState.airborne) {
+  const holdingSpace = driveKeys.has(' ');
+  if (driveFlyEl.checked) {
+    // Held space is thrust, not a jump: lift beats gravity while it is down and the model
+    // climbs, and it falls again the moment it is released. Capped so it cannot be flown out
+    // through the backdrop sphere, and so releasing at height is a fall rather than a plummet.
+    if (holdingSpace) driveState.vy += DRIVE_LIFT * dt;
     driveState.vy -= DRIVE_GRAVITY * dt;
-    driveState.y += driveState.vy * dt;
-    if (driveState.y <= 0) { driveState.y = 0; driveState.vy = 0; driveState.airborne = false; }
+    driveState.vy = THREE.MathUtils.clamp(driveState.vy, -DRIVE_MAX_FALL, DRIVE_MAX_CLIMB);
+    driveState.y = Math.min(driveState.y + driveState.vy * dt, driveMaxAltitude);
+    if (driveState.y <= 0) {
+      driveState.y = 0;
+      driveState.vy = Math.max(driveState.vy, 0);
+      driveState.airborne = false;
+    } else {
+      driveState.airborne = true;
+    }
+  } else {
+    if (holdingSpace && !driveState.airborne) {
+      driveState.vy = DRIVE_JUMP_SPEED;
+      driveState.airborne = true;
+    }
+    if (driveState.airborne) {
+      driveState.vy -= DRIVE_GRAVITY * dt;
+      driveState.y += driveState.vy * dt;
+      if (driveState.y <= 0) { driveState.y = 0; driveState.vy = 0; driveState.airborne = false; }
+    }
   }
 
   model.position.set(
@@ -8520,8 +8578,18 @@ function stepDrive(rawDt) {
   // Wheels turn by the distance covered rather than by a fixed rate, so they stay in step with
   // the ground however fast the model is going — the thing that reads as wrong the instant it
   // is not true.
+  //
+  // Off the ground there is nothing to be in step WITH, so they coast: a wheel in the air keeps
+  // the angular rate it left with instead of being driven by horizontal travel it is no longer
+  // gripping. Without that, a model held up on thrust has its wheels racing against thin air.
   driveWheels.forEach((w) => {
-    w.spin += travel / w.radius;
+    if (driveState.airborne) {
+      w.spin += w.rate * dt;
+    } else {
+      const delta = travel / w.radius;
+      w.spin += delta;
+      w.rate = dt > 0 ? delta / dt : 0;
+    }
     // PRE-multiplied, not post-. The axle direction is worked out in the wheel's PARENT frame
     // (that is what transformDirection(invParent) gives), and post-multiplying would apply it
     // in the wheel's OWN frame instead — a different axis entirely, and for a part whose rest
