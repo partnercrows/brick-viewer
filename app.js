@@ -6665,6 +6665,7 @@ window.__debug = {
   get assemblyPhase() { return assemblyPhase; },
   get explodeParts() { return explodeParts; },
   get driveWheels() { return driveWheels; },
+  get connectionAxisByPair() { return connectionAxisByPair; },
   get driveKeys() { return [...driveKeys]; },
   get driveState() { return { ...driveState }; },
 
@@ -8256,16 +8257,33 @@ function collectDriveWheels(parts) {
     if (box.isEmpty()) return;
     const pos = box.getCenter(new THREE.Vector3());
 
-    // The shaft it turns on. Falls back to the wheel's own thinnest axis, which for a disc is
-    // the axle direction, when the part is not in the mating graph.
+    // The shaft it turns on. Preferably the mating graph's answer; otherwise read off the
+    // wheel's own shape.
     let axisWorld = null;
     const edges = connectionAxisByPair.get(part);
     if (edges) edges.forEach((edge) => { if (!axisWorld && edge && edge.axial) axisWorld = edge.axis.clone(); });
+
+    const s2 = box.getSize(new THREE.Vector3());
+    const dims = [s2.x, s2.y, s2.z];
+    // The axle is the axis the wheel is ROUND about — the one whose two perpendicular extents
+    // are most nearly equal. Not the thinnest: a narrow rim can easily be wider than it is
+    // tall (6014 measures 28 across the hub against a 26 diameter), and picking the smallest
+    // number then chooses a spoke direction and the wheel wobbles instead of rolling.
+    let bestAxis = 0;
+    let bestRoundness = Infinity;
+    for (let i = 0; i < 3; i++) {
+      const a = dims[(i + 1) % 3];
+      const b = dims[(i + 2) % 3];
+      const roundness = Math.abs(a - b) / Math.max(a, b, 1e-6);
+      if (roundness < bestRoundness) { bestRoundness = roundness; bestAxis = i; }
+    }
+    // Anything that is not actually round about that axis is not a rolling wheel, whatever the
+    // catalogue calls it. The category is taken from the part's description, so "Plate 2 x 2
+    // with Wheel Holder" is filed under wheel too — and it measures 68 x 40 across, so it fails
+    // here and is left alone rather than spun like a disc.
+    if (bestRoundness > 0.15) return;
     if (!axisWorld) {
-      const s2 = box.getSize(new THREE.Vector3());
-      const dims = [s2.x, s2.y, s2.z];
-      const thinnest = dims.indexOf(Math.min(...dims));
-      axisWorld = new THREE.Vector3(thinnest === 0 ? 1 : 0, thinnest === 1 ? 1 : 0, thinnest === 2 ? 1 : 0);
+      axisWorld = new THREE.Vector3(bestAxis === 0 ? 1 : 0, bestAxis === 1 ? 1 : 0, bestAxis === 2 ? 1 : 0);
     }
 
     part.parent.updateWorldMatrix(true, false);
@@ -8274,13 +8292,21 @@ function collectDriveWheels(parts) {
 
     // Rolling radius is the wheel's extent ACROSS its axle, halved — the axle direction is the
     // hub width and says nothing about how far one turn carries it.
-    const size2 = box.getSize(new THREE.Vector3());
     const across = [
-      Math.abs(axisWorld.x) > 0.7 ? null : size2.x,
-      Math.abs(axisWorld.y) > 0.7 ? null : size2.y,
-      Math.abs(axisWorld.z) > 0.7 ? null : size2.z,
+      Math.abs(axisWorld.x) > 0.7 ? null : dims[0],
+      Math.abs(axisWorld.y) > 0.7 ? null : dims[1],
+      Math.abs(axisWorld.z) > 0.7 ? null : dims[2],
     ].filter((v) => v !== null);
     const radius = Math.max(...across, 1) / 2;
+
+    // A wheel turns about the axle running through its HUB, and a part's origin is not
+    // generally on that line — LDraw pivots sit wherever the part author put them. Rotating the
+    // quaternion alone therefore swings the whole wheel around its origin instead of spinning
+    // it in place, which is what made even the wheels with a correct axis sweep twice their own
+    // volume. Keeping the hub centre fixed means moving the position to match the rotation.
+    const centreWorld = box.getCenter(new THREE.Vector3());
+    const centreLocal = centreWorld.clone().applyMatrix4(invParent);
+    const restPos = (part.userData.restPosition || part.position).clone();
 
     const along = forwardIsX ? pos.x - centre.x : pos.z - centre.z;
     wheels.push({
@@ -8289,10 +8315,46 @@ function collectDriveWheels(parts) {
       radius,
       steers: along > size[forwardIsX ? 'x' : 'z'] * 0.1,
       restQuat: (part.userData.restQuaternion || part.quaternion).clone(),
+      restPos,
+      centreLocal,
+      centreWorld,
+      roundness: bestRoundness,
       spin: 0,
     });
   });
+
+  groupConcentricWheels(wheels);
   return wheels;
+}
+
+// A rim inside a tyre is one wheel, not two.
+//
+// Left as separate parts they disagree in both ways that show. The axis: a rim's bounding box
+// can be a perfect cube — 30027a measures 20 x 20 x 20 — so all three axes tie for roundest
+// and the choice falls out arbitrarily, which put two of the Moon Buggy's four rims at right
+// angles to the tyres around them. And the rate: spin each by its own radius and the rim, being
+// smaller, turns nearly twice as fast as the tyre it is glued inside.
+//
+// Both go away by treating everything sharing a hub as one assembly, taking the axis and the
+// rolling radius from its outermost member — which is the part actually touching the ground,
+// and the one whose shape says most clearly which way the axle runs.
+const WHEEL_CONCENTRIC_TOL = 4;   // LDU between hub centres
+function groupConcentricWheels(wheels) {
+  wheels.forEach((w) => {
+    let leader = w;
+    wheels.forEach((other) => {
+      if (other === w) return;
+      if (other.centreWorld.distanceTo(w.centreWorld) > WHEEL_CONCENTRIC_TOL) return;
+      // Bigger wins; on a tie the less ambiguous shape does.
+      if (other.radius > leader.radius + 1e-6
+        || (Math.abs(other.radius - leader.radius) <= 1e-6 && other.roundness < leader.roundness)) {
+        leader = other;
+      }
+    });
+    if (leader === w) return;
+    w.axisLocal = leader.axisLocal.clone();
+    w.radius = leader.radius;
+  });
 }
 
 function setDriveMode(on) {
@@ -8323,7 +8385,10 @@ function setDriveMode(on) {
       model.rotation.y = driveBase.rotY;
     }
     // Put every wheel back exactly where the assembly left it.
-    driveWheels.forEach((w) => w.part.quaternion.copy(w.restQuat));
+    driveWheels.forEach((w) => {
+      w.part.quaternion.copy(w.restQuat);
+      w.part.position.copy(w.restPos);
+    });
     driveWheels = [];
     driveBase = null;
     if (model) model.updateMatrixWorld(true);
@@ -8334,6 +8399,8 @@ function setDriveMode(on) {
 
 const driveSpinQuat = new THREE.Quaternion();
 const driveSteerQuat = new THREE.Quaternion();
+const driveTurnQuat = new THREE.Quaternion();
+const driveOffset = new THREE.Vector3();
 const driveUpAxis = new THREE.Vector3(0, 1, 0);
 
 function stepDrive(rawDt) {
@@ -8393,12 +8460,24 @@ function stepDrive(rawDt) {
   // is not true.
   driveWheels.forEach((w) => {
     w.spin += travel / w.radius;
+    // PRE-multiplied, not post-. The axle direction is worked out in the wheel's PARENT frame
+    // (that is what transformDirection(invParent) gives), and post-multiplying would apply it
+    // in the wheel's OWN frame instead — a different axis entirely, and for a part whose rest
+    // orientation is anything but identity, an arbitrary one. That is what made the wheels
+    // tumble rather than roll.
     driveSpinQuat.setFromAxisAngle(w.axisLocal, w.spin);
-    w.part.quaternion.copy(w.restQuat).multiply(driveSpinQuat);
+    driveTurnQuat.copy(driveSpinQuat);
     if (w.steers) {
+      // Steering last, so it turns the already-rolling wheel — the axle it rolls on is what
+      // swings, which is the right way round.
       driveSteerQuat.setFromAxisAngle(driveUpAxis, driveState.steer);
-      w.part.quaternion.premultiply(driveSteerQuat);
+      driveTurnQuat.premultiply(driveSteerQuat);
     }
+    w.part.quaternion.copy(w.restQuat).premultiply(driveTurnQuat);
+    // Spin about the hub, not about the part's origin: rotate the offset from centre to origin
+    // by the same amount and put the origin back where that leaves it.
+    driveOffset.copy(w.restPos).sub(w.centreLocal).applyQuaternion(driveTurnQuat);
+    w.part.position.copy(w.centreLocal).add(driveOffset);
   });
 
   renderer.shadowMap.needsUpdate = true;
