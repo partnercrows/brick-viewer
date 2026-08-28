@@ -2204,6 +2204,116 @@ function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1, inse
   };
 }
 
+// --- Can this piece still be got in? --------------------------------------------------
+// A person building from an instruction book does not only ask what a piece rests on. They
+// also ask whether they can still reach the place it goes — and when something is about to be
+// closed in, they put it in first. Nothing in the ordering asked that, so a piece could be
+// scheduled long after the only way in had been walled up, and the only thing left for the
+// flight planner to do was drive it through the wall.
+//
+// Two pieces of machinery: a grid holding what is already built, so "is this corridor clear"
+// is cheap to ask thousands of times; and a probe that sweeps a piece along a candidate
+// approach out to its stand-off and reports which ways in survive.
+
+// Uniform grid over the parts placed SO FAR. Rebuilt never, only added to, because the build
+// set only grows — which is also the reason a blocked piece can never become unblocked by
+// waiting, and therefore why the answer to a blocked piece is to have placed it earlier.
+function createPlacedIndex(cellSize) {
+  const cells = new Map();
+  const key = (ix, iy, iz) => `${ix},${iy},${iz}`;
+  const bounds = (box) => [
+    Math.floor(box.min.x / cellSize), Math.floor(box.min.y / cellSize), Math.floor(box.min.z / cellSize),
+    Math.floor(box.max.x / cellSize), Math.floor(box.max.y / cellSize), Math.floor(box.max.z / cellSize),
+  ];
+  return {
+    insert(box, item) {
+      if (!box || box.isEmpty()) return;
+      const [x0, y0, z0, x1, y1, z1] = bounds(box);
+      for (let ix = x0; ix <= x1; ix++) {
+        for (let iy = y0; iy <= y1; iy++) {
+          for (let iz = z0; iz <= z1; iz++) {
+            const k = key(ix, iy, iz);
+            let list = cells.get(k);
+            if (!list) { list = []; cells.set(k, list); }
+            list.push({ box, item });
+          }
+        }
+      }
+    },
+    // Every distinct entry whose box overlaps `box`. `exempt` is the small set of parts this
+    // one is allowed to overlap — itself, and whatever it is joined to, since a join means the
+    // two volumes meet. `seen` dedups entries that span several cells.
+    overlaps(box, exempt, seen) {
+      if (!box || box.isEmpty()) return false;
+      const [x0, y0, z0, x1, y1, z1] = bounds(box);
+      for (let ix = x0; ix <= x1; ix++) {
+        for (let iy = y0; iy <= y1; iy++) {
+          for (let iz = z0; iz <= z1; iz++) {
+            const list = cells.get(key(ix, iy, iz));
+            if (!list) continue;
+            for (let i = 0; i < list.length; i++) {
+              const entry = list[i];
+              if (exempt && exempt.has(entry.item)) continue;
+              if (seen.has(entry.item)) continue;
+              seen.add(entry.item);
+              if (box.intersectsBox(entry.box)) return true;
+            }
+          }
+        }
+      }
+      return false;
+    },
+  };
+}
+
+// How far along a candidate approach the corridor is checked, and in how many steps. This is
+// the CHEAP probe used while choosing an order — deliberately much coarser than the flight
+// planner's own sampling, which runs later on a fixed order and can afford 24 samples plus
+// sub-division. Here it runs for every candidate at every step.
+const ACCESS_PROBE_STEPS = 4;
+// Which ways in a piece may be brought through. A shaft can only travel along its bore, so
+// for one of those the honest answer is two directions, not six — and treating it as six is
+// how a piece gets scheduled on the strength of an approach it could never actually use.
+function buildAccessAxes(parts, axisByPair) {
+  const axesByPart = new Map();
+  parts.forEach((part) => {
+    const edges = axisByPair.get(part);
+    let axialAxis = null;
+    if (edges) edges.forEach((edge) => { if (edge && edge.axial && !axialAxis) axialAxis = edge.axis; });
+    if (!axialAxis) { axesByPart.set(part, APPROACH_AXES); return; }
+    // Snapped to the nearest fixed axis for the same reason the approach stage snaps: a
+    // diagonal corridor is a diagonal run-in, and that is the shape that cuts through things.
+    let best = APPROACH_AXES[0];
+    let bestDot = -Infinity;
+    APPROACH_AXES.forEach((axis) => {
+      const dot = axis[0] * axialAxis.x + axis[1] * axialAxis.y + axis[2] * axialAxis.z;
+      if (dot > bestDot) { bestDot = dot; best = axis; }
+    });
+    axesByPart.set(part, [best, [-best[0], -best[1], -best[2]]]);
+  });
+  return axesByPart;
+}
+
+// Sweep `box` along each candidate axis out to `standoff` and count the ways in that stay
+// clear of what is already built. Zero means the piece is walled in.
+const accessSweepBox = new THREE.Box3();
+function countClearApproaches(box, axes, standoff, index, exempt, seen) {
+  let clear = 0;
+  for (let a = 0; a < axes.length; a++) {
+    const axis = axes[a];
+    let blocked = false;
+    for (let step = 1; step <= ACCESS_PROBE_STEPS && !blocked; step++) {
+      const d = standoff * (step / ACCESS_PROBE_STEPS);
+      accessSweepBox.copy(box).translate(accessOffset.set(axis[0] * d, axis[1] * d, axis[2] * d));
+      seen.clear();
+      if (index.overlaps(accessSweepBox, exempt, seen)) blocked = true;
+    }
+    if (!blocked) clear++;
+  }
+  return clear;
+}
+const accessOffset = new THREE.Vector3();
+
 // Build order as CONNECTED GROWTH out from the ground, rather than a plain topological
 // sort of vertical supports. Two conditions must hold for a piece to be placed next:
 //   1. everything it rests on is already placed (hard precedence — otherwise it lands on
@@ -2248,6 +2358,20 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
     return best;
   };
 
+  // Choosing by accessibility HERE does not work, in either direction, and both were measured.
+  //
+  // Vetoing a candidate whose corridor is already blocked makes things markedly worse (dump
+  // truck grid 135 -> 331 build-through events). The reason is structural and was foreseeable:
+  // the set of placed parts only ever grows, so a piece that is blocked now is blocked for
+  // good. Deferring it does not give it a way in, it just moves it further down the order,
+  // by which time even more of the model is in the way.
+  //
+  // Ordering by "most enclosed first" instead — the way a person naturally works — measured
+  // worse too (135 -> 225, plus two more pieces landing attached to nothing), because it
+  // overrides the height and build-step tie-break wholesale and those carry their own evidence.
+  //
+  // What does work is leaving this loop alone and repairing its output afterwards, where a
+  // piece can be moved EARLIER rather than later. See repairSealedPlacements.
   while (result.length < parts.length) {
     let next = pickFrom(frontier);
     if (next === null) {
@@ -2284,6 +2408,183 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
     });
   }
   return { order: result, unattachedPlacements };
+}
+
+// Move pieces that would be walled in by the time their turn came.
+//
+// Measured on the order this produces before repair, counting how many ways in each piece
+// still had at the moment it was placed:
+//   Turtle      0 of 17 pieces sealed in   -> 0 build-through events
+//   dump truck  9 of 48                    -> hundreds
+//   Iron Man   17 of 95                    -> hundreds
+// A model with nothing sealed in has nothing to clip through, which is about as direct a
+// statement of the cause as measurement gets.
+//
+// The fix has to move a piece EARLIER, because later is what sealed it. So the growth loop is
+// left exactly as it was — its height and build-step ordering is well evidenced — and its
+// output is repaired: find the pieces with no way in, and slide each one back to the first
+// slot where its supports are already down and a way in still exists.
+//
+// Moving a piece earlier can never break another piece's precedence: its own dependencies are
+// satisfied at the slot it moves to, and nobody else's dependency set changes. It can make the
+// moved piece an obstacle for something that came after, which is why this re-walks and
+// repeats, and why the number of moves is capped.
+const REPAIR_MAX_ROUNDS = 3;
+const REPAIR_MAX_MOVES_FRACTION = 0.25;
+// How far back a piece may be slid, as a fraction of the whole order.
+//
+// A sealed piece can often be made reachable by sending it right back to the foundations, and
+// that is usually the wrong trade: hauling a piece from the two-thirds mark to the third slot
+// reorders everything in between, and the order it disturbs is the one carrying the height and
+// build-step evidence. Keeping the repair LOCAL fixes the same pieces while leaving the shape
+// of the build intact.
+//
+// Swept, total build-through events over the two Technic models x four layouts, and detached
+// placements on the dump truck:
+//   no repair    1563   6 detached
+//   0.2          1502   5
+//   0.35         1583   5
+//   0.5          1660   6
+//   unlimited    1465   7
+// Unlimited wins on the total and loses everywhere it matters: it takes the dump truck — the
+// model this was reported against — from 135 to 197 on grid and 177 to 234 on random, and puts
+// two more pieces in mid-air, all to buy a large improvement on one other model. 0.2 improves
+// the total, improves the dump truck on three layouts of four, and is the only setting that
+// reduces detached placements.
+const REPAIR_MAX_DISTANCE_FRACTION = 0.2;
+
+function repairSealedPlacements(order, { supportGraph, contactGraph, accessAxes, accessStandoff, accessExempt, medianDim, repairable }) {
+  let working = order.slice();
+  let moved = 0;
+  let sealedBefore = null;
+  const seen = new Set();
+  const maxMoves = Math.max(4, Math.floor(order.length * REPAIR_MAX_MOVES_FRACTION));
+  const maxDistance = Math.max(4, Math.floor(order.length * REPAIR_MAX_DISTANCE_FRACTION));
+
+  for (let round = 0; round < REPAIR_MAX_ROUNDS; round++) {
+    const slotOf = new Map(working.map((part, i) => [part, i]));
+    // The earliest slot each piece could legally occupy: after everything it rests on, and
+    // after at least one part it touches, so it never arrives attached to nothing.
+    const earliestSlot = new Map();
+    working.forEach((part) => {
+      let slot = 0;
+      supportGraph.get(part).forEach((sup) => {
+        const s2 = slotOf.get(sup);
+        if (s2 !== undefined) slot = Math.max(slot, s2 + 1);
+      });
+      let firstContact = Infinity;
+      contactGraph.get(part).forEach((c) => {
+        const s2 = slotOf.get(c);
+        if (s2 !== undefined) firstContact = Math.min(firstContact, s2 + 1);
+      });
+      if (firstContact !== Infinity) slot = Math.max(slot, firstContact);
+      earliestSlot.set(part, slot);
+    });
+
+    // Walk the order, building up what is placed, and note who arrives with no way in.
+    const index = createPlacedIndex(Math.max(medianDim * 2, 1e-3));
+    const sealed = [];
+    working.forEach((part) => {
+      const box = getRestWorldAABB(part);
+      if (!box.isEmpty()) {
+        const clear = countClearApproaches(
+          box, accessAxes.get(part) || APPROACH_AXES, accessStandoff.get(part) || medianDim,
+          index, accessExempt.get(part), seen
+        );
+        if (clear === 0 && (!repairable || repairable.has(part))) sealed.push(part);
+      }
+      index.insert(box, part);
+    });
+    if (sealedBefore === null) sealedBefore = sealed.length;
+    if (!sealed.length) break;
+
+    // Re-walk, and for each sealed piece test whether it would have a way in at the earliest
+    // slot it is allowed to occupy. Only pieces that would actually be helped are moved.
+    const probeIndex = createPlacedIndex(Math.max(medianDim * 2, 1e-3));
+    const sealedSet = new Set(sealed);
+    const promote = new Map();   // slot -> [parts]
+    working.forEach((part, i) => {
+      sealed.forEach((cand) => {
+        if (promote.has(cand) || earliestSlot.get(cand) !== i) return;
+        const box = getRestWorldAABB(cand);
+        if (box.isEmpty()) return;
+        const clear = countClearApproaches(
+          box, accessAxes.get(cand) || APPROACH_AXES, accessStandoff.get(cand) || medianDim,
+          probeIndex, accessExempt.get(cand), seen
+        );
+        if (clear > 0 && (slotOf.get(cand) - i) <= maxDistance) promote.set(cand, i);
+      });
+      if (!sealedSet.has(part)) probeIndex.insert(getRestWorldAABB(part), part);
+    });
+    if (!promote.size) break;
+
+    // Rebuild the order with the promoted pieces spliced in at their new slots.
+    const promoted = new Set(promote.keys());
+    const bySlot = new Map();
+    promote.forEach((slot, part) => {
+      if (!bySlot.has(slot)) bySlot.set(slot, []);
+      bySlot.get(slot).push(part);
+      moved++;
+      if (moved > maxMoves) promoted.delete(part);
+    });
+    const build = (allowed) => {
+      const out = [];
+      working.forEach((part, i) => {
+        const arriving = bySlot.get(i);
+        if (arriving) arriving.forEach((cand) => { if (allowed.has(cand)) out.push(cand); });
+        if (!allowed.has(part)) out.push(part);
+      });
+      return out;
+    };
+
+    // Verify, then keep only the promotions that survive.
+    //
+    // earliestSlot is worked out for every candidate against the order as it stands at the
+    // start of the round, so two promotions can each be individually sound and jointly wrong:
+    // one piece moves ahead of the very neighbour the other was counting on being there. Left
+    // unchecked that put 30 extra pieces of the Vespa in mid-air, which is a worse defect than
+    // the clipping this pass exists to reduce. Rather than serialise the whole round, the
+    // result is checked and the offenders dropped.
+    let allowed = promoted;
+    for (let attempt = 0; attempt < 4 && allowed.size; attempt++) {
+      const candidate = build(allowed);
+      const slotIn = new Map(candidate.map((part, i) => [part, i]));
+      const broken = [];
+      allowed.forEach((part) => {
+        const own = slotIn.get(part);
+        if (own === 0) { broken.push(part); return; }   // nothing can be first but the ground
+        let held = false;
+        supportGraph.get(part).forEach((sup) => { if (slotIn.get(sup) < own) held = true; });
+        if (!held) contactGraph.get(part).forEach((c) => { if (slotIn.get(c) < own) held = true; });
+        if (!held) broken.push(part);
+      });
+      if (!broken.length) break;
+      const kept = new Set(allowed);
+      broken.forEach((part) => kept.delete(part));
+      allowed = kept;
+    }
+    if (!allowed.size) break;
+    moved -= (promoted.size - allowed.size);
+    working = build(allowed);
+    if (moved > maxMoves) break;
+  }
+
+  // Final count, so what is reported is the state actually shipped rather than the intent.
+  const index = createPlacedIndex(Math.max(medianDim * 2, 1e-3));
+  let sealedAfter = 0;
+  working.forEach((part) => {
+    const box = getRestWorldAABB(part);
+    if (!box.isEmpty()) {
+      const clear = countClearApproaches(
+        box, accessAxes.get(part) || APPROACH_AXES, accessStandoff.get(part) || medianDim,
+        index, accessExempt.get(part), seen
+      );
+      if (clear === 0 && (!repairable || repairable.has(part))) sealedAfter++;
+    }
+    index.insert(box, part);
+  });
+
+  return { order: working, moved, sealedBefore: sealedBefore || 0, sealedAfter };
 }
 
 // Broad-phase: for each part, the short list of OTHER parts close enough to its rest
@@ -3080,6 +3381,11 @@ const ASSEMBLY_CONFLICT = {
 
 let lastAssemblyConflicts = [];
 let lastAxialPartCount = 0;
+let lastSealedInCount = 0;
+let lastSealedBefore = 0;
+let lastPromotions = 0;
+// Whether the build order checks that a piece can still be got in before choosing it.
+let accessOrderingEnabled = true;
 
 // Past this much of the flight, a piece is no longer travelling TOWARDS its neighbours, it is
 // seating into them, and overlapping the ones it is joined to is what a join is.
@@ -3739,9 +4045,58 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     preferBuildStep: !preferHeight,
     heightTolerance: Math.max(medianDim * 0.15, 1),
   });
-  const { order: buildOrder, unattachedPlacements } = orderByConnectedGrowth(
+  // The accessibility view of the model: what is built so far, which ways each piece may come
+  // in, and how far it has to travel to get there.
+  const accessAxes = buildAccessAxes(targetParts, connectionAxisByPair);
+  const accessStandoff = new Map(targetParts.map((part, i) => [
+    part, standoffFor(partMaxDims[i], medianDim, arcHeight),
+  ]));
+  // What each piece is allowed to overlap on its way in: itself, and the parts it is joined
+  // to. A join IS the two volumes meeting — a stud sits inside the brick above it and an axle
+  // sits inside its bore — so counting those as obstructions would report every piece in the
+  // model as walled in.
+  const accessExempt = new Map(targetParts.map((part) => {
+    const set = new Set([part]);
+    const edges = connectionAxisByPair.get(part);
+    if (edges) edges.forEach((_edge, other) => set.add(other));
+    return [part, set];
+  }));
+
+  let { order: buildOrder, unattachedPlacements } = orderByConnectedGrowth(
     targetParts, supportGraph, contactGraph, isGrounded, tierCompare
   );
+
+  if (accessOrderingEnabled) {
+    // Only SHAFTS are repaired.
+    //
+    // The repair was first written for every sealed piece and that is far too broad. On the
+    // Vespa it promoted 361 of 1057 pieces — a third of the model reordered — and cost 30
+    // extra detached placements, because the contact graph it validates against is box
+    // adjacency while the audit measures real surface distance, so "still attached" and
+    // "actually touching" part company as soon as the order moves much.
+    //
+    // The problem it exists for is narrower than that anyway. A brick has six ways in and is
+    // rarely sealed in any real sense; a shaft has exactly one, along its bore, and is sealed
+    // the moment anything lands in that line. Restricting the repair to the pieces that
+    // genuinely cannot choose another way keeps it to a handful per model.
+    const repairable = new Set();
+    connectionAxisByPair.forEach((edges, part) => {
+      edges.forEach((edge) => { if (edge && edge.axial) repairable.add(part); });
+    });
+
+    const repaired = repairSealedPlacements(buildOrder, {
+      supportGraph, contactGraph, accessAxes, accessStandoff, accessExempt, medianDim,
+      repairable,
+    });
+    buildOrder = repaired.order;
+    lastSealedInCount = repaired.sealedAfter;
+    lastSealedBefore = repaired.sealedBefore;
+    lastPromotions = repaired.moved;
+  } else {
+    lastSealedInCount = 0;
+    lastSealedBefore = 0;
+    lastPromotions = 0;
+  }
   lastUnattachedPlacements = unattachedPlacements;
   lastAssemblyConflicts = [];
   buildOrder.forEach((part, i) => {
@@ -5938,6 +6293,7 @@ async function runAuditMode(params) {
     if (params.get('presnap')) presnapEnabled = params.get('presnap') === '1';
     if (params.get('seat')) SEATING_EXEMPT_FROM = Number(params.get('seat'));
     if (params.get('axialLock')) axialInsertionLock = params.get('axialLock') === '1';
+    if (params.get('access')) accessOrderingEnabled = params.get('access') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
       if (CONNECTION_AXIS_MODES.indexOf(axisMode) === -1) throw new Error(`unknown axisMode "${axisMode}"`);
@@ -7085,6 +7441,9 @@ window.__debugAudit = async function (opts = {}) {
     liftJump: stat(jumps),
     unattachedPlacements: lastUnattachedPlacements,
     axialParts: lastAxialPartCount,
+    sealedInBefore: lastSealedBefore,
+    sealedIn: lastSealedInCount,
+    promotions: lastPromotions,
     assemblyConflicts: lastAssemblyConflicts.length,
     assemblyConflictsByReason: lastAssemblyConflicts.reduce((acc, c) => {
       acc[c.reason] = (acc[c.reason] || 0) + 1;

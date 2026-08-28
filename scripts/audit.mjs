@@ -112,6 +112,7 @@ async function main() {
   const axisMode = arg('axisMode', null);
   const seat = arg('seat', null);
   const axialLock = arg('axialLock', null);
+  const access = arg('access', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
   if (missing.length) console.warn(`skipping (file not found): ${missing.join(', ')}`);
@@ -139,7 +140,8 @@ async function main() {
         + `${presnap !== null ? `&presnap=${presnap}` : ''}`
         + `${axisMode ? `&axisMode=${axisMode}` : ''}`
         + `${seat !== null ? `&seat=${seat}` : ''}`
-        + `${axialLock !== null ? `&axialLock=${axialLock}` : ''}`;
+        + `${axialLock !== null ? `&axialLock=${axialLock}` : ''}`
+        + `${access !== null ? `&access=${access}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
       const started = Date.now();
       try {
