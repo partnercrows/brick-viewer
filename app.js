@@ -2147,6 +2147,151 @@ function mergeMatingIntoGraphs(parts, supports, contacts, matings, mode) {
   return { axisByPair, added, replaced };
 }
 
+// --- Is that contact real? -------------------------------------------------------------
+// "Attached" is decided above by box adjacency, and a box is a poor witness. The file's own
+// record of this is blunt: a long arm's box grazes half the torso, and every "0 floating"
+// claim made from a tolerance-expanded box test was wrong. The audit measures the same
+// relationship against real surfaces and finds pieces landing attached to nothing on every
+// model — a count that did not move at all through the connector work, because that work added
+// edges and never questioned the ones already there.
+//
+// So this does not replace the box test, it FILTERS it. A pair still has to be box-adjacent to
+// be considered at all; it now also has to have surfaces that genuinely come within reach.
+// Nothing new is admitted, so no piece can gain a bogus hold, and the only edges removed are
+// ones where there is nothing there.
+//
+// The threshold is the 2 LDU this file already established: real joins measure 0-2 LDU
+// surface-to-surface and the gaps that must not count start at 3, so it sits in the empty band
+// between them rather than on top of either.
+const CONTACT_VERIFY_TOL_LDU = 2;
+
+// World-space vertices of a part at its REST pose, cached. Line geometry is skipped — those
+// draw LDraw's edges and carry no surface.
+const restVertexCache = new WeakMap();
+function getRestWorldVertices(part) {
+  const cached = restVertexCache.get(part);
+  if (cached) return cached;
+  const matrix = getRestWorldMatrix(part);
+  const out = [];
+  const v = new THREE.Vector3();
+  part.traverse((node) => {
+    if (!node.isMesh || !node.geometry || node.isLineSegments) return;
+    const pos = node.geometry.getAttribute('position');
+    if (!pos) return;
+    // The part's own rest matrix already covers the whole chain down to it, so a mesh nested
+    // inside it needs only its offset RELATIVE to the part.
+    node.updateWorldMatrix(true, false);
+    const relative = vertexRelScratch.copy(part.matrixWorld).invert().multiply(node.matrixWorld);
+    for (let i = 0; i < pos.count; i++) {
+      v.fromBufferAttribute(pos, i).applyMatrix4(relative).applyMatrix4(matrix);
+      out.push(v.x, v.y, v.z);
+    }
+  });
+  const packed = new Float32Array(out);
+  restVertexCache.set(part, packed);
+  return packed;
+}
+const vertexRelScratch = new THREE.Matrix4();
+
+// Do these two parts have surfaces within `tol` of each other?
+//
+// Only vertices inside the region where the two boxes meet can decide it, and that region is
+// small, so this stays cheap even though it never strides either vertex set — striding is the
+// documented way this measurement has gone wrong before, because it can skip the coincident
+// pair that proves a join.
+const contactRegion = new THREE.Box3();
+function surfacesTouch(partA, partB, boxA, boxB, tol) {
+  contactRegion.min.set(
+    Math.max(boxA.min.x, boxB.min.x) - tol,
+    Math.max(boxA.min.y, boxB.min.y) - tol,
+    Math.max(boxA.min.z, boxB.min.z) - tol
+  );
+  contactRegion.max.set(
+    Math.min(boxA.max.x, boxB.max.x) + tol,
+    Math.min(boxA.max.y, boxB.max.y) + tol,
+    Math.min(boxA.max.z, boxB.max.z) + tol
+  );
+
+  const va = getRestWorldVertices(partA);
+  const vb = getRestWorldVertices(partB);
+  if (!va.length || !vb.length) return true;   // no geometry to judge by: leave the edge alone
+
+  // Hash B's vertices in the region, then walk A's. Cell size is the tolerance, so the answer
+  // lies within the 27 cells around each query point.
+  const cell = Math.max(tol, 1e-3);
+  const buckets = new Map();
+  let countB = 0;
+  for (let i = 0; i < vb.length; i += 3) {
+    const x = vb[i], y = vb[i + 1], z = vb[i + 2];
+    if (x < contactRegion.min.x || x > contactRegion.max.x
+      || y < contactRegion.min.y || y > contactRegion.max.y
+      || z < contactRegion.min.z || z > contactRegion.max.z) continue;
+    countB++;
+    const key = `${Math.floor(x / cell)},${Math.floor(y / cell)},${Math.floor(z / cell)}`;
+    let list = buckets.get(key);
+    if (!list) { list = []; buckets.set(key, list); }
+    list.push(i);
+  }
+  if (!countB) return false;   // nothing of B is anywhere near where the boxes meet
+
+  const tolSq = tol * tol;
+  for (let i = 0; i < va.length; i += 3) {
+    const ax = va[i], ay = va[i + 1], az = va[i + 2];
+    if (ax < contactRegion.min.x || ax > contactRegion.max.x
+      || ay < contactRegion.min.y || ay > contactRegion.max.y
+      || az < contactRegion.min.z || az > contactRegion.max.z) continue;
+    const cx = Math.floor(ax / cell), cy = Math.floor(ay / cell), cz = Math.floor(az / cell);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = buckets.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          if (!list) continue;
+          for (let k = 0; k < list.length; k++) {
+            const j = list[k];
+            const ddx = ax - vb[j], ddy = ay - vb[j + 1], ddz = az - vb[j + 2];
+            if (ddx * ddx + ddy * ddy + ddz * ddz <= tolSq) return true;
+          }
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Drop the contact edges that no real surface supports. Reports what it removed, so a model
+// whose graph falls apart under verification is visible rather than silently fragmented.
+function verifyContactGraph(parts, contacts, supports) {
+  const t0 = performance.now();
+  const boxes = new Map(parts.map((part) => [part, getRestWorldAABB(part)]));
+  let checked = 0;
+  let dropped = 0;
+
+  parts.forEach((partA) => {
+    const boxA = boxes.get(partA);
+    if (boxA.isEmpty()) return;
+    const neighbours = contacts.get(partA);
+    if (!neighbours || !neighbours.size) return;
+    [...neighbours].forEach((partB) => {
+      // Each unordered pair once; the removal below takes care of both directions.
+      if (!contacts.get(partB) || !contacts.get(partB).has(partA)) return;
+      if (parts.indexOf === undefined) return;
+      const boxB = boxes.get(partB);
+      if (!boxB || boxB.isEmpty()) return;
+      checked++;
+      if (surfacesTouch(partA, partB, boxA, boxB, CONTACT_VERIFY_TOL_LDU)) return;
+      contacts.get(partA).delete(partB);
+      contacts.get(partB).delete(partA);
+      // A support relationship is a contact relationship with a direction, so an unsupported
+      // contact cannot be a real support either.
+      if (supports.get(partA)) supports.get(partA).delete(partB);
+      if (supports.get(partB)) supports.get(partB).delete(partA);
+      dropped++;
+    });
+  });
+
+  return { checked, dropped, ms: Math.round(performance.now() - t0) };
+}
+
 // Deterministic tie-break between parts with no ordering constraint relative to each other
 // (e.g. independent left/right supports on the same base). Priority: the LDraw file's own
 // `0 STEP` author intent (unless this build style prefers raw height, i.e. Rain) -> height
@@ -3395,6 +3540,9 @@ let lastSealedBefore = 0;
 let lastPromotions = 0;
 // Whether the build order checks that a piece can still be got in before choosing it.
 let accessOrderingEnabled = true;
+let lastContactVerify = { checked: 0, dropped: 0, ms: 0 };
+// Whether box-adjacent contacts are checked against real surfaces before being believed.
+let contactVerifyEnabled = true;
 
 // Past this much of the flight, a piece is no longer travelling TOWARDS its neighbours, it is
 // seating into them, and overlapping the ones it is joined to is what a join is.
@@ -4019,6 +4167,9 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // quite enough even there).
   const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
   const { supports: supportGraph, contacts: contactGraph } = computeConnectionGraphs(targetParts, medianDim);
+  lastContactVerify = contactVerifyEnabled
+    ? verifyContactGraph(targetParts, contactGraph, supportGraph)
+    : { checked: 0, dropped: 0, ms: 0 };
   // Real joins, folded in on top of the box-derived graphs. Union by default, so this can
   // only add constraints — see mergeMatingIntoGraphs for why that matters here.
   const { matings, stats: matingStats } = connectorGraphMode === 'aabb'
@@ -6303,6 +6454,7 @@ async function runAuditMode(params) {
     if (params.get('seat')) SEATING_EXEMPT_FROM = Number(params.get('seat'));
     if (params.get('axialLock')) axialInsertionLock = params.get('axialLock') === '1';
     if (params.get('access')) accessOrderingEnabled = params.get('access') === '1';
+    if (params.get('verify')) contactVerifyEnabled = params.get('verify') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
       if (CONNECTION_AXIS_MODES.indexOf(axisMode) === -1) throw new Error(`unknown axisMode "${axisMode}"`);
@@ -7450,6 +7602,9 @@ window.__debugAudit = async function (opts = {}) {
     liftJump: stat(jumps),
     unattachedPlacements: lastUnattachedPlacements,
     axialParts: lastAxialPartCount,
+    contactsChecked: lastContactVerify.checked,
+    contactsDropped: lastContactVerify.dropped,
+    contactVerifyMs: lastContactVerify.ms,
     sealedInBefore: lastSealedBefore,
     sealedIn: lastSealedInCount,
     promotions: lastPromotions,
