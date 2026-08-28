@@ -388,6 +388,7 @@ const watermarkLogoUploadBtn = document.getElementById('watermarkLogoUpload');
 const watermarkLogoNameEl = document.getElementById('watermarkLogoName');
 const clearWatermarkBtn = document.getElementById('clearWatermark');
 const recordAspectEl = document.getElementById('recordAspect');
+const driveModeEl = document.getElementById('driveMode');
 const exportSizeEl = document.getElementById('exportSize');
 const exportTransparentEl = document.getElementById('exportTransparent');
 const exportPngBtn = document.getElementById('exportPngBtn');
@@ -6410,6 +6411,8 @@ function syncScatterLayoutAvailability() {
 
 recordAspectEl.addEventListener('change', () => applyAspectPreset(recordAspectEl.value));
 
+driveModeEl.addEventListener('change', () => setDriveMode(driveModeEl.checked));
+
 exportPngBtn.addEventListener('click', exportPNG);
 
 recordToggleBtn.addEventListener('click', () => {
@@ -6661,6 +6664,10 @@ window.__debug = {
   get model() { return model; },
   get assemblyPhase() { return assemblyPhase; },
   get explodeParts() { return explodeParts; },
+  get driveWheels() { return driveWheels; },
+  get driveKeys() { return [...driveKeys]; },
+  get driveState() { return { ...driveState }; },
+
   get explodeState() { return explodeState; },
   get modelMaxDim() { return modelMaxDim; },
   get perPartDuration() { return perPartDuration; },
@@ -6938,6 +6945,25 @@ const STUD_INSIDE_TOLERANCE_LDU = 1;
 // Exposes the cached rest-pose vertex set, so a probe can measure real surface distances
 // without reimplementing how a part's geometry is gathered.
 window.__debugRestVerts = function (part) { return getRestWorldVertices(part); };
+
+// Debug-only: advance drive mode by a fixed number of fixed-length steps, instead of by
+// whatever the frame rate happens to be. Drive mode is otherwise untestable in a headless
+// browser, where frames arrive around once a second and a jump that lasts 0.6 simulated
+// seconds would need a quarter of a minute of wall clock to come back down.
+window.__debugDriveStep = function (dt, steps = 1, keys = null) {
+  if (!driveActive) return { error: 'drive mode is off' };
+  if (keys) { driveKeys.clear(); keys.forEach((k) => driveKeys.add(k)); }
+  for (let i = 0; i < steps; i++) stepDrive(dt);
+  return {
+    pos: model.position.toArray(),
+    headingDeg: THREE.MathUtils.radToDeg(driveState.heading),
+    speed: driveState.speed,
+    y: driveState.y,
+    airborne: driveState.airborne,
+    steerDeg: THREE.MathUtils.radToDeg(driveState.steer),
+    wheelSpinDeg: driveWheels.map((w) => THREE.MathUtils.radToDeg(w.spin)),
+  };
+};
 
 window.__debugConflicts = function () {
   return {
@@ -8164,6 +8190,247 @@ function downloadBlob(blob, filename) {
   URL.revokeObjectURL(url);
 }
 
+// --- Drive mode -----------------------------------------------------------------------
+// Moves the finished model around with WASD, jumps with space, and turns its wheels as it
+// goes. Deliberately not a physics simulation: the floor is flat and the model is one rigid
+// body, so the only real questions are which parts are wheels and which way each one spins.
+//
+// Both of those are already answered by work done for the assembly animation, which is why
+// this is small. Wheels are identified from the parts catalogue rather than from their shape
+// — shape does not survive contact with reality, since a 1x1 tile is 20x20x8 and reads as
+// perfectly round — and the axis a wheel turns about is the axis of the shaft it is mated to,
+// which the connector graph already knows.
+// Acceleration and friction together set the cruising speed, which is ACCEL/FRICTION rather
+// than MAX_SPEED — the cap only catches the edge cases. At 1200 and 2.4 that is 500 LDU/s, or
+// 25 studs a second, which crosses a desk-sized model in about a second. The first pass had
+// ACCEL at 260 and cruised at 108, and a truck taking two seconds to cover its own length
+// reads as broken rather than heavy.
+const DRIVE_ACCEL = 1200;         // LDU/s^2
+const DRIVE_MAX_SPEED = 900;      // LDU/s, hard cap
+const DRIVE_FRICTION = 2.4;       // per second; cruising speed is ACCEL/FRICTION
+const DRIVE_TURN_RATE = 1.9;      // radians/s at full speed
+const DRIVE_STEER_ANGLE = 0.5;    // how far the front wheels visibly turn, radians
+const DRIVE_STEER_RETURN = 6;     // per second, how fast the steering centres itself
+const DRIVE_GRAVITY = 2600;       // LDU/s^2
+const DRIVE_JUMP_SPEED = 780;     // LDU/s
+const DRIVE_MAX_STEP = 1 / 30;    // seconds; longest frame integrated as one step
+
+let driveActive = false;
+let driveWheels = [];
+let driveBase = null;
+const driveKeys = new Set();
+const driveState = { x: 0, z: 0, heading: 0, speed: 0, y: 0, vy: 0, steer: 0, airborne: false };
+
+// A wheel, by part number. The catalogue's own category, which is derived from the official
+// part description, so "Wheel Rim 10 x 14" and "Tyre 10/32 x 14" are both caught while a
+// square tile is not.
+let driveWheelIds = null;
+function isWheelPart(part) {
+  if (!driveWheelIds) {
+    driveWheelIds = new Set();
+    PARTS_CATALOG.forEach((entry) => {
+      if (entry && entry.category === 'wheel' && entry.id) driveWheelIds.add(entry.id.toLowerCase());
+    });
+  }
+  const name = (part.userData && part.userData.fileName) || part.name || '';
+  return driveWheelIds.has(name.toLowerCase());
+}
+
+// Everything needed to turn one wheel: the axis in its own parent's space, and whether it is
+// near the front, which is what decides if it also steers.
+function collectDriveWheels(parts) {
+  const wheels = [];
+  if (!parts.length) return wheels;
+
+  const modelBox = new THREE.Box3();
+  parts.forEach((part) => modelBox.union(getRestWorldAABB(part)));
+  const centre = modelBox.getCenter(new THREE.Vector3());
+  const size = modelBox.getSize(new THREE.Vector3());
+  // The model drives along whichever horizontal axis it is longer on — a car is longer than
+  // it is wide, and that holds for essentially anything with wheels.
+  const forwardIsX = size.x >= size.z;
+
+  parts.forEach((part) => {
+    if (!isWheelPart(part)) return;
+    const box = getRestWorldAABB(part);
+    if (box.isEmpty()) return;
+    const pos = box.getCenter(new THREE.Vector3());
+
+    // The shaft it turns on. Falls back to the wheel's own thinnest axis, which for a disc is
+    // the axle direction, when the part is not in the mating graph.
+    let axisWorld = null;
+    const edges = connectionAxisByPair.get(part);
+    if (edges) edges.forEach((edge) => { if (!axisWorld && edge && edge.axial) axisWorld = edge.axis.clone(); });
+    if (!axisWorld) {
+      const s2 = box.getSize(new THREE.Vector3());
+      const dims = [s2.x, s2.y, s2.z];
+      const thinnest = dims.indexOf(Math.min(...dims));
+      axisWorld = new THREE.Vector3(thinnest === 0 ? 1 : 0, thinnest === 1 ? 1 : 0, thinnest === 2 ? 1 : 0);
+    }
+
+    part.parent.updateWorldMatrix(true, false);
+    const invParent = new THREE.Matrix4().copy(part.parent.matrixWorld).invert();
+    const axisLocal = axisWorld.clone().transformDirection(invParent).normalize();
+
+    // Rolling radius is the wheel's extent ACROSS its axle, halved — the axle direction is the
+    // hub width and says nothing about how far one turn carries it.
+    const size2 = box.getSize(new THREE.Vector3());
+    const across = [
+      Math.abs(axisWorld.x) > 0.7 ? null : size2.x,
+      Math.abs(axisWorld.y) > 0.7 ? null : size2.y,
+      Math.abs(axisWorld.z) > 0.7 ? null : size2.z,
+    ].filter((v) => v !== null);
+    const radius = Math.max(...across, 1) / 2;
+
+    const along = forwardIsX ? pos.x - centre.x : pos.z - centre.z;
+    wheels.push({
+      part,
+      axisLocal,
+      radius,
+      steers: along > size[forwardIsX ? 'x' : 'z'] * 0.1,
+      restQuat: (part.userData.restQuaternion || part.quaternion).clone(),
+      spin: 0,
+    });
+  });
+  return wheels;
+}
+
+function setDriveMode(on) {
+  if (on === driveActive) return;
+  if (on) {
+    if (!model) { setStatus('Muat model dulu sebelum mode gerak.', 'error'); driveModeEl.checked = false; return; }
+    // Drive the finished model, not a half-built one.
+    stopAssembly();
+    explodeParts.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); });
+    model.updateMatrixWorld(true);
+
+    driveWheels = collectDriveWheels(explodeParts.map((e) => e.part));
+    driveBase = { pos: model.position.clone(), rotY: model.rotation.y };
+    Object.assign(driveState, { x: 0, z: 0, heading: 0, speed: 0, y: 0, vy: 0, steer: 0, airborne: false });
+    driveActive = true;
+    // The checkbox keeps focus after being clicked, and a focused control swallows the space
+    // bar as "toggle me" before it can ever mean "jump".
+    if (driveModeEl && driveModeEl.blur) driveModeEl.blur();
+    setStatus(driveWheels.length
+      ? `Mode gerak aktif — WASD untuk jalan, Space untuk lompat. ${driveWheels.length} roda terdeteksi.`
+      : 'Mode gerak aktif — WASD untuk jalan, Space untuk lompat. Tidak ada roda terdeteksi, model bergeser tanpa roda berputar.',
+      'ready');
+  } else {
+    driveActive = false;
+    driveKeys.clear();
+    if (model && driveBase) {
+      model.position.copy(driveBase.pos);
+      model.rotation.y = driveBase.rotY;
+    }
+    // Put every wheel back exactly where the assembly left it.
+    driveWheels.forEach((w) => w.part.quaternion.copy(w.restQuat));
+    driveWheels = [];
+    driveBase = null;
+    if (model) model.updateMatrixWorld(true);
+    setStatus('Mode gerak dimatikan.', 'ready');
+  }
+  renderer.shadowMap.needsUpdate = true;
+}
+
+const driveSpinQuat = new THREE.Quaternion();
+const driveSteerQuat = new THREE.Quaternion();
+const driveUpAxis = new THREE.Vector3(0, 1, 0);
+
+function stepDrive(rawDt) {
+  if (!driveActive || !model || rawDt <= 0) return;
+  // A long frame must not be integrated as one big step: a tab that was backgrounded, or a
+  // hitch while something else loads, would otherwise teleport the model a screen's width and
+  // launch a jump into orbit. Capping it costs a little travel on a bad frame and nothing on a
+  // good one.
+  const dt = Math.min(rawDt, DRIVE_MAX_STEP);
+
+  const forward = (driveKeys.has('w') ? 1 : 0) - (driveKeys.has('s') ? 1 : 0);
+  const turn = (driveKeys.has('a') ? 1 : 0) - (driveKeys.has('d') ? 1 : 0);
+
+  driveState.speed += forward * DRIVE_ACCEL * dt;
+  // Exponential decay rather than subtracting a fraction per frame.
+  //
+  // `speed -= speed * (FRICTION * dt)` looks equivalent and is stable only while the frames are
+  // short. At dt = 0.42s the factor reaches 1 and friction removes ALL the speed every frame,
+  // so the model simply never moves — which is exactly what happened, and it took a frame-time
+  // readout to see, because at 60fps the same expression is perfectly well behaved. Decaying
+  // by exp(-k*dt) gives the same feel at a normal frame rate and cannot invert at any dt.
+  driveState.speed *= Math.exp(-DRIVE_FRICTION * dt);
+  driveState.speed = THREE.MathUtils.clamp(driveState.speed, -DRIVE_MAX_SPEED * 0.5, DRIVE_MAX_SPEED);
+
+  // Steering only bites while moving, as on a real vehicle — a parked car does not rotate
+  // about its own centre when you turn the wheel.
+  const speedFraction = driveState.speed / DRIVE_MAX_SPEED;
+  driveState.heading += turn * DRIVE_TURN_RATE * speedFraction * dt;
+  // The visible steering angle eases toward where the input is and returns to centre on its
+  // own, so the front wheels do not snap.
+  const steerTarget = turn * DRIVE_STEER_ANGLE;
+  driveState.steer += (steerTarget - driveState.steer) * (1 - Math.exp(-DRIVE_STEER_RETURN * dt));
+
+  const travel = driveState.speed * dt;
+  driveState.x += Math.sin(driveState.heading) * travel;
+  driveState.z += Math.cos(driveState.heading) * travel;
+
+  if (driveKeys.has(' ') && !driveState.airborne) {
+    driveState.vy = DRIVE_JUMP_SPEED;
+    driveState.airborne = true;
+  }
+  if (driveState.airborne) {
+    driveState.vy -= DRIVE_GRAVITY * dt;
+    driveState.y += driveState.vy * dt;
+    if (driveState.y <= 0) { driveState.y = 0; driveState.vy = 0; driveState.airborne = false; }
+  }
+
+  model.position.set(
+    driveBase.pos.x + driveState.x,
+    driveBase.pos.y + driveState.y,
+    driveBase.pos.z + driveState.z
+  );
+  model.rotation.y = driveBase.rotY + driveState.heading;
+
+  // Wheels turn by the distance covered rather than by a fixed rate, so they stay in step with
+  // the ground however fast the model is going — the thing that reads as wrong the instant it
+  // is not true.
+  driveWheels.forEach((w) => {
+    w.spin += travel / w.radius;
+    driveSpinQuat.setFromAxisAngle(w.axisLocal, w.spin);
+    w.part.quaternion.copy(w.restQuat).multiply(driveSpinQuat);
+    if (w.steers) {
+      driveSteerQuat.setFromAxisAngle(driveUpAxis, driveState.steer);
+      w.part.quaternion.premultiply(driveSteerQuat);
+    }
+  });
+
+  renderer.shadowMap.needsUpdate = true;
+}
+
+const DRIVE_KEYS = new Set(['w', 'a', 's', 'd', ' ']);
+// Input types that hold no text, so driving over them steals nothing.
+const NON_TYPING_INPUTS = new Set(['checkbox', 'radio', 'range', 'button', 'submit', 'file', 'color']);
+function driveKeyHandler(event, down) {
+  if (!driveActive) return;
+  // Never steal typing from a field someone is typing into — but only those. Skipping every
+  // INPUT was too broad and broke the feature outright: clicking the mode's own checkbox
+  // leaves the focus on it, so the very act of turning drive mode on stopped every key from
+  // reaching it until the user happened to click somewhere else.
+  const target = event.target;
+  if (target) {
+    if (target.isContentEditable) return;
+    const tag = target.tagName;
+    if (tag === 'TEXTAREA') return;
+    if (tag === 'INPUT' && !NON_TYPING_INPUTS.has((target.type || 'text').toLowerCase())) return;
+  }
+  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+  if (!DRIVE_KEYS.has(key)) return;
+  event.preventDefault();   // space scrolls the page otherwise
+  if (down) driveKeys.add(key); else driveKeys.delete(key);
+}
+window.addEventListener('keydown', (e) => driveKeyHandler(e, true));
+window.addEventListener('keyup', (e) => driveKeyHandler(e, false));
+// A model that keeps driving because the key was held while the tab lost focus is a small
+// nightmare to stop.
+window.addEventListener('blur', () => driveKeys.clear());
+
 function renderFrame() {
   applySmoothedZoom();
   controls.update();
@@ -8181,6 +8448,7 @@ function animate() {
   const isRecording = mediaRecorder && mediaRecorder.state === 'recording';
   if (!isRecording) {
     stepSimulation(delta, false);
+    stepDrive(delta);
     renderFrame();
   }
 }
