@@ -395,6 +395,7 @@ const exportSizeEl = document.getElementById('exportSize');
 const exportTransparentEl = document.getElementById('exportTransparent');
 const exportPngBtn = document.getElementById('exportPngBtn');
 const autoAssembleOnRecordEl = document.getElementById('autoAssembleOnRecord');
+const importAssembledEl = document.getElementById('importAssembled');
 const recordToggleBtn = document.getElementById('recordToggle');
 const recordIndicatorEl = document.getElementById('recordIndicator');
 const recordTimerEl = document.getElementById('recordTimer');
@@ -4635,6 +4636,26 @@ function stopAssembly() {
   setStatus('Dihentikan. Tekan "Mulai rakit" untuk merakit lagi.', 'ready');
 }
 
+// Put every part at its finished pose without playing the build.
+//
+// The mirror of stopAssembly, which snaps everything back to the scatter. Used when a model
+// should arrive already built: prepareAssembly still runs, so the scatter, the order and the
+// flight paths are all there and pressing play still works — the parts are simply placed at
+// the end of them instead of the start.
+function settleAssembled() {
+  if (!explodeParts.length) return;
+  explodeState.elapsed = 0;
+  explodeParts.forEach((e) => {
+    e.part.position.copy(e.toPos);
+    e.part.quaternion.copy(e.toQuat);
+    e.landed = true;
+  });
+  if (model) model.updateMatrixWorld(true);
+  renderer.shadowMap.needsUpdate = true;
+  assemblyPhase = 'done';
+  updatePlayPauseButton();
+}
+
 function updatePlayPauseButton() {
   playPauseBtn.textContent = assemblyPhase === 'playing' ? 'Jeda' : 'Mulai rakit';
 }
@@ -5160,7 +5181,18 @@ function commitPendingImport() {
   });
   renderer.shadowMap.needsUpdate = true;
   prepareAssembly(group);
-  setStatus('Model dimuat. Tekan "Mulai rakit" untuk merakit.', 'ready');
+  // Landing on a heap of parts is the right default — the point of the app is watching it go
+  // together — but it is not what you want when you only came to look at the model, drive it,
+  // photograph it or record it. prepareAssembly still runs either way, so nothing is skipped;
+  // the parts are just put at the end of their paths instead of the start, and pressing
+  // "Mulai rakit" scatters and builds exactly as before.
+  const startAssembled = importAssembledEl.checked;
+  if (startAssembled) {
+    settleAssembled();
+    setStatus('Model dimuat dalam keadaan jadi. Tekan "Mulai rakit" kalau ingin melihatnya dirakit.', 'ready');
+  } else {
+    setStatus('Model dimuat. Tekan "Mulai rakit" untuk merakit.', 'ready');
+  }
 
   // Connector profiles are disk/network work, so the model has to be usable before they
   // arrive: the prepare above is the existing box-based behaviour, and nothing regresses if
@@ -5172,7 +5204,12 @@ function commitPendingImport() {
       // Bail if the user has moved on, and never yank the timeline out from under a run in
       // progress.
       if (model !== group || assemblyPhase === 'playing') return load;
+      // Re-preparing rescatters, which would pull an already-built model apart some seconds
+      // after it appeared. Only put it back if it is still exactly as this function left it —
+      // if the user has since stopped or replayed, their state wins.
+      const wasAssembled = startAssembled && assemblyPhase === 'done';
       prepareAssembly(group, currentAssemblyScope, { reframeCamera: false });
+      if (wasAssembled) settleAssembled();
       return load;
     })
     .catch(() => null);
@@ -7017,6 +7054,9 @@ window.__debugDriveStep = function (dt, steps = 1, keys = null) {
 
 // Debug-only: force the assembly phase, so a test can set up the state a behaviour depends on
 // without waiting for a real build to run.
+// Debug-only: load a model from text the way a drag-and-drop would, without a file dialog.
+window.__debugLoad = function (text, label, base) { loadLDrawText(text, label, base, { skipPreview: true }); };
+
 window.__setPhase = function (phase) { assemblyPhase = phase; updatePlayPauseButton(); };
 
 window.__debugConflicts = function () {
