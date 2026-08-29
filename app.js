@@ -5953,14 +5953,23 @@ function startRecording() {
   recordToggleBtn.textContent = 'Berhenti rekam';
   setStatus('Merekam...', 'recording');
 
-  // Recording should never sit on a static frame while the user has to separately
-  // click "Mulai rakit" — that gap is exactly what showed up as dead/idle time at
-  // the start of a recorded video. Unconditional (not gated by
-  // autoAssembleOnRecordEl, which now only controls the OTHER direction: whether
-  // pressing play also starts a recording) — there's no case where leaving the
-  // model motionless at the start of a take is actually wanted.
+  // Recording should never sit on a static frame while the user has to separately click
+  // "Mulai rakit" — that gap is exactly what showed up as dead/idle time at the start of a
+  // recorded video. So a take that begins with the model still in pieces starts building.
+  //
+  // A model that is ALREADY BUILT is the exception, and it was being treated as the same
+  // case: hitting record tore the finished model apart and rebuilt it from scratch, which is
+  // a long wait for someone who only wanted to record the thing they were already looking at
+  // — orbiting it, driving it, or letting the reveal sweep run. There is nothing static about
+  // that frame, so the reasoning above does not apply to it.
+  //
+  // The checkbox decides. Ticked, the two are linked in both directions: pressing play starts
+  // a recording, and starting a recording rebuilds. Unticked, recording an assembled model
+  // records it as it stands.
   if (assemblyPhase === 'paused') {
     playAssembly(); // resume in place, don't discard progress with a fresh rescatter
+  } else if (assemblyPhase === 'done') {
+    if (autoAssembleOnRecordEl.checked) triggerConfiguredAssembly();
   } else if (assemblyPhase !== 'playing') {
     triggerConfiguredAssembly();
   }
@@ -7005,6 +7014,10 @@ window.__debugDriveStep = function (dt, steps = 1, keys = null) {
     wheelSpinDeg: driveWheels.map((w) => THREE.MathUtils.radToDeg(w.spin)),
   };
 };
+
+// Debug-only: force the assembly phase, so a test can set up the state a behaviour depends on
+// without waiting for a real build to run.
+window.__setPhase = function (phase) { assemblyPhase = phase; updatePlayPauseButton(); };
 
 window.__debugConflicts = function () {
   return {
