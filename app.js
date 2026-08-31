@@ -4911,6 +4911,24 @@ function getActiveAssemblyPart(elapsed) {
   return active ? active.part : null;
 }
 
+// Three attempts to make the follow camera read better under Instant Snap, all measured, none
+// kept — recorded because the numbers say something useful about where the problem is not.
+//
+// Aiming at the CENTROID OF RECENT PIECES rather than the latest one, on the reasoning that a
+// camera cannot be in five places a second: slightly worse on every measure (aim speed 5.7 ->
+// 6.7, camera speed 20 -> 24).
+// LEADING the schedule, since the whole timeline is known in advance and a damped camera that
+// starts moving on arrival is late by construction: no effect worth having, 48.4 -> 48.3 LDU.
+// FULL follow instead of soft, since soft deliberately tracks only 42% of the way to the part:
+// closer, 48.4 -> 43.2 LDU, and it triples the jerk, 16 -> 47.
+//
+// What the measurements actually show is that the camera behaves the SAME in both styles —
+// aim distance at the moment a piece appears 48.4 LDU against Smooth Build's 47.5, angle off
+// centre 10.1 degrees against 10.0, jerk lower if anything. The camera was never the
+// difference. A flying piece announces itself by moving across frame for half a second; an
+// instant piece has one frame and a 4% size settle to do it with, which at ten degrees off
+// centre is nothing at all. So the fix belongs in the appearance, not the camera.
+
 // --- Selection & highlight ---
 function getSelectableMeshes(partNode) {
   return partNode.children.filter((c) => c.isMesh);
@@ -6971,8 +6989,17 @@ const BOUNCE_MAX_LDU = 1.2;   // absolute: a sub-stud settle whatever the model'
 // Undersize costs nothing. A part that is 96% of itself fits inside the space the full-size part
 // occupies, so it can never touch anything the finished model does not already touch, and it
 // still reads as being pressed home rather than blinking into existence.
-const INSTANT_SNAP_UNDERSIZE = 0.04;
-const INSTANT_SNAP_SETTLE = 0.13;   // seconds
+// Deep enough to be seen from off centre. 4% was invisible: the follow camera sits about ten
+// degrees off the piece when it appears — the same ten degrees it sits off a flying piece,
+// measured — and a flying piece gets away with that because it crosses the frame for half a
+// second, while an instant piece has one frame. On a 20 LDU part, 4% is 0.8 LDU of growth,
+// which is under a pixel at normal framing; 18% is 3.6 LDU, which reads peripherally.
+//
+// It costs nothing in correctness because it grows INTO place. However deep it goes, the part
+// is never larger than it finally is, so it cannot reach anything the finished model does not
+// already touch.
+const INSTANT_SNAP_UNDERSIZE = 0.18;
+const INSTANT_SNAP_SETTLE = 0.18;   // seconds
 
 function applyLandingBounce(e) {
   if (e.bounceDir === undefined) {
@@ -7113,6 +7140,28 @@ window.__debugDriveStep = function (dt, steps = 1, keys = null) {
 // without waiting for a real build to run.
 // Debug-only: load a model from text the way a drag-and-drop would, without a file dialog.
 window.__debugLoad = function (text, label, base) { loadLDrawText(text, label, base, { skipPreview: true }); };
+
+// Debug-only: initialise the follow camera the way playAssembly does, so a probe stepping the
+// timeline by hand exercises the same code a real run would.
+// Debug-only: run the real timeline forward in fixed steps, sampling whatever the caller asks
+// for each frame. __debugPoseAt cannot be used to study the CAMERA: it steps with dt = 0, so
+// every frame-rate-independent damping term collapses to zero and the camera never moves.
+window.__debugRunSim = function (dt, steps, sample) {
+  const prev = assemblyPhase;
+  assemblyPhase = 'playing';
+  const out = [];
+  for (let i = 0; i < steps; i++) {
+    stepSimulation(dt, false);
+    if (sample) out.push(sample(explodeState.elapsed));
+  }
+  assemblyPhase = prev;
+  return out;
+};
+
+// Debug-only: 0 restores the old behaviour of aiming at the single latest piece, which is what
+// the window replaced — so the two can be compared rather than asserted.
+
+window.__debugArmFollow = function () { cameraFollowEl.checked = true; refreshFollowParams(); };
 
 window.__setPhase = function (phase) { assemblyPhase = phase; updatePlayPauseButton(); };
 
