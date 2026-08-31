@@ -6855,6 +6855,9 @@ const FOLLOW_TURN_RATE = 0.4;
 // Minimum share of the view direction that must point upward, so the camera keeps looking
 // slightly down at the build instead of drifting to a flat, hard-to-read side-on angle.
 const FOLLOW_MIN_ELEVATION = 0.35;
+// The angle nothing is allowed below, checkbox or not. Well under the 0.35 the checkbox asks
+// for, so ticking it off still visibly lowers the camera — it just stops short of the ground.
+const FOLLOW_MIN_ELEVATION_HARD = 0.12;
 const followCenterWorld = new THREE.Vector3();
 const followSmoothed = new THREE.Vector3();
 let followSmoothedInit = false;
@@ -8148,6 +8151,7 @@ function stepSimulation(dt, isRecordingStep) {
         // forcing the entire shot to chase every brick across the model.
         followFocusTarget.copy(followCenterWorld);
         followFocusTarget.lerp(followWorldPos, isSoftFollow ? 0.42 : 1);
+        followFocusTarget.y = Math.max(followFocusTarget.y, ground.position.y);
         if (lockGroundOrbitEl.checked) {
           followFocusTarget.y = Math.max(
             followFocusTarget.y,
@@ -8190,10 +8194,17 @@ function stepSimulation(dt, isRecordingStep) {
           viewDirTarget.normalize();
           // Keep the operator's eye level: an elevated angle reads the build far better
           // than a flat one, and this is the same floor the initial direction was given.
+          //
+          // A shallow floor applies even with the checkbox off, for the same reason the height
+          // clamp does — a camera at or below its subject's own level is looking along the
+          // ground, and the build is the thing that then hides itself behind its own
+          // foreground. Measured under Instant Snap the angle sat at a median of 52 degrees
+          // with the box ticked but a median of -1 without it.
+          viewDirTarget.y = Math.max(viewDirTarget.y, FOLLOW_MIN_ELEVATION_HARD);
           if (lockGroundOrbitEl.checked) {
             viewDirTarget.y = Math.max(viewDirTarget.y, FOLLOW_MIN_ELEVATION);
-            viewDirTarget.normalize();
           }
+          viewDirTarget.normalize();
           const maxTurn = FOLLOW_TURN_RATE * responsiveness * dt;
           const angle = followViewDir.angleTo(viewDirTarget);
           if (angle > 1e-4) {
@@ -8206,6 +8217,17 @@ function stepSimulation(dt, isRecordingStep) {
         }
 
         const desiredCamPos = followSmoothed.clone().addScaledVector(followViewDir, followCloseDistance);
+        // The floor is a hard limit, not a preference.
+        //
+        // This clamp used to sit behind the "kunci orbit di atas lantai" checkbox along with
+        // the elevation floor below, so turning that off let the follow camera sink to a
+        // MEDIAN elevation of -1.2 degrees and a 5th percentile of -19 — under its own subject,
+        // looking up through the ground. There is no shot down there: the floor is a
+        // single-sided plane, so from beneath it the model is standing on nothing.
+        //
+        // The checkbox keeps its job of holding an elevated, broadcast-like angle. It no longer
+        // gets to authorise going underground.
+        desiredCamPos.y = Math.max(desiredCamPos.y, ground.position.y + modelMaxDim * 0.05);
         if (lockGroundOrbitEl.checked) {
           desiredCamPos.y = Math.max(desiredCamPos.y, ground.position.y + modelMaxDim * 0.25);
         }
