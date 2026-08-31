@@ -119,6 +119,8 @@ async function main() {
   const access = arg('access', null);
   const shaftsOnly = arg('shaftsOnly', null);
   const detour = arg('detour', null);
+  // Build style, e.g. instant — which has no flight at all, so it measures a different thing.
+  const style = arg('style', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
   if (missing.length) console.warn(`skipping (file not found): ${missing.join(', ')}`);
@@ -149,7 +151,8 @@ async function main() {
         + `${axialLock !== null ? `&axialLock=${axialLock}` : ''}`
         + `${access !== null ? `&access=${access}` : ''}`
         + `${shaftsOnly !== null ? `&shaftsOnly=${shaftsOnly}` : ''}`
-        + `${detour !== null ? `&detour=${detour}` : ''}`;
+        + `${detour !== null ? `&detour=${detour}` : ''}`
+        + `${style ? `&style=${style}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
       const started = Date.now();
       try {

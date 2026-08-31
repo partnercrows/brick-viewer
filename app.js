@@ -310,6 +310,19 @@ const BUILD_STYLE_PRESETS = {
   // of empty air). A wide static-ish shot reads the overall shower better than a
   // tight per-part dolly, so cameraFollow stays off.
   rain: { pieceSpeed: 0.5, overlap: 0.1, cameraFollow: false, scatterLayout: 'rain', orderBy: 'height', easing: 'gravity' },
+  // No flight at all: each part is simply absent until its turn, then present at its finished
+  // pose with a click. Every defect this project has spent its time on — pieces passing
+  // through the build, arriving from an impossible side, tumbling as they land — is a property
+  // of the journey, and this style has no journey. What it still has to get right is the
+  // ORDER, which is shared with every other style, so an inner piece appearing after the shell
+  // that covers it would be just as wrong here.
+  //
+  // One at a time (no overlap) and quick: the reason to watch this is to read the sequence,
+  // and two pieces appearing at once makes it harder, not faster.
+  instant: {
+    pieceSpeed: 0.22, overlap: 0, cameraFollow: false,
+    scatterLayout: 'instant', instantSnap: true,
+  },
 };
 
 // --- DOM refs ---
@@ -1656,12 +1669,23 @@ function computeRainLayout(parts, center, clearRadius) {
   });
 }
 
+// Every part starts exactly where it finishes. Nothing has to travel, so there is nothing to
+// route, and the scattered extent the camera frames to is just the model's own.
+function computeInstantLayout(parts) {
+  const worldPos = new THREE.Vector3();
+  return parts.map((part) => ({
+    pos: getRestWorldPosition(part, worldPos).clone(),
+    quat: (part.userData.restQuaternion || part.quaternion).clone(),
+  }));
+}
+
 const LAYOUT_FNS = {
   grid: computeGridLayout,
   circle: computeCircleLayout,
   random: computeRandomLayout,
   rain: computeRainLayout,
   neat: computeNeatRingLayout,
+  instant: computeInstantLayout,
 };
 
 function resolveLayoutOverlaps(parts, layout, iterations = 30) {
@@ -4165,7 +4189,10 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // rain drops already start directly above their own landing spot — horizontally
   // resolving "overlaps" here would shove stacked parts (same X/Z, different Y, very
   // common in real models) sideways off their intended drop column
-  if (layoutKey !== 'rain') {
+  // Instant snap joins rain in skipping both: its parts are already at their final poses, and
+  // separating them from each other or pushing them clear of the build would move them off the
+  // very spots they are supposed to appear at.
+  if (layoutKey !== 'rain' && layoutKey !== 'instant') {
     resolveLayoutOverlaps(targetParts, layout);
     // After spacing the pile out, make sure none of it ended up standing in the build
     // zone. Runs last on purpose: resolveLayoutOverlaps only separates pieces from each
@@ -4181,7 +4208,8 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // way — instead, those styles rise above the model first, then descend onto their
   // spot (see the arc hump added in stepSimulation), clearing it in world "up",
   // whatever local axis that maps to under this model's own root rotation.
-  const useArc = layoutKey !== 'rain';
+  const useArc = layoutKey !== 'rain' && layoutKey !== 'instant';
+  const instantSnap = layoutKey === 'instant';
   // Rain is a straight vertical drop, and the whole point of it (see EASING_FNS) is that a
   // falling object does NOT decelerate into place. Zero routes it back through the build
   // style's own easing, byte-identical to before.
@@ -4267,6 +4295,8 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       invParent: invParent.clone(),
       fromQuat: fromQuat.clone(),
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
+      // Instant snap pops the scale briefly on appearance; this is what it returns to.
+      restScale: part.scale.clone(),
       delay: 0,
       landed: false,
       durationScale,
@@ -4505,6 +4535,10 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
     e.part.quaternion.copy(e.fromQuat);
+    // Visibility and scale are only ever touched by instant snap, but they are reset for every
+    // style: switching away from it must not leave parts hidden or mid-pop.
+    e.part.visible = !instantSnap;
+    e.part.scale.copy(e.restScale);
   });
 
   explodeState = { elapsed: 0, useArc, arcHeight };
@@ -4624,9 +4658,12 @@ function pauseAssembly() {
 function stopAssembly() {
   if (!explodeParts.length) return;
   explodeState.elapsed = 0;
+  const hideForInstant = !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).instantSnap;
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
     e.part.quaternion.copy(e.fromQuat);
+    e.part.visible = !hideForInstant;
+    e.part.scale.copy(e.restScale);
     e.landed = false;
   });
   renderer.shadowMap.needsUpdate = true; // parts snapped back — refresh, same reason as above
@@ -4648,6 +4685,9 @@ function settleAssembled() {
   explodeParts.forEach((e) => {
     e.part.position.copy(e.toPos);
     e.part.quaternion.copy(e.toQuat);
+    // Finished means visible and full size, whatever style was mid-flight when this ran.
+    e.part.visible = true;
+    e.part.scale.copy(e.restScale);
     e.landed = true;
   });
   if (model) model.updateMatrixWorld(true);
@@ -6479,8 +6519,11 @@ function syncScatterLayoutAvailability() {
   const preset = BUILD_STYLE_PRESETS[buildStyleEl.value];
   const overridden = !!(preset && preset.scatterLayout);
   scatterLayoutEl.disabled = overridden;
+  // Named from the dropdown rather than hardcoded: more than one style forces a layout now,
+  // and a tooltip that says "Hujan" while Instant Snap is selected is just wrong.
+  const styleLabel = buildStyleEl.selectedOptions[0] ? buildStyleEl.selectedOptions[0].textContent.trim() : '';
   scatterLayoutEl.title = overridden
-    ? 'Gaya "Hujan" memakai susunan jatuh dari atas, jadi pilihan ini tidak berlaku.'
+    ? `Gaya "${styleLabel}" memakai susunannya sendiri, jadi pilihan ini tidak berlaku.`
     : '';
 }
 
@@ -6917,6 +6960,20 @@ const BOUNCE_DURATION = 0.10;
 const BOUNCE_AMPLITUDE_FACTOR = 0.02;
 const BOUNCE_MAX_LDU = 1.2;   // absolute: a sub-stud settle whatever the model's scale
 
+// Instant snap's click: the part appears very slightly UNDERSIZE and grows to fit.
+//
+// The obvious way round is an overshoot — appear a little large and settle down — and it is
+// wrong here. A part at 104% is genuinely bigger than the hole it lives in, so it interpenetrates
+// whatever sits beside it, and the audit says so plainly: 604 events on Iron Man, 1109 on the
+// Gorilla and 917 on the dump truck, on a style where nothing moves at all. The brief that asked
+// for this style also asked for no penetration, and an overshoot cannot give both.
+//
+// Undersize costs nothing. A part that is 96% of itself fits inside the space the full-size part
+// occupies, so it can never touch anything the finished model does not already touch, and it
+// still reads as being pressed home rather than blinking into existence.
+const INSTANT_SNAP_UNDERSIZE = 0.04;
+const INSTANT_SNAP_SETTLE = 0.13;   // seconds
+
 function applyLandingBounce(e) {
   if (e.bounceDir === undefined) {
     // Along the axis the part actually arrived on. This used to be the straight line from
@@ -7087,6 +7144,32 @@ window.__debugPathFidelity = function (samples = 24) {
     for (let k = 1; k < samples - 1; k++) {
       const t = k / (samples - 1);
       if (!window.__debugPoseAt(e.delay + t * duration)) continue;
+      // Instant snap: absent, then present and finished. No interpolation of any kind, so the
+      // position and orientation are exactly the assembled ones from the first frame the part
+      // is visible — nothing to overlap, nothing to pass through, nothing to reorient.
+      if (instantSnap) {
+        if (t <= 0) { e.part.visible = false; return; }
+        e.part.visible = true;
+        if (!e.landed) {
+          e.landed = true;
+          e.landTime = explodeState.elapsed;
+          playSnapSound();
+        }
+        e.part.position.copy(e.toPos);
+        e.part.quaternion.copy(e.toQuat);
+        // The click, as a brief growth in SCALE rather than position. Scale is the one channel
+        // that cannot move the part off its spot or out of its orientation, so the piece reads
+        // as being pressed home while staying exactly where it belongs — and it grows INTO
+        // full size rather than past it, so it never occupies space the finished model does
+        // not. Squared falloff so it arrives softly instead of stopping dead.
+        const settle = THREE.MathUtils.clamp(
+          (explodeState.elapsed - e.landTime) / INSTANT_SNAP_SETTLE, 0, 1
+        );
+        const remaining = 1 - settle;
+        e.part.scale.copy(e.restScale).multiplyScalar(1 - INSTANT_SNAP_UNDERSIZE * remaining * remaining);
+        return;
+      }
+
       const eased = flightProgressOf(e, t, easeFn);
       evaluatePath(predicted, e, arcProgressToParam(e, eased), true);
       predicted.y += flightBobOffset(e, eased, flightStyleEl.value, explodeState.arcHeight);
@@ -7918,6 +8001,7 @@ function stepSimulation(dt, isRecordingStep) {
   // and scatter layout (starting positions) dropdowns — any of the 5 build styles can
   // be paired with any of these 3 in-flight motions.
   const flightStyle = flightStyleEl.value;
+  const instantSnap = !!(activeBuildPreset && activeBuildPreset.instantSnap);
   const spinInTransit = flightStyle === 'spin';
   const easeFn = EASING_FNS[(activeBuildPreset && activeBuildPreset.easing) || 'smoothstep'] || easeAssembly;
 
@@ -7933,6 +8017,32 @@ function stepSimulation(dt, isRecordingStep) {
         e.landTime = explodeState.elapsed;
         playSnapSound();
       }
+      // Instant snap: absent, then present and finished. No interpolation of any kind, so the
+      // position and orientation are exactly the assembled ones from the first frame the part
+      // is visible — nothing to overlap, nothing to pass through, nothing to reorient.
+      if (instantSnap) {
+        if (t <= 0) { e.part.visible = false; return; }
+        e.part.visible = true;
+        if (!e.landed) {
+          e.landed = true;
+          e.landTime = explodeState.elapsed;
+          playSnapSound();
+        }
+        e.part.position.copy(e.toPos);
+        e.part.quaternion.copy(e.toQuat);
+        // The click, as a brief growth in SCALE rather than position. Scale is the one channel
+        // that cannot move the part off its spot or out of its orientation, so the piece reads
+        // as being pressed home while staying exactly where it belongs — and it grows INTO
+        // full size rather than past it, so it never occupies space the finished model does
+        // not. Squared falloff so it arrives softly instead of stopping dead.
+        const settle = THREE.MathUtils.clamp(
+          (explodeState.elapsed - e.landTime) / INSTANT_SNAP_SETTLE, 0, 1
+        );
+        const remaining = 1 - settle;
+        e.part.scale.copy(e.restScale).multiplyScalar(1 - INSTANT_SNAP_UNDERSIZE * remaining * remaining);
+        return;
+      }
+
       const eased = flightProgressOf(e, t, easeFn);
       // Cubic Bezier through the part's own precomputed control points: lifted out of the
       // pile by the first, brought in along its actual connection axis by the second (see
@@ -8481,7 +8591,12 @@ function setDriveMode(on) {
     if (!model) { setStatus('Muat model dulu sebelum mode gerak.', 'error'); driveModeEl.checked = false; return; }
     // Drive the finished model, not a half-built one.
     stopAssembly();
-    explodeParts.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); });
+    explodeParts.forEach((e) => {
+      e.part.position.copy(e.toPos);
+      e.part.quaternion.copy(e.toQuat);
+      e.part.visible = true;
+      e.part.scale.copy(e.restScale);
+    });
     model.updateMatrixWorld(true);
 
     const collected = collectDriveWheels(explodeParts.map((e) => e.part), driveForwardEl.value);
