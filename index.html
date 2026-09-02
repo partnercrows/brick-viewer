@@ -281,6 +281,16 @@
           </select>
         </div>
         <div class="field-row">
+          <span>Arah rakit</span>
+          <select id="buildDirection" style="width:auto;">
+            <option value="auto" selected>Otomatis (belakang dulu)</option>
+            <option value="front">Depan dulu</option>
+            <option value="left">Kiri dulu</option>
+            <option value="right">Kanan dulu</option>
+          </select>
+        </div>
+        <div class="hint">Bagian bawah tetap dipasang lebih dulu apa pun pilihannya &mdash; ini hanya menentukan sisi mana yang dikerjakan lebih awal saat ada beberapa bagian setara. Model juga tidak lagi melompat antar sisi yang jauh: part berikutnya selalu diprioritaskan yang terdekat dari part yang baru saja terpasang.</div>
+        <div class="field-row">
           <span>Gaya terbang</span>
           <select id="flightStyle" style="width:auto;">
             <option value="normal" selected>Normal</option>

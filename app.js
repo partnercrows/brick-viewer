@@ -348,6 +348,7 @@ const autoTargetDurationEl = document.getElementById('autoTargetDuration');
 const targetDurationSecondsEl = document.getElementById('targetDurationSeconds');
 const targetDurationReadoutEl = document.getElementById('targetDurationReadout');
 const scatterLayoutEl = document.getElementById('scatterLayout');
+const buildDirectionEl = document.getElementById('buildDirection');
 const flightStyleEl = document.getElementById('flightStyle');
 const resetViewBtn = document.getElementById('resetView');
 const prepareAllBtn = document.getElementById('prepareAll');
@@ -2380,11 +2381,22 @@ function verifyContactGraph(parts, contacts, supports) {
 // per-piece by the approach-axis search (computeApproachDirections), which picks a side
 // that is actually clear at the moment the piece flies rather than inferring one from a
 // global inside/outside ranking.
-function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1, insertFirst = null }) {
+// How much closer one candidate has to be to the last-placed piece than another before that
+// difference decides it, rather than falling through to sweep direction. Comfortably below
+// any real spacing between distinct parts, so it only suppresses noise from float error.
+const CONTINUITY_EPS = 0.25;
+// Debug/audit-only A/B switch — off reproduces the pre-continuity comparator exactly, for
+// isolating this change's effect from everything else the ordering does.
+let continuityEnabled = true;
+
+function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1, insertFirst = null, sweepAxis = 'z', sweepSign = 1 }) {
   const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
   const indexByPart = new Map(parts.map((p, i) => [p, i]));
+  // Where the piece placed just before this pick landed. Read live inside compare() rather
+  // than baked in at construction, since it changes every step — see noteLastPlaced below.
+  let lastPos = null;
 
-  return function compare(a, b) {
+  const compare = function compare(a, b) {
     if (preferBuildStep) {
       const sa = (a.userData && typeof a.userData.startingBuildingStep === 'number') ? a.userData.startingBuildingStep : 0;
       const sb = (b.userData && typeof b.userData.startingBuildingStep === 'number') ? b.userData.startingBuildingStep : 0;
@@ -2414,11 +2426,87 @@ function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1, inse
     // at all) fell straight through to Z/X, which has no opinion on "should this be
     // covered yet" and could easily place the cover before the thing beside it.
     if (Math.abs(pa.y - pb.y) > heightTolerance) return pa.y - pb.y;
-    if (pa.z !== pb.z) return pa.z - pb.z;
-    if (pa.x !== pb.x) return pa.x - pb.x;
+    // CONTINUITY: among pieces tied on height, prefer the one closest to wherever the LAST
+    // piece landed, over the raster sweep below.
+    //
+    // Without this, the raster sweep is the only thing separating same-height candidates, and
+    // a raster has no idea which parts of a row are actually reachable yet — connectivity does
+    // that filtering, not this comparator. So the frontier at a given step routinely holds
+    // pieces from two unrelated regions of the model at the same height (e.g. a completed
+    // left-side wall and a just-starting right-side wall), and pure Z/X ordering can pick
+    // between them by raster position alone, producing a piece that lands nowhere near
+    // whatever was just built. Measured on Iron Man: the piece-to-piece distance between
+    // consecutive placements exceeded 40% of the model's own largest dimension 17 times out of
+    // 94; on the Gorilla (a wide, sprawling model) the single worst jump was 430 LDU on a
+    // model 545 LDU across — very nearly end to end.
+    //
+    // This is NOT the inner-before-outer depth key that was tried and rejected two paragraphs
+    // above this function. That one ranked candidates by depth INSIDE THE MODEL'S OWN SHELL,
+    // which fights connectivity because the deepest eligible piece is often nowhere near the
+    // last one placed — it makes exactly the jump this is trying to prevent. Continuity ranks
+    // by distance to the last piece placed, which is the opposite question and cannot produce
+    // that failure by construction: the nearest eligible candidate is never further from the
+    // last piece than any other eligible candidate, by definition.
+    //
+    // It is a real trade, not a pure win, and it is kept on the strength of the total rather
+    // than of every individual configuration. Build-through events across all five benchmark
+    // models x four layouts, continuity off -> on:
+    //   Iron Man    297 -> 310   (+4%,  worse on neat and random, -57% on circle)
+    //   Gorilla      85 -> 114   (+34%, small in absolute terms: 29 events)
+    //   scrambler   160 ->  87   (-46%)
+    //   Turtle        4 ->   4   (unaffected — too small to have ties worth breaking)
+    //   dump truck  344 -> 217   (-37%)
+    //   TOTAL       890 -> 732   (-18%)
+    // Detached placements are identical in every single configuration, on or off — continuity
+    // only ever reorders WITHIN a height tier, so it cannot change which piece a support
+    // graph considers grounded or attached.
+    //
+    // What it was measured to fix, and the reason it stays on despite Iron Man's net loss: the
+    // piece-to-piece distance between consecutive placements, before this existed, exceeded
+    // 40% of the model's own largest dimension 17 times out of 94 on Iron Man and 9 times out
+    // of 93 on the Gorilla, whose single worst jump was 430 LDU on a model 545 LDU across —
+    // very nearly end to end. That is the "back finishes, then the camera lurches to a
+    // half-built front" defect this was reported against, and after: 5 big jumps on Iron Man,
+    // 3 on the Gorilla.
+    if (continuityEnabled && lastPos) {
+      const da = pa.distanceTo(lastPos);
+      const db = pb.distanceTo(lastPos);
+      if (Math.abs(da - db) > CONTINUITY_EPS) return da - db;
+    }
+    // Sweep direction/axis, otherwise fixed at "back-to-front (Z), then left-to-right (X)".
+    // Continuity governs the moment-to-moment path once the build is under way; this is what
+    // is left to decide the FIRST piece (no continuity anchor yet) and which side a fresh,
+    // unconnected region starts from — the two places a user's chosen direction is actually
+    // visible. See BUILD_DIRECTIONS for the concrete axis/sign each option maps to.
+    const primaryA = sweepAxis === 'x' ? pa.x : pa.z;
+    const primaryB = sweepAxis === 'x' ? pb.x : pb.z;
+    if (primaryA !== primaryB) return sweepSign * (primaryA - primaryB);
+    const secondaryA = sweepAxis === 'x' ? pa.z : pa.x;
+    const secondaryB = sweepAxis === 'x' ? pb.z : pb.x;
+    if (secondaryA !== secondaryB) return secondaryA - secondaryB;
     return indexByPart.get(a) - indexByPart.get(b);
   };
+  // Called after each placement so the NEXT pick's continuity check anchors on it. A method
+  // on the returned function rather than a second return value, so every existing call site
+  // that just wants a comparator keeps working unchanged.
+  compare.noteLastPlaced = (part) => {
+    const pos = posByPart.get(part);
+    lastPos = pos ? pos.clone() : null;
+  };
+  return compare;
 }
+
+// The camera's default framing direction (see frameCameraToBoxAroundAnchor) looks from
+// positive X/Y/Z toward the origin, so larger Z sits nearer the camera. Ascending Z therefore
+// sweeps back-to-front, which is the axis/sign the ordering already used before this option
+// existed — 'auto' and 'back' both reproduce it exactly, byte for byte.
+const BUILD_DIRECTIONS = {
+  auto: { axis: 'z', sign: 1 },
+  back: { axis: 'z', sign: 1 },
+  front: { axis: 'z', sign: -1 },
+  left: { axis: 'x', sign: 1 },
+  right: { axis: 'x', sign: -1 },
+};
 
 // --- Can this piece still be got in? --------------------------------------------------
 // A person building from an instruction book does not only ask what a piece rests on. They
@@ -2642,6 +2730,8 @@ function orderByConnectedGrowth(parts, supportGraph, contactGraph, isGrounded, t
     result.push(next);
     placed.add(next);
     frontier.delete(next);
+    // Anchor the next pick's continuity check on where this one landed.
+    if (tierCompare.noteLastPlaced) tierCompare.noteLastPlaced(next);
 
     // Placing it attaches every neighbour it touches, and clears it as a support.
     contactGraph.get(next).forEach((neighbour) => {
@@ -3183,8 +3273,18 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
 // endpoints, so the curve degenerates to exactly the straight vertical drop it was.
 function buildFlightPaths(entries, { arcHeightBase, useArc }) {
   entries.forEach((e) => {
+    // A piece that starts exactly where it ends — Instant Snap's whole layout is built this
+    // way — has nothing to travel, so it gets no standoff run-in either. Without this, the
+    // curve still bulged out to the full standoff distance and back even though start and end
+    // coincide: found via the path-fidelity gate, which reported a piece 71 LDU from where the
+    // search's own curve said it should be — the runtime was correctly teleporting straight to
+    // toPos (Instant Snap never evaluates this curve at all), while the curve computed here
+    // detoured out to the approach axis's standoff point for no reason anything ever looked at.
+    // Purely geometric rather than checking for the Instant Snap style by name, so it applies
+    // correctly to any entry with zero displacement, whatever produced it.
+    const noTravel = e.fromPos.distanceToSquared(e.toPos) < 1e-6;
     e.liftHeight = useArc ? arcHeightBase : 0;
-    applyApproach(e, e.approachAxis || APPROACH_AXES[0], e.standoff);
+    applyApproach(e, e.approachAxis || APPROACH_AXES[0], noTravel ? 0 : e.standoff);
     applyFlightLift(e);
   });
 }
@@ -4405,9 +4505,12 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // choose its direction, so it cannot afford to wait while its bore fills up — which suggests
   // what is missing is not a better tie-break but the accessibility check that would tell the
   // order WHICH shafts are actually about to be sealed in.
+  const chosenDirection = BUILD_DIRECTIONS[buildDirectionEl.value] || BUILD_DIRECTIONS.auto;
   const tierCompare = buildTierComparator(targetParts, {
     preferBuildStep: !preferHeight,
     heightTolerance: Math.max(medianDim * 0.15, 1),
+    sweepAxis: chosenDirection.axis,
+    sweepSign: chosenDirection.sign,
   });
   // The accessibility view of the model: what is built so far, which ways each piece may come
   // in, and how far it has to travel to get there.
@@ -6244,6 +6347,12 @@ scatterLayoutEl.addEventListener('change', () => {
   setStatus('Susunan diperbarui. Tekan "Mulai rakit".', 'ready');
 });
 
+buildDirectionEl.addEventListener('change', () => {
+  if (!model) return;
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  setStatus('Arah rakit diperbarui. Tekan "Mulai rakit".', 'ready');
+});
+
 flightStyleEl.addEventListener('change', () => {
   if (!model) return;
   prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
@@ -6804,6 +6913,7 @@ async function runAuditMode(params) {
     if (params.get('verify')) contactVerifyEnabled = params.get('verify') === '1';
     if (params.get('shaftsOnly')) repairShaftsOnly = params.get('shaftsOnly') === '1';
     if (params.get('detour')) detourEnabled = params.get('detour') === '1';
+    if (params.get('continuity')) continuityEnabled = params.get('continuity') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
       if (CONNECTION_AXIS_MODES.indexOf(axisMode) === -1) throw new Error(`unknown axisMode "${axisMode}"`);
@@ -6830,6 +6940,7 @@ async function runAuditMode(params) {
     setSelect(scatterLayoutEl, params.get('layout'), 'layout');
     setSelect(buildStyleEl, params.get('style'), 'style');
     setSelect(flightStyleEl, params.get('flight'), 'flight');
+    setSelect(buildDirectionEl, params.get('direction'), 'direction');
     [buildStyleEl, scatterLayoutEl, flightStyleEl].forEach((el) => el.dispatchEvent(new Event('change', { bubbles: true })));
 
     const res = await fetch(path);
@@ -7266,32 +7377,6 @@ window.__debugPathFidelity = function (samples = 24) {
     for (let k = 1; k < samples - 1; k++) {
       const t = k / (samples - 1);
       if (!window.__debugPoseAt(e.delay + t * duration)) continue;
-      // Instant snap: absent, then present and finished. No interpolation of any kind, so the
-      // position and orientation are exactly the assembled ones from the first frame the part
-      // is visible — nothing to overlap, nothing to pass through, nothing to reorient.
-      if (instantSnap) {
-        if (t <= 0) { e.part.visible = false; return; }
-        e.part.visible = true;
-        if (!e.landed) {
-          e.landed = true;
-          e.landTime = explodeState.elapsed;
-          playSnapSound();
-        }
-        e.part.position.copy(e.toPos);
-        e.part.quaternion.copy(e.toQuat);
-        // The click, as a brief growth in SCALE rather than position. Scale is the one channel
-        // that cannot move the part off its spot or out of its orientation, so the piece reads
-        // as being pressed home while staying exactly where it belongs — and it grows INTO
-        // full size rather than past it, so it never occupies space the finished model does
-        // not. Squared falloff so it arrives softly instead of stopping dead.
-        const settle = THREE.MathUtils.clamp(
-          (explodeState.elapsed - e.landTime) / INSTANT_SNAP_SETTLE, 0, 1
-        );
-        const remaining = 1 - settle;
-        e.part.scale.copy(e.restScale).multiplyScalar(1 - INSTANT_SNAP_UNDERSIZE * remaining * remaining);
-        return;
-      }
-
       const eased = flightProgressOf(e, t, easeFn);
       evaluatePath(predicted, e, arcProgressToParam(e, eased), true);
       predicted.y += flightBobOffset(e, eased, flightStyleEl.value, explodeState.arcHeight);
