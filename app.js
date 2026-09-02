@@ -341,6 +341,7 @@ const cameraFollowModeEl = document.getElementById('cameraFollowMode');
 const followZoomEl = document.getElementById('followZoom');
 const followSmoothnessEl = document.getElementById('followSmoothness');
 const revealEnabledEl = document.getElementById('revealEnabled');
+const showcaseBtn = document.getElementById('showcasePreset');
 const buildStyleEl = document.getElementById('buildStyle');
 const pieceSpeedEl = document.getElementById('pieceSpeed');
 const autoTargetDurationEl = document.getElementById('autoTargetDuration');
@@ -956,6 +957,14 @@ function frameCameraToBox(box) {
   targetZoomDistance = null;
 }
 
+// Framing to the distance of the furthest CORNER frames the sphere around the box rather than
+// what the box covers from this angle, which looks like it must be wasteful — Iron Man's half
+// diagonal is 118 against a half height of 102. Projecting the corners onto the camera's own
+// axes instead was tried and is very slightly WORSE: the model covered 72% of the frame height
+// against the sphere version's 76%. Recorded because the model looking small mid-build, which
+// is what prompted this, is not a framing fault at all — the shot is framed to the FINISHED
+// model so it does not jump as parts arrive, and halfway through a build there is only half a
+// model to see.
 function frameCameraToBoxAroundAnchor(box, anchor) {
   let maxDist = 0.001;
   const corner = new THREE.Vector3();
@@ -6163,6 +6172,66 @@ playPauseBtn.addEventListener('click', () => {
   }
 });
 
+// One button for "make this watchable".
+//
+// The settings that matter are spread across four dropdowns and three checkboxes, and the one
+// that matters most is counter-intuitive: the cinematic follow camera makes a build video
+// WORSE, not better. Rendered side by side on the same model, following the active part gives
+// a cropped close-up of dark bricks with no context — you cannot tell what is being built —
+// while a fixed wide shot shows the figure taking shape and lets a viewer guess. Suspense in a
+// build video comes from watching a silhouette resolve, and a camera pressed up against one
+// brick has thrown the silhouette away.
+//
+// So: no follow. A slow turntable instead, which gives the shot life and shows the model from
+// several sides without ever losing the whole. The tidy ring for the parts, measured the most
+// compact of the layouts, so pieces come from just beside the build rather than flying in from
+// off screen. A steady, unhurried pace. And the reveal sweep at the end, which is the payoff.
+function applyShowcaseSettings() {
+  // Smooth Build rather than Step by Step, for two reasons that only showed up on screen.
+  // Step by Step's preset forces the follow camera back ON, which is the one thing this is
+  // most trying to avoid; and at 1.2s a piece with no overlap it runs 114 seconds on a
+  // 95-piece model, which is far past where a viewer is still guessing.
+  buildStyleEl.value = 'smooth';
+  scatterLayoutEl.value = 'neat';
+  flightStyleEl.value = 'normal';
+  pieceSpeedEl.value = '0.55';
+  // The follow camera is switched off deliberately, and marked as a user choice so the build
+  // style presets do not helpfully switch it back on again.
+  cameraFollowEl.checked = false;
+  cameraFollowTouchedByUser = true;
+  autoRotateEl.checked = true;
+  speedEl.value = '0.25';
+  revealEnabledEl.checked = true;
+  importAssembledEl.checked = false;
+
+  [buildStyleEl, scatterLayoutEl, flightStyleEl, pieceSpeedEl, cameraFollowEl,
+    autoRotateEl, speedEl, revealEnabledEl].forEach((el) => {
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+  if (model) {
+    // Framed on the MODEL, not on the model plus the ring of parts around it.
+    //
+    // prepareAssembly frames everything including the scatter, so that nothing flies in from
+    // off screen — sensible in general and wrong here: rendered out, it left the figure a
+    // thumbnail in the middle of a wide shot of loose bricks. For a video the subject is the
+    // model, and pieces arriving from beyond the edge of frame is better than a subject too
+    // small to read.
+    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    const showcaseBox = new THREE.Box3();
+    collectParts(model).forEach((part) => showcaseBox.union(getRestWorldAABB(part)));
+    if (!showcaseBox.isEmpty()) {
+      frameCameraToBoxAroundAnchor(showcaseBox, showcaseBox.getCenter(new THREE.Vector3()));
+    }
+    setStatus('Setelan showcase dipakai. Tekan "Mulai rakit".', 'ready');
+  } else {
+    setStatus('Setelan showcase dipakai. Muat model lalu tekan "Mulai rakit".', 'ready');
+  }
+}
+
+showcaseBtn.addEventListener('click', applyShowcaseSettings);
+
 restartBtn.addEventListener('click', () => {
   if (!model) return;
   prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
@@ -6810,6 +6879,7 @@ window.__debug = {
   get assemblyPhase() { return assemblyPhase; },
   get explodeParts() { return explodeParts; },
   get driveWheels() { return driveWheels; },
+  prepare() { if (model) prepareAssembly(model, currentAssemblyScope); },
   get dirLight() { return dirLight; },
   get ground() { return ground; },
   get connectionAxisByPair() { return connectionAxisByPair; },
