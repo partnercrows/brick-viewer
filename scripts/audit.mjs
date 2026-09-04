@@ -123,6 +123,7 @@ async function main() {
   const style = arg('style', null);
   const continuity = arg('continuity', null);
   const direction = arg('direction', null);
+  const exactVerify = arg('exactVerify', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
   if (missing.length) console.warn(`skipping (file not found): ${missing.join(', ')}`);
@@ -156,7 +157,8 @@ async function main() {
         + `${detour !== null ? `&detour=${detour}` : ''}`
         + `${style ? `&style=${style}` : ''}`
         + `${continuity !== null ? `&continuity=${continuity}` : ''}`
-        + `${direction ? `&direction=${direction}` : ''}`;
+        + `${direction ? `&direction=${direction}` : ''}`
+        + `${exactVerify !== null ? `&exactVerify=${exactVerify}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
       const started = Date.now();
       try {
@@ -201,6 +203,7 @@ const COLS = [
   ['maxDepthLDU', 'depth', 'lower'],
   ['detachedGeometric', 'detach', 'lower'],
   ['unattachedPlacements', 'unatt', 'lower'],
+  ['instantFallbackCount', 'fallback', 'lower'],
 ];
 
 function printTable(rows, tag) {

@@ -381,6 +381,7 @@ const gradientColorsRowEl = document.getElementById('gradientColorsRow');
 const backgroundColorRowEl = document.getElementById('backgroundColorRow');
 const gradientColorCenterEl = document.getElementById('gradientColorCenter');
 const gradientColorEdgeEl = document.getElementById('gradientColorEdge');
+const gradientPresetRowEl = document.getElementById('gradientPresetRow');
 const watermarkTypeEl = document.getElementById('watermarkType');
 const watermarkTextControlsEl = document.getElementById('watermarkTextControls');
 const watermarkTextEl = document.getElementById('watermarkText');
@@ -3931,6 +3932,104 @@ const COLLISION_ARC_BUMP_FACTOR = 0.12;
 // residual clipping it was meant to cover, especially once the real fixes (bottom-up
 // support ordering, a correctly-sized scatter clear zone, and now approaching along the
 // actual connection axis) already eliminated most of what it was compensating for.
+// --- Exact verification of the search's own "clean" candidates ------------------------
+// The collision search above works entirely in proxy shapes — a box or sphere standing in
+// for the part, and boxes standing in for its neighbours — because running real triangle
+// tests against every one of dozens of candidate paths, for every piece, would be far too
+// slow. That proxy is not the same question the audit asks. Diagnosed on Iron Man and the
+// dump truck's `random` layout by cross-referencing which parts the search called clean
+// (cost reached 0) against which the audit — real triangles, the same BVH library used
+// here — still found in contact: of the pieces genuinely still clipping, more than half
+// (9 of 16 on Iron Man, 3 of 8 on the dump truck) were ones the search believed it had
+// already solved. The proxy was not conservative there, it was simply wrong.
+//
+// So a candidate the proxy calls clean gets ONE more check before being trusted: the exact
+// same swept path, tested with real geometry, using the identical BVH machinery __debugAudit
+// already relies on. This only ever runs on candidates that have ALREADY passed the cheap
+// proxy pass, so it costs nothing on the (large majority of) pieces the proxy gets right.
+//
+// three-mesh-bvh loads from the same CDN, same version, as the audit — kicked off once at
+// module load so it is almost always ready by the time anyone presses play, rather than
+// blocking the (synchronous) prepare pipeline on a network fetch. A prepare that runs before
+// it resolves simply skips exact verification for that one run, unchanged from before this
+// existed; the load, once it completes, triggers a single re-prepare through the same
+// "warm, then re-prepare if still relevant" path connector profiles already use.
+// Off by default: the gap-coverage refinement (exactSegmentCrosses) runs real triangle BVH
+// casts recursively per candidate per obstacle, and on a model with many parts close together
+// (Technic models especially) that is severe enough to lock up the tab during prepare — this
+// was measured live, not assumed. Audit/testing turns it on explicitly via ?exactVerify=1;
+// everyday use stays on the proxy-only search until this is cheap enough to default on.
+let exactVerifyEnabled = false;
+let MeshBVHClass = null;
+let meshBVHLoadPromise = null;
+function ensureMeshBVHLoaded() {
+  if (!meshBVHLoadPromise) {
+    meshBVHLoadPromise = import('https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js')
+      .then((mod) => { MeshBVHClass = mod.MeshBVH; })
+      .catch(() => {}); // stays null; every call site already treats "not loaded" as "trust the proxy"
+  }
+  return meshBVHLoadPromise;
+}
+ensureMeshBVHLoaded();
+
+// Real (non-line) meshes for one part, cached on the part itself — traversal only runs once
+// no matter how many times this part instance is checked.
+function collectExactMeshes(part) {
+  if (part.userData.__exactMeshes) return part.userData.__exactMeshes;
+  const list = [];
+  part.traverse((node) => { if (node.isMesh && node.geometry && !node.isLineSegments) list.push(node); });
+  part.userData.__exactMeshes = list;
+  return list;
+}
+
+// BVH per GEOMETRY, not per part instance — LDraw models routinely repeat the same part
+// (studs, axles, tyres) hundreds of times, and they all share one geometry object from the
+// loader, so this is built once per distinct shape in the whole model, not once per piece.
+//
+// LDrawLoader produces NON-INDEXED geometry, and handing that straight to MeshBVH hangs
+// outright — not slowly, not with an error: a 508-triangle part never returns (found by
+// __debugAudit's own BVH construction, which carries the same fix). So the BVH is built over
+// a wrapper that SHARES the position buffer — no copy, no extra memory for a thousand-part
+// model — and owns a trivial sequential index, which MeshBVH is free to reorder because
+// nothing else references it. Shares the SAME cache field the audit uses (`__collisionBVH`),
+// so a part type built here is already available if the audit runs afterward, and vice versa.
+function getExactBVH(mesh) {
+  if (mesh.geometry.__collisionBVH) return mesh.geometry.__collisionBVH;
+  let source = mesh.geometry;
+  if (!source.index) {
+    const pos = source.getAttribute('position');
+    const wrapper = new THREE.BufferGeometry();
+    wrapper.setAttribute('position', pos);
+    const n = pos.count;
+    const idx = n > 65535 ? new Uint32Array(n) : new Uint16Array(n);
+    for (let k = 0; k < n; k++) idx[k] = k;
+    wrapper.setIndex(new THREE.BufferAttribute(idx, 1));
+    source = wrapper;
+  }
+  mesh.geometry.__collisionBVH = new MeshBVHClass(source);
+  return mesh.geometry.__collisionBVH;
+}
+
+// A pair whose rest-pose boxes already overlap is a real join by construction — a stud sits
+// inside the tube above it, a clip inside the bar it holds — and exact verification must
+// exclude those pairs for exactly the reason __debugAudit does (see its own rest-pair note):
+// without this, testing real geometry would reject almost every stacked pair in the model, not
+// just the pieces that actually clip on the way in.
+function isLegalRestPair(e, c) {
+  return e.restBoxUsable && c.restBoxUsable && e.restWorldBox.intersectsBox(c.restWorldBox);
+}
+
+// Coarser than the proxy's 24 — this is a refinement pass on a candidate the proxy already
+// scored clean, not a search of its own. Gaps BETWEEN these samples are not blind spots: see
+// exactSegmentCrosses, which reuses the proxy pass's own envelope + bisection machinery to
+// decide where a real check is actually warranted between them.
+const EXACT_VERIFY_SAMPLE_COUNT = 10;
+const EXACT_VERIFY_TOL_LDU = 2;       // the same real-join-vs-real-gap band this file already
+                                       // established (see CONTACT_TOLERANCE_FACTOR's note).
+const exactSampleQuat = new THREE.Quaternion();
+const exactMatrixScratch = new THREE.Matrix4();
+const exactPlaneScratch = new THREE.Plane();
+
 function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc, flightStyle, groundY, presnapScale }) {
   if (!useArc) return;
   const sampleWorldPos = new THREE.Vector3();
@@ -4093,6 +4192,116 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       || segmentCrosses(e, mid, sB, obstacle, depth - 1);
   }
 
+  // --- Exact verification, as a closure so it can reuse the proxy machinery above --------
+  //
+  // Ten discrete poses, confirmed with real geometry, is not the same claim as "no real
+  // contact along the whole path" — a piece can graze an obstacle for a moment that falls
+  // between two of them, exactly the gap segmentCrosses above exists to close for the proxy
+  // pass. Found by cross-referencing __debugAudit against this: a fallback piece (already
+  // proven motionless — hidden, then jumped straight to its rest pose, never interpolated)
+  // still showed up in the audit's own numbers, meaning something ELSE — a still-flying,
+  // proxy-and-exact-"clean" piece — swept through it in a window this pass never sampled.
+  //
+  // So the SAME envelope-then-bisect coverage the proxy pass already relies on is reused here
+  // verbatim for deciding WHERE to look — segmentEnvelopeReaches costs one box test and is
+  // already tuned — and only the CONFIRMATION at a candidate midpoint is upgraded from a
+  // proxy box test to a real triangle test.
+  function poseExactAt(e, eased) {
+    evaluatePath(e.part.position, e, arcProgressToParam(e, eased), false);
+    if (flightStyle === 'float' && eased < 1) {
+      e.part.position.addScaledVector(e.localUp, flightBobOffset(e, eased, flightStyle, arcHeightBase));
+    }
+    exactSampleQuat.copy(e.fromQuat).slerp(e.toQuat, rotationProgress(eased));
+    e.part.quaternion.copy(exactSampleQuat);
+    e.part.updateMatrixWorld(true);
+  }
+
+  function exactSegmentCrosses(e, sA, sB, bvhA, bvhC, depth) {
+    if (depth <= 0) return false;
+    const mid = (sA + sB) / 2;
+    poseExactAt(e, mid);
+    const hit = auditTrianglePenetration(bvhA, bvhC, exactMatrixScratch, exactPlaneScratch);
+    if (hit.pairs > 0 && hit.depth > EXACT_VERIFY_TOL_LDU) return true;
+    return exactSegmentCrosses(e, sA, mid, bvhA, bvhC, depth - 1)
+      || exactSegmentCrosses(e, mid, sB, bvhA, bvhC, depth - 1);
+  }
+
+  // Does the candidate path currently applied to `e` (ctrl1/ctrl2/arc table already built by
+  // the caller) hold up under real geometry against its nearby obstacles? Temporarily poses
+  // both the moving part and whichever obstacles it is checked against, restoring every pose
+  // it touches before returning — this runs mid-prepare, before parts are reset to their
+  // scatter pose, so nothing here may leave a part somewhere the rest of prepare does not
+  // expect.
+  function exactVerifyCandidate(e, obstacles) {
+    if (!MeshBVHClass) return true; // not loaded this run — behave exactly as before this existed
+    const meshesA = collectExactMeshes(e.part);
+    if (!meshesA.length) return true; // nothing to test against (e.g. a pure decal wrapper)
+    const bvhA = meshesA.map((mesh) => ({ mesh, bvh: getExactBVH(mesh) }));
+    const duration = perPartDuration * (e.durationScale || 1);
+
+    const savedPoses = new Map();
+    const savedSelf = { pos: e.part.position.clone(), quat: e.part.quaternion.clone() };
+    const posePart = (part, pos, quat) => {
+      if (!savedPoses.has(part)) savedPoses.set(part, { pos: part.position.clone(), quat: part.quaternion.clone() });
+      part.position.copy(pos);
+      part.quaternion.copy(quat);
+      part.updateMatrixWorld(true);
+    };
+
+    let clean = true;
+    try {
+      outer:
+      for (let s = 0; s < EXACT_VERIFY_SAMPLE_COUNT && clean; s++) {
+        const eased = s / (EXACT_VERIFY_SAMPLE_COUNT - 1);
+        poseExactAt(e, eased);
+        const t = flightTimeForProgress(e, eased, easeFn);
+        const absTime = e.delay + t * duration;
+
+        for (const c of obstacles) {
+          if (isLegalRestPair(e, c)) continue;
+          const stillPiled = c.delay > absTime;
+          if (stillPiled && eased < PILE_CLEARANCE_IGNORE_UNTIL) continue;
+          const usable = stillPiled ? c.scatterBoxUsable : (absTime >= c.landTimeAbs && c.restBoxUsable);
+          if (!usable) continue;
+          if (eased >= SEATING_EXEMPT_FROM && e.mateEntries && e.mateEntries.has(c)) continue;
+          const meshesC = collectExactMeshes(c.part);
+          if (!meshesC.length) continue;
+          const bvhC = meshesC.map((mesh) => ({ mesh, bvh: getExactBVH(mesh) }));
+          const obstacleBox = stillPiled ? c.scatterWorldBox : c.restWorldBox;
+
+          if (stillPiled) posePart(c.part, c.fromPos, c.fromQuat);
+          else posePart(c.part, c.toPos, c.toQuat);
+
+          const depth = auditTrianglePenetration(bvhA, bvhC, exactMatrixScratch, exactPlaneScratch);
+          if (depth.pairs > 0 && depth.depth > EXACT_VERIFY_TOL_LDU) { clean = false; break outer; }
+
+          // Gap coverage between this sample and the last, confirmed with real geometry — see
+          // the note above this function for why the ten discrete points alone are not enough.
+          if (s > 0) {
+            const prevEased = (s - 1) / (EXACT_VERIFY_SAMPLE_COUNT - 1);
+            if (segmentEnvelopeReaches(e, prevEased, eased, obstacleBox)
+              && exactSegmentCrosses(e, prevEased, eased, bvhA, bvhC, SWEEP_REFINE_DEPTH)) {
+              clean = false; break outer;
+            }
+            // exactSegmentCrosses left the moving part posed at whatever midpoint it last
+            // tried; the next obstacle in this same discrete sample needs it back at `eased`.
+            poseExactAt(e, eased);
+          }
+        }
+      }
+    } finally {
+      savedPoses.forEach((saved, part) => {
+        part.position.copy(saved.pos);
+        part.quaternion.copy(saved.quat);
+        part.updateMatrixWorld(true);
+      });
+      e.part.position.copy(savedSelf.pos);
+      e.part.quaternion.copy(savedSelf.quat);
+      e.part.updateMatrixWorld(true);
+    }
+    return clean;
+  }
+
   // Raising the lift is the strongest lever but it moves only the FIRST control point, so
   // it cannot do much about a collision right at touchdown. Those need the SECOND control
   // point changed instead — a different approach side, or a shorter final slide. Candidates
@@ -4168,6 +4377,13 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       buildArcLengthTable(e, presnapScale);
     };
 
+    // Exact verification is skipped under the "spin" flight style: it poses the part with
+    // only the base slerp, and spin multiplies in an extra tumble at runtime this does not
+    // replicate. A pass that cannot see the real pose cannot answer for it — better to fall
+    // back to proxy-only behaviour (unchanged from before this existed) than hand out a
+    // verdict about a pose nobody will actually show.
+    const canVerifyExact = exactVerifyEnabled && flightStyle !== 'spin';
+
     let best = null;
     e.firstCandidateCost = Infinity;
     for (const cfg of candidates) {
@@ -4177,16 +4393,50 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       const cost = pathCost(e, best === null ? undefined : best.cost).hits;
       if (e.firstCandidateCost === Infinity) e.firstCandidateCost = cost;
       if (cost === 0) {
-        e.conflict = null;
-        prevLift = cfg.lift;
-        if (cfg.detour) lastDetourCount++;
-        return;   // clear — keep it
+        // The proxy calls this clean. Necessary, not sufficient — on the models this was
+        // measured against, more than half of the pieces still genuinely clipping (9 of 16 on
+        // Iron Man, 3 of 8 on the dump truck, both on their `random` layout) were ones the
+        // proxy had already called clean.
+        const exactClean = !canVerifyExact || exactVerifyCandidate(e, e.nearby);
+        if (exactClean) {
+          e.conflict = null;
+          e.instantFallback = false;
+          prevLift = cfg.lift;
+          if (cfg.detour) lastDetourCount++;
+          return;   // clear — keep it
+        }
+        // Proxy-blind: scored clean, was not. Still a legitimate candidate for the best-effort
+        // fallback below — its proxy cost really is 0 — it just cannot be ACCEPTED outright.
       }
       if (best === null || cost < best.cost) best = { cfg, cost };
     }
     apply(best.cfg);
     prevLift = best.cfg.lift;
     if (best.cfg.detour) lastDetourCount++;
+
+    // The proxy never called anything definitively clean across the whole ladder. One more
+    // check before giving up: the proxy is not only ever wrong by being blind (see above) —
+    // a chunky bounding shape can also report a touch that the real, thinner geometry never
+    // makes, so the best-SCORING candidate by proxy cost may still be genuinely clean. This is
+    // what lets a piece the proxy search itself gave up on still fly, when reality is kinder
+    // to it than the proxy was.
+    const finalClean = canVerifyExact && exactVerifyCandidate(e, e.nearby);
+    if (finalClean) {
+      e.conflict = null;
+      e.instantFallback = false;
+      return;
+    }
+
+    // Nothing survives real geometry, in either direction, and verification actually ran
+    // (the library was loaded and this flight style supports it). Forcing a flight through
+    // the best-scoring candidate anyway would be a guess dressed up as a decision — the
+    // search already knows every route it tried still makes contact. Reveal the piece in
+    // place instead, the same zero-penetration mechanism Instant Snap already uses, rather
+    // than animate a piece the search itself could not clear.
+    //
+    // Without verification (spin style, or the library still loading), behaviour is
+    // unchanged from before this existed: the least-bad candidate is kept and flown anyway.
+    e.instantFallback = canVerifyExact;
 
     // Nothing was clear. Keep the least-bad route, as before, but record what beat it —
     // and only when what remains is substantial.
@@ -4406,6 +4656,11 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       // Instant snap pops the scale briefly on appearance; this is what it returns to.
       restScale: part.scale.clone(),
+      // Set true only when the exact-geometry search below exhausts every candidate without
+      // finding one truly free of real contact. Such a piece is revealed in place instead of
+      // flown — see the note above exactVerifyCandidate for why forcing a flight through it
+      // would only ever be a guess.
+      instantFallback: false,
       delay: 0,
       landed: false,
       durationScale,
@@ -4647,9 +4902,11 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
     e.part.quaternion.copy(e.fromQuat);
-    // Visibility and scale are only ever touched by instant snap, but they are reset for every
-    // style: switching away from it must not leave parts hidden or mid-pop.
-    e.part.visible = !instantSnap;
+    // Visibility and scale are touched by instant snap AND by any individual piece the
+    // exact-geometry search fell back on (see exactVerifyCandidate) — both are reset for
+    // every style: switching away from instant snap, or re-preparing after a fix that
+    // resolves a fallback, must not leave a part hidden or mid-pop.
+    e.part.visible = !(instantSnap || e.instantFallback);
     e.part.scale.copy(e.restScale);
   });
 
@@ -4774,7 +5031,7 @@ function stopAssembly() {
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
     e.part.quaternion.copy(e.fromQuat);
-    e.part.visible = !hideForInstant;
+    e.part.visible = !(hideForInstant || e.instantFallback);
     e.part.scale.copy(e.restScale);
     e.landed = false;
   });
@@ -5350,7 +5607,15 @@ function commitPendingImport() {
     part.userData.restQuaternion = part.quaternion.clone();
   });
   renderer.shadowMap.needsUpdate = true;
-  prepareAssembly(group);
+  // reframeCamera left off (every other prepareAssembly call site already does this): frameModel
+  // just framed tightly on the ASSEMBLED model, which is also the box updateWatermark sized and
+  // placed the watermark against. Letting this reframe to the wider scattered+assembled box —
+  // whose width relative to the assembled model varies a lot from one model to the next,
+  // depending on how spread out that model's scatter layout happens to be — pulled the camera
+  // back by a different, unpredictable amount on every import, so a watermark set up to look
+  // right on one model would look small and distant on the next, with no change on the
+  // watermark's own end to explain it.
+  prepareAssembly(group, null, { reframeCamera: false });
   // Landing on a heap of parts is the right default — the point of the app is watching it go
   // together — but it is not what you want when you only came to look at the model, drive it,
   // photograph it or record it. prepareAssembly still runs either way, so nothing is skipped;
@@ -5383,6 +5648,24 @@ function commitPendingImport() {
       return load;
     })
     .catch(() => null);
+
+  // Same reasoning, for exact collision verification (see ensureMeshBVHLoaded): the library
+  // load is kicked off once at module load, so this almost always resolves before anyone
+  // presses play, but a model imported in the first instant after the page loads could still
+  // prepare before it lands. Re-prepare once it does, so the pieces the proxy-only pass had
+  // to guess about upgrade to a verified route (or a guaranteed-clean fallback reveal) in
+  // place, exactly the same idempotent path the connector warm-up above already uses. Gated
+  // on the flag itself — with it off there is nothing to upgrade to, and this would otherwise
+  // cost every model load a second full prepare for no effect.
+  if (exactVerifyEnabled) {
+    ensureMeshBVHLoaded().then(() => {
+      if (model !== group || assemblyPhase === 'playing') return;
+      const wasAssembled = startAssembled && assemblyPhase === 'done';
+      prepareAssembly(group, currentAssemblyScope, { reframeCamera: false });
+      if (wasAssembled) settleAssembled();
+    }).catch(() => {});
+  }
+
   if (text) persistLastModel(text, fileLabel, recordingBaseName);
 }
 
@@ -6029,7 +6312,24 @@ function applyAspectPreset(key) {
     camera.aspect = w / h;
   }
   camera.updateProjectionMatrix();
-  if (model) frameModel(model);
+  if (model) {
+    if (assembledModelBox) {
+      // Re-fit the camera only — NOT frameModel, which re-centres the whole model group on
+      // whatever box it is CURRENTLY in. Once the model has been scattered that box is the
+      // (often asymmetric) ring of parts, so calling frameModel again silently drags the
+      // group to wherever centers ITS box, drifting it away from where assembledModelBox
+      // was originally measured; the next call would then anchor the camera on a box that
+      // no longer matches the model's actual position. An aspect-ratio change has no reason
+      // to move the model at all, only the camera. And framed on the ring, the finished
+      // figure renders as a thumbnail in the middle of a wide shot of loose bricks —
+      // applyShowcaseSettings hit exactly this and settled on framing to the ASSEMBLED
+      // model's own box instead, which is what this reuses, so the subject stays centred
+      // and readably sized at every aspect ratio.
+      frameCameraToBoxAroundAnchor(assembledModelBox, assembledModelBox.getCenter(new THREE.Vector3()));
+    } else {
+      frameModel(model);
+    }
+  }
   layoutCanvasFrame();
 }
 
@@ -6607,11 +6907,36 @@ backgroundColorPickerEl.addEventListener('input', () => {
   groundMat.color.set(hex);
 });
 backgroundPatternEl.addEventListener('change', updateBackgroundPattern);
+// Highlights whichever preset swatch (if any) matches the two color pickers exactly, so
+// picking a preset and then nudging a picker by hand is visibly "off preset" again rather
+// than leaving a stale ring around a swatch that no longer matches.
+function syncGradientPresetActive() {
+  const center = gradientColorCenterEl.value;
+  const edge = gradientColorEdgeEl.value;
+  gradientPresetRowEl.querySelectorAll('.gradientPresetBtn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.center === center && btn.dataset.edge === edge);
+  });
+}
+gradientPresetRowEl.querySelectorAll('.gradientPresetBtn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    gradientColorCenterEl.value = btn.dataset.center;
+    gradientColorEdgeEl.value = btn.dataset.edge;
+    syncGradientPresetActive();
+    if (backgroundPatternEl.value !== 'gradient') {
+      backgroundPatternEl.value = 'gradient';
+      updateBackgroundPattern();
+    } else {
+      applyGradientBackground();
+    }
+  });
+});
 [gradientColorCenterEl, gradientColorEdgeEl].forEach((el) => {
   el.addEventListener('input', () => {
+    syncGradientPresetActive();
     if (backgroundPatternEl.value === 'gradient') updateBackgroundPattern();
   });
 });
+syncGradientPresetActive();
 updateBackgroundPattern();
 
 pieceSpeedEl.addEventListener('input', () => {
@@ -6914,6 +7239,7 @@ async function runAuditMode(params) {
     if (params.get('shaftsOnly')) repairShaftsOnly = params.get('shaftsOnly') === '1';
     if (params.get('detour')) detourEnabled = params.get('detour') === '1';
     if (params.get('continuity')) continuityEnabled = params.get('continuity') === '1';
+    if (params.get('exactVerify')) exactVerifyEnabled = params.get('exactVerify') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
       if (CONNECTION_AXIS_MODES.indexOf(axisMode) === -1) throw new Error(`unknown axisMode "${axisMode}"`);
@@ -6961,6 +7287,17 @@ async function runAuditMode(params) {
     // land measures the box-only ordering no matter which graph mode was asked for.
     if (connectorWarmPromise) await connectorWarmPromise;
     if (!explodeParts.length) throw new Error('model lost during connector warm-up');
+    // Same reasoning for exact verification: the library load races the first prepare, so an
+    // audit that does not wait for it would measure proxy-only behaviour regardless of
+    // exactVerify=1 being requested. Re-prepare once more explicitly, since the library may
+    // have finished loading only just now, after the connector re-prepare above already ran.
+    if (exactVerifyEnabled) {
+      await ensureMeshBVHLoaded();
+      if (model && assemblyPhase !== 'playing') {
+        prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+      }
+      if (!explodeParts.length) throw new Error('model lost during exact-verify warm-up');
+    }
     // Escape hatch for debugging the harness itself: stop after the model is prepared so
     // __debugAudit can be driven by hand, one phase at a time.
     if (params.get('prepareOnly')) { document.title = 'AUDIT-PREPARED'; return; }
@@ -7360,6 +7697,20 @@ window.__debugConflicts = function () {
   };
 };
 
+// Every piece the exact-geometry search could not clear by any route and revealed in place
+// instead (see exactVerifyCandidate), plus whether the search even had the library loaded to
+// check with. meshBVHLoaded false on a model that still shows conflicts above means those
+// numbers are the OLD proxy-only ones — verification has not actually run yet.
+window.__debugExactVerify = function () {
+  const fallback = explodeParts.filter((e) => e.instantFallback);
+  return {
+    meshBVHLoaded: !!MeshBVHClass,
+    total: explodeParts.length,
+    fallbackCount: fallback.length,
+    fallbackParts: fallback.map((e) => e.part.name || e.part.uuid),
+  };
+};
+
 window.__debugPathFidelity = function (samples = 24) {
   if (!explodeParts.length) return { error: 'no prepared assembly' };
   const easeFn = EASING_FNS[(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).easing || 'smoothstep'] || easeAssembly;
@@ -7372,6 +7723,13 @@ window.__debugPathFidelity = function (samples = 24) {
   // In delay order, so posing walks forward in time the way playback does.
   [...explodeParts].sort((a, b) => a.delay - b.delay).forEach((e) => {
     if (!e.ctrl1World) return;
+    // A piece the exact-geometry search revealed in place (see exactVerifyCandidate) does
+    // not follow this curve at runtime at all — it is hidden, then jumps straight to toPos,
+    // exactly like Instant Snap's own per-style appearance. Comparing its rendered pose
+    // against the curve it was never going to fly is the same category of error this file
+    // already fixed once for the style-level flag: not a fidelity bug, a question that does
+    // not apply to this entry.
+    if (e.instantFallback) return;
     const index = explodeParts.indexOf(e);
     const duration = perPartDuration * (e.durationScale || 1);
     for (let k = 1; k < samples - 1; k++) {
@@ -7803,7 +8161,7 @@ window.__debugAudit = async function (opts = {}) {
   // reorder because nothing else references it. With the index supplied, the same part
   // builds in 6ms.
   const bvhOf = entries.map((e) => auditCollectMeshes(e.part).map((mesh) => {
-    if (!mesh.geometry.__auditBVH) {
+    if (!mesh.geometry.__collisionBVH) {
       let source = mesh.geometry;
       if (!source.index) {
         const pos = source.getAttribute('position');
@@ -7815,9 +8173,9 @@ window.__debugAudit = async function (opts = {}) {
         wrapper.setIndex(new THREE.BufferAttribute(idx, 1));
         source = wrapper;
       }
-      mesh.geometry.__auditBVH = new MeshBVH(source);
+      mesh.geometry.__collisionBVH = new MeshBVH(source);
     }
-    return { mesh, bvh: mesh.geometry.__auditBVH };
+    return { mesh, bvh: mesh.geometry.__collisionBVH };
   }));
   phase('bvh');
 
@@ -8135,6 +8493,10 @@ window.__debugAudit = async function (opts = {}) {
     intersectingTrianglePairs: perPart.reduce((a, p) => a + p.trianglePairs, 0),
     detachedGeometric,
     detachedNames,
+    // How many pieces the exact-geometry search revealed in place rather than flew, because
+    // no candidate route survived real-triangle verification. See exactVerifyCandidate.
+    exactVerifyLoaded: !!MeshBVHClass,
+    instantFallbackCount: entries.filter((e) => e.instantFallback).length,
     // How far the direction of travel swings over the final 12% of DISTANCE. The generous
     // stand-off is justified above by the claim that this run-in is nearly straight along
     // the connection axis; this is the first number that checks it, and on the baseline it
@@ -8227,7 +8589,7 @@ function stepSimulation(dt, isRecordingStep) {
       // Instant snap: absent, then present and finished. No interpolation of any kind, so the
       // position and orientation are exactly the assembled ones from the first frame the part
       // is visible — nothing to overlap, nothing to pass through, nothing to reorient.
-      if (instantSnap) {
+      if (instantSnap || e.instantFallback) {
         if (t <= 0) { e.part.visible = false; return; }
         e.part.visible = true;
         if (!e.landed) {
