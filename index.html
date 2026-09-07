@@ -188,6 +188,9 @@
     .previewConfirmBar .btn-cancel { background: #e8edf2; color: #1c2430; }
     .previewConfirmBar .btn-cancel:hover { background: #dbe1e7; }
   </style>
+  <!-- Gaya tombol balok plastik, dipakai bersama dengan editor.html. Dimuat SETELAH
+       <style> di atas supaya aturannya menang tanpa perlu !important. -->
+  <link rel="stylesheet" href="./ui-bricks.css" />
 </head>
 <body>
   <div id="viewer"><div id="canvasFrame"></div></div>
@@ -215,6 +218,9 @@
         <!-- Which model is loaded, right under the title so it is visible from any tab
              rather than only while the import bar is up. -->
         <div id="loadedModelName" class="hint" title="">Belum ada model dimuat</div>
+        <!-- Editor MPD berdiri sebagai halaman sendiri (editor.html) supaya kamera dan
+             kontrolnya bisa ditala untuk mengedit tanpa mengubah apa pun di alur rakit/rekam. -->
+        <a id="editorLink" class="hint" href="./editor.html" title="Buka editor MPD (ganti warna, geser, gabung model)">Editor MPD &rarr;</a>
       </div>
       <input id="panelTransparency" type="range" min="0.1" max="0.95" step="0.05" value="0.72" title="Transparansi panel" />
       <button id="collapseToggle" title="Ciutkan panel">&minus;</button>
@@ -279,6 +285,8 @@
             <option value="instant">Instant Snap (muncul di tempat)</option>
           </select>
         </div>
+        <label class="row" id="instantSnapFlipRow" style="display:none;">Efek putar sebelum terpasang <input id="instantSnapFlip" type="checkbox" /></label>
+        <div class="hint" id="instantSnapFlipHint" style="display:none;">Part muncul dalam keadaan terbalik 180&deg; lalu berputar cepat ke posisi akhirnya, dibarengi efek "klik" yang sudah ada &mdash; bukan sekadar muncul diam di tempat.</div>
         <div class="field-row">
           <span>Susunan awal</span>
           <select id="scatterLayout" style="width:auto;">
@@ -297,7 +305,7 @@
             <option value="right">Kanan dulu</option>
           </select>
         </div>
-        <div class="hint">Bagian bawah tetap dipasang lebih dulu apa pun pilihannya &mdash; ini hanya menentukan sisi mana yang dikerjakan lebih awal saat ada beberapa bagian setara. Model juga tidak lagi melompat antar sisi yang jauh: part berikutnya selalu diprioritaskan yang terdekat dari part yang baru saja terpasang.</div>
+        <div class="hint">Bagian bawah tetap dipasang lebih dulu apa pun pilihannya. Part berikutnya juga selalu diprioritaskan yang terdekat dari part yang baru saja terpasang, supaya model tidak melompat antar sisi yang jauh &mdash; karena itu, pengaruh "Arah rakit" biasanya hanya terlihat jelas pada part PERTAMA yang dipasang dan saat rakitan mulai membangun bagian baru yang masih terpisah dari yang sudah ada, bukan pada keseluruhan urutan.</div>
         <div class="field-row">
           <span>Gaya terbang</span>
           <select id="flightStyle" style="width:auto;">
@@ -471,14 +479,14 @@
         <div class="hint">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
         <div id="gradientColorsRow" style="display:none;">
           <div class="gradientPresetRow" id="gradientPresetRow">
-            <button type="button" class="gradientPresetBtn" data-center="#d8b9f6" data-edge="#1f0f38" title="Ungu Senja" style="background: radial-gradient(circle at 35% 30%, #d8b9f6 0%, #1f0f38 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#ffdca8" data-edge="#7a2340" title="Jingga Senja" style="background: radial-gradient(circle at 35% 30%, #ffdca8 0%, #7a2340 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#bfe3ff" data-edge="#0d2b4e" title="Biru Laut" style="background: radial-gradient(circle at 35% 30%, #bfe3ff 0%, #0d2b4e 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#c9f5df" data-edge="#0d3d2e" title="Hijau Mint" style="background: radial-gradient(circle at 35% 30%, #c9f5df 0%, #0d3d2e 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#e7e7ea" data-edge="#2b2b31" title="Abu Elegan" style="background: radial-gradient(circle at 35% 30%, #e7e7ea 0%, #2b2b31 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#f8f0ff" data-edge="#8a5cf0" title="Ungu Cerah" style="background: radial-gradient(circle at 35% 30%, #f8f0ff 0%, #8a5cf0 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#fff6e0" data-edge="#ff9548" title="Jingga Cerah" style="background: radial-gradient(circle at 35% 30%, #fff6e0 0%, #ff9548 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#eaf8ff" data-edge="#3fa3f0" title="Biru Langit" style="background: radial-gradient(circle at 35% 30%, #eaf8ff 0%, #3fa3f0 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#eafff4" data-edge="#3ecf94" title="Hijau Segar" style="background: radial-gradient(circle at 35% 30%, #eafff4 0%, #3ecf94 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#fff0f7" data-edge="#f0629f" title="Merah Muda" style="background: radial-gradient(circle at 35% 30%, #fff0f7 0%, #f0629f 100%);"></button>
           </div>
-          <label class="row">Warna tengah (terang) <input id="gradientColorCenter" type="color" value="#d8b9f6" /></label>
-          <label class="row">Warna pinggir (gelap) <input id="gradientColorEdge" type="color" value="#1f0f38" /></label>
+          <label class="row">Warna tengah (terang) <input id="gradientColorCenter" type="color" value="#f8f0ff" /></label>
+          <label class="row">Warna pinggir (gelap) <input id="gradientColorEdge" type="color" value="#8a5cf0" /></label>
         </div>
           </div>
         </details>

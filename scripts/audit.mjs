@@ -122,6 +122,7 @@ async function main() {
   // Build style, e.g. instant — which has no flight at all, so it measures a different thing.
   const style = arg('style', null);
   const continuity = arg('continuity', null);
+  const continuityEpsFactor = arg('continuityEpsFactor', null);
   const direction = arg('direction', null);
   const exactVerify = arg('exactVerify', null);
 
@@ -157,6 +158,7 @@ async function main() {
         + `${detour !== null ? `&detour=${detour}` : ''}`
         + `${style ? `&style=${style}` : ''}`
         + `${continuity !== null ? `&continuity=${continuity}` : ''}`
+        + `${continuityEpsFactor !== null ? `&continuityEpsFactor=${continuityEpsFactor}` : ''}`
         + `${direction ? `&direction=${direction}` : ''}`
         + `${exactVerify !== null ? `&exactVerify=${exactVerify}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);

@@ -343,6 +343,9 @@ const followSmoothnessEl = document.getElementById('followSmoothness');
 const revealEnabledEl = document.getElementById('revealEnabled');
 const showcaseBtn = document.getElementById('showcasePreset');
 const buildStyleEl = document.getElementById('buildStyle');
+const instantSnapFlipEl = document.getElementById('instantSnapFlip');
+const instantSnapFlipRowEl = document.getElementById('instantSnapFlipRow');
+const instantSnapFlipHintEl = document.getElementById('instantSnapFlipHint');
 const pieceSpeedEl = document.getElementById('pieceSpeed');
 const autoTargetDurationEl = document.getElementById('autoTargetDuration');
 const targetDurationSecondsEl = document.getElementById('targetDurationSeconds');
@@ -2383,14 +2386,35 @@ function verifyContactGraph(parts, contacts, supports) {
 // that is actually clear at the moment the piece flies rather than inferring one from a
 // global inside/outside ranking.
 // How much closer one candidate has to be to the last-placed piece than another before that
-// difference decides it, rather than falling through to sweep direction. Comfortably below
-// any real spacing between distinct parts, so it only suppresses noise from float error.
-const CONTINUITY_EPS = 0.25;
+// difference decides it, rather than falling through to sweep direction. A fixed 0.25 LDU
+// floor only ever suppresses float-error noise — two DIFFERENT candidates being that close in
+// distance-to-last-placed essentially only happens by exact geometric coincidence, so in
+// practice continuity decides almost every tie itself, and "Arah rakit" (the direction
+// dropdown) is left to matter only for the very first piece placed and the first piece of a
+// fresh, disconnected region — see the two comments below this.
+//
+// Scaling this to a typical part's own size instead (so two candidates a fraction of a
+// brick-width apart genuinely tie, and fall through to the user's chosen direction) was tried
+// and measured at 0.5x and 1.5x medianDim: both cost +19-22% more build-through events overall,
+// nearly all of it already present at 0.5x — scrambler and the dump truck (both Technic, many
+// axle/pin joins) alone go +59-84%. What that showed is that most of what look like "near
+// ties" in distance-to-last-placed on those models are NOT float noise — they are two
+// structurally different candidates that really are similarly far away, and continuity was
+// choosing between them for a real reason, not an incidental one. Left at 0 (the exact
+// pre-existing tolerance below) rather than shipped at either measured value — see the hint
+// under "Arah rakit" in index.html for how that control's actual scope is described to the
+// user instead. Still wired to ?continuityEpsFactor= for anyone who wants to experiment
+// against the audit harness.
+let CONTINUITY_EPS_FACTOR = 0; // x medianDim
+const CONTINUITY_EPS_FLOOR = 0.25;
 // Debug/audit-only A/B switch — off reproduces the pre-continuity comparator exactly, for
 // isolating this change's effect from everything else the ordering does.
 let continuityEnabled = true;
 
-function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1, insertFirst = null, sweepAxis = 'z', sweepSign = 1 }) {
+function buildTierComparator(parts, {
+  preferBuildStep, heightTolerance = 1, insertFirst = null, sweepAxis = 'z', sweepSign = 1,
+  continuityEps = CONTINUITY_EPS_FLOOR,
+}) {
   const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
   const indexByPart = new Map(parts.map((p, i) => [p, i]));
   // Where the piece placed just before this pick landed. Read live inside compare() rather
@@ -2472,7 +2496,7 @@ function buildTierComparator(parts, { preferBuildStep, heightTolerance = 1, inse
     if (continuityEnabled && lastPos) {
       const da = pa.distanceTo(lastPos);
       const db = pb.distanceTo(lastPos);
-      if (Math.abs(da - db) > CONTINUITY_EPS) return da - db;
+      if (Math.abs(da - db) > continuityEps) return da - db;
     }
     // Sweep direction/axis, otherwise fixed at "back-to-front (Z), then left-to-right (X)".
     // Continuity governs the moment-to-moment path once the build is under way; this is what
@@ -4766,6 +4790,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     heightTolerance: Math.max(medianDim * 0.15, 1),
     sweepAxis: chosenDirection.axis,
     sweepSign: chosenDirection.sign,
+    continuityEps: Math.max(medianDim * CONTINUITY_EPS_FACTOR, CONTINUITY_EPS_FLOOR),
   });
   // The accessibility view of the model: what is built so far, which ways each piece may come
   // in, and how far it has to travel to get there.
@@ -4948,6 +4973,9 @@ function refreshFollowParams() {
     }
   });
   followCenterWorld.divideScalar(explodeParts.length);
+  // Waypoints need followCenterWorld (their view direction is defined relative to it) already
+  // settled, so this has to come after the loop above, not before it.
+  buildCameraWaypoints();
   // 25th-percentile, not the true smallest — a single tiny outlier part (a 1x1 clip,
   // say) shouldn't drag the whole follow-cam's distance/near-plane calibration down
   // with it. Deliberately NOT the median: for a model mixing small clips/plates with
@@ -5270,24 +5298,20 @@ function flushRecordingAudioQueue() {
   });
 }
 
-function getActiveAssemblyPart(elapsed) {
-  let active = null;
-  explodeParts.forEach((e) => {
-    if (e.delay <= elapsed && (!active || e.delay > active.delay)) {
-      active = e;
-    }
-  });
-  return active ? active.part : null;
-}
-
 // Three attempts to make the follow camera read better under Instant Snap, all measured, none
 // kept — recorded because the numbers say something useful about where the problem is not.
 //
 // Aiming at the CENTROID OF RECENT PIECES rather than the latest one, on the reasoning that a
 // camera cannot be in five places a second: slightly worse on every measure (aim speed 5.7 ->
 // 6.7, camera speed 20 -> 24).
-// LEADING the schedule, since the whole timeline is known in advance and a damped camera that
-// starts moving on arrival is late by construction: no effect worth having, 48.4 -> 48.3 LDU.
+// LEADING the schedule by one part, since the whole timeline is known in advance and a damped
+// camera that starts moving on arrival is late by construction: no effect worth having, 48.4 ->
+// 48.3 LDU. What this measurement actually pinned down is that leading by one part only ever
+// buys one part's worth of extra time (0.6s by default) — nowhere near enough for the
+// turn-rate/pan-speed caps below to cover a large jump regardless of when the camera set off.
+// The real fix needed the WHOLE gap until the next piece to work with, not one part's head
+// start — see buildCameraWaypoints/buildWaypointSchedule, which plans the move across however
+// much time is actually available rather than reacting to whichever part started most recently.
 // FULL follow instead of soft, since soft deliberately tracks only 42% of the way to the part:
 // closer, 48.4 -> 43.2 LDU, and it triples the jerk, 16 -> 47.
 //
@@ -6993,6 +7017,7 @@ buildStyleEl.addEventListener('change', () => {
     cameraFollowEl.dispatchEvent(new Event('change', { bubbles: true }));
   }
   syncScatterLayoutAvailability();
+  syncInstantSnapFlipAvailability();
   if (model) {
     // Only resume if it was already running. Picking from a dropdown should not start an
     // animation on its own — no other control in this tab does, and being thrown into
@@ -7046,6 +7071,14 @@ function syncScatterLayoutAvailability() {
   scatterLayoutEl.title = overridden
     ? `Gaya "${styleLabel}" memakai susunannya sendiri, jadi pilihan ini tidak berlaku.`
     : '';
+}
+
+// Only Instant Snap reads this checkbox at all (see stepSimulation) — hidden the rest of the
+// time so it does not sit there looking like it applies to Cinematic Build or Step by Step.
+function syncInstantSnapFlipAvailability() {
+  const isInstant = !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).instantSnap;
+  instantSnapFlipRowEl.style.display = isInstant ? '' : 'none';
+  instantSnapFlipHintEl.style.display = isInstant ? '' : 'none';
 }
 
 recordAspectEl.addEventListener('change', () => applyAspectPreset(recordAspectEl.value));
@@ -7201,6 +7234,7 @@ loadSettings();
 // follow checkbox, so presets keep suggesting a value until a real click.
 cameraFollowTouchedByUser = false;
 syncScatterLayoutAvailability();
+syncInstantSnapFlipAvailability();
 getPersistableControls().forEach((el) => {
   el.addEventListener('input', saveSettings);
   el.addEventListener('change', saveSettings);
@@ -7239,6 +7273,11 @@ async function runAuditMode(params) {
     if (params.get('shaftsOnly')) repairShaftsOnly = params.get('shaftsOnly') === '1';
     if (params.get('detour')) detourEnabled = params.get('detour') === '1';
     if (params.get('continuity')) continuityEnabled = params.get('continuity') === '1';
+    if (params.get('continuityEpsFactor')) CONTINUITY_EPS_FACTOR = Number(params.get('continuityEpsFactor'));
+    if (params.get('camPosCluster')) CAMERA_POSITION_CLUSTER_FACTOR = Number(params.get('camPosCluster'));
+    if (params.get('camPosMaxHold')) CAMERA_POSITION_MAX_HOLD_SECONDS = Number(params.get('camPosMaxHold'));
+    if (params.get('camOrbitCluster')) CAMERA_ORBIT_CLUSTER_FACTOR = Number(params.get('camOrbitCluster'));
+    if (params.get('camOrbitMaxHold')) CAMERA_ORBIT_MAX_HOLD_SECONDS = Number(params.get('camOrbitMaxHold'));
     if (params.get('exactVerify')) exactVerifyEnabled = params.get('exactVerify') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
@@ -7336,6 +7375,8 @@ window.__debug = {
 
   get explodeState() { return explodeState; },
   get modelMaxDim() { return modelMaxDim; },
+  get scheduledViewDir() { return scheduledViewDir.clone(); },
+  get followViewDir() { return followViewDir.clone(); },
   get perPartDuration() { return perPartDuration; },
   get sequentialOverlap() { return sequentialOverlap; },
   get musicSourceNode() { return musicSourceNode; },
@@ -7366,6 +7407,7 @@ const followFocusTarget = new THREE.Vector3();
 const followStep = new THREE.Vector3();
 const followViewDir = new THREE.Vector3(1, 0.7, 1).normalize();
 const viewDirTarget = new THREE.Vector3();
+const scheduledViewDir = new THREE.Vector3();
 // Radians per second the follow camera may swing around the model, before the camera
 // responsiveness slider scales it. Slow enough that it reads as walking around the build
 // rather than cutting to a new angle: about a quarter turn every four seconds at 1.0.
@@ -7381,6 +7423,301 @@ const followSmoothed = new THREE.Vector3();
 let followSmoothedInit = false;
 let followNear = 0.1;
 let followCloseDistance = 50;
+
+// --- Camera schedule: WHERE the follow camera looks next is planned ahead of time, the same
+// way each part's own flight path is planned ahead of time, rather than decided live frame by
+// frame. The reactive version (aim at whichever part has already started moving) was tried
+// with a "look at the next part instead of the current one" tweak and barely changed anything
+// measured (48.4 -> 48.3 LDU average aim distance) — because the real limit was never WHEN the
+// camera started moving, it was the turn-rate/pan-speed cap it moved at relative to how little
+// real time a single part's flight (0.6s by default) gives it to get there. Leading the target
+// by one part bought at most one part's worth of extra time, which is not enough for a large
+// move regardless. This instead paces the move across the ENTIRE gap until the piece that needs
+// it, however long that turns out to be, and finishes it with room to spare rather than at the
+// last possible instant — closer to a camera operator who has rehearsed the shot than one
+// chasing the model live.
+//
+// Consecutive install points are grouped into "stops" first (*_CLUSTER_FACTOR): without this,
+// a long run of neighbouring bricks (laying down a row of plates, say) would make the schedule
+// treat every single one as a destination to travel to. A stop's own position is the centroid
+// of every part folded into it, so the camera settles somewhere that reads as "this area", not
+// literally on top of whichever brick happened to start the group.
+//
+// TWO separate schedules are built from the same part list, not one — position and orbit
+// direction turned out to want opposite answers to "how tightly should this cluster?". Tight
+// clustering (small radius, short max hold) makes the camera visibly track the SPECIFIC part
+// just placed, which is what "the camera follows the part" actually means; but it also means
+// the look-AT-direction recalculates for every part, and real build orders routinely zig-zag
+// between two sides of a model for a few parts at a time (four symmetric limbs built in
+// something other than strict left-right-left-right order, say) — each zig and zag is a real,
+// non-noise swing, not a bug, and chasing every one of them with the camera's ORBIT is what
+// read as nauseating back-and-forth. Measured swapping a 94-part model between the two extremes
+// (tight: 0.08x modelMaxDim / 1.2s vs. loose: 0.35x / 4.5s): total orbit swing over one build
+// dropped from 454 degrees to 396 by loosening, while loosening the POSITION side the same way
+// left the camera visibly sitting still through several consecutive part placements — the
+// specific complaint this whole schedule exists to fix. Splitting the two, position stays
+// tight so it still visibly moves to each new piece, orbit stays loose so it does not swing
+// with it.
+let CAMERA_POSITION_CLUSTER_FACTOR = 0.06; // x modelMaxDim
+let CAMERA_POSITION_MAX_HOLD_SECONDS = 1.0;
+// Found on a 57-part model where the first orbit stop ran from the very first part to 13 of
+// the build's 25 seconds before the camera so much as turned — a model with one large,
+// physically compact region (a wagon's whole chassis, wheels and all, built before anything
+// taller goes on top) folds a huge share of the build into one stop otherwise. An absolute
+// duration rather than a part count for both: it is a shot-pacing judgement (how long a static
+// shot, or a fixed side, can hold before it needs to breathe), which should not change just
+// because the piece-speed slider does.
+let CAMERA_ORBIT_CLUSTER_FACTOR = 0.35; // x modelMaxDim
+let CAMERA_ORBIT_MAX_HOLD_SECONDS = 4.5;
+// A move finishes at this fraction of the way through the time it has available, then holds —
+// so the camera is already framed and still for a beat before the next piece actually starts
+// arriving there, instead of sliding into place at the exact instant the piece appears.
+const CAMERA_WAYPOINT_SETTLE_FRACTION = 0.85;
+// Used only when a part never went through approach-axis computation (e.g. Rain, which drops
+// parts straight down without a search) and so has no e.approachWorld to read a real answer
+// from — biased toward "mostly vertical", matching what every stop looked like before this
+// existed.
+const CAMERA_WAYPOINT_DEFAULT_VERTICALNESS = 0.7;
+let cameraPositionWaypoints = [];
+let cameraOrbitWaypoints = [];
+let cameraPositionCursor = 0;
+let cameraOrbitCursor = 0;
+// Runtime counterpart to each waypoint's own build-time sweepProgress (see buildWaypointSchedule)
+// — that clamp guarantees every STOP's own direction is a valid ratchet step, but slerping
+// between two such stops does not itself guarantee the interpolated PATH between them stays
+// non-regressing too: a rotation arc between two "good" endpoints can still dip back through an
+// earlier side for a moment mid-transition. This tracks the same ratchet against whatever
+// evaluateOrbitSchedule actually hands back, every frame, so what the camera ends up using can
+// never regress even mid-transition, not only at the stops themselves.
+let orbitSweepProgressMax = -Infinity;
+const cameraWaypointDirScratch = new THREE.Vector3();
+
+// Builds one schedule (an array of stops with .time/.focus/.viewDir) at the given clustering
+// tightness. Called twice per prepare, once per schedule above — see the comment there for why
+// there are two instead of one.
+function buildWaypointSchedule(clusterFactor, maxHoldSeconds, sweepMonotonic) {
+  if (!explodeParts.length) return [];
+  const sorted = [...explodeParts].sort((a, b) => a.delay - b.delay);
+  const clusterRadius = Math.max(modelMaxDim * clusterFactor, 1e-3);
+  const waypoints = [];
+  let group = null;
+  sorted.forEach((e) => {
+    const focus = getRestWorldAABB(e.part).getCenter(new THREE.Vector3());
+    const fits = group
+      && focus.distanceTo(group.anchor) <= clusterRadius
+      && (e.delay - group.time) <= maxHoldSeconds;
+    // 0 = comes in level from the side, 1 = drops straight down from above — read from the
+    // same world-space approach axis the collision search already settled on for this part,
+    // not re-derived here.
+    const vertical = e.approachWorld ? Math.abs(e.approachWorld.y) : CAMERA_WAYPOINT_DEFAULT_VERTICALNESS;
+    if (fits) {
+      group.sum.add(focus);
+      group.count++;
+      group.verticalSum += vertical;
+    } else {
+      if (group) waypoints.push(group);
+      group = { time: e.delay, anchor: focus, sum: focus.clone(), count: 1, verticalSum: vertical };
+    }
+  });
+  if (group) waypoints.push(group);
+
+  // A view direction per stop, fixed once from that stop's OWN centroid — not recomputed every
+  // frame from a moving, interpolated position. Recomputing it live is what previously let the
+  // camera's orbit angle swing past its target and back: a build that happens to pass close to
+  // the assembly's own centre partway through makes "focus point minus centre" nearly zero
+  // right there, so its DIRECTION is dominated by noise for a moment, and a live recompute
+  // chased that noise before the next stop pulled it back. Deriving it once per stop from that
+  // stop's already-averaged centroid, and only ever interpolating BETWEEN two fixed,
+  // already-sane directions afterwards (evaluateWaypointSchedule), cannot reproduce that
+  // failure: there is no live vector for build geometry to make momentarily unstable.
+  //
+  // Azimuth (which SIDE the camera is on) and elevation (how far down it looks) are unstable
+  // for different reasons and are stabilised separately. A stop can sit almost directly above
+  // or below the centre — nowhere near the centre in 3D, tall parts sit well clear of it — and
+  // still have almost no HORIZONTAL offset, which is all azimuth is actually computed from
+  // (atan2 of the horizontal components): guarding only the full 3D distance missed exactly
+  // this, and a real build that spent a few stops going nearly straight up still swung wildly
+  // from side to side while doing it.
+  // Seeded from the camera's own current side (already normalised) rather than an arbitrary
+  // fixed axis, so a first stop that happens to be horizontally unstable inherits whichever
+  // side the camera actually starts on instead of snapping to some unrelated default.
+  const startHorizLen = Math.hypot(followViewDir.x, followViewDir.z);
+  let prevAzimuthX = startHorizLen > 1e-6 ? followViewDir.x / startHorizLen : 1;
+  let prevAzimuthZ = startHorizLen > 1e-6 ? followViewDir.z / startHorizLen : 0;
+  // "Arah rakit" turned out to only ever steer the physical build order at two moments (the
+  // very first piece, and the first piece of a fresh disconnected region — continuity governs
+  // everything else, see CONTINUITY_EPS_FACTOR above), so a build order that nominally sweeps
+  // front-to-back can still legitimately dip back toward the front for a few pieces at a time.
+  // The camera's ORBIT is not required to reproduce every one of those dips: it only has to
+  // show the correct spot (the position schedule still does that precisely), not swing its own
+  // vantage back past a side it has already swept through. So the sweep-axis component of the
+  // orbit direction is a ratchet — allowed to keep advancing in the chosen direction, never
+  // allowed to regress — while the perpendicular axis and elevation are untouched and still
+  // follow each stop's real position.
+  const sweepDirection = sweepMonotonic ? (BUILD_DIRECTIONS[buildDirectionEl.value] || BUILD_DIRECTIONS.auto) : null;
+  let sweepProgressMax = -Infinity;
+  waypoints.forEach((g) => {
+    g.focus = g.sum.divideScalar(g.count);
+    const verticalness = g.verticalSum / g.count;
+    cameraWaypointDirScratch.copy(g.focus).sub(followCenterWorld);
+    if (sweepDirection) {
+      const isX = sweepDirection.axis === 'x';
+      const sweepComp = isX ? cameraWaypointDirScratch.x : cameraWaypointDirScratch.z;
+      const progress = sweepDirection.sign * sweepComp;
+      if (progress > sweepProgressMax) {
+        sweepProgressMax = progress;
+      } else {
+        const clamped = sweepProgressMax * sweepDirection.sign;
+        if (isX) cameraWaypointDirScratch.x = clamped; else cameraWaypointDirScratch.z = clamped;
+      }
+    }
+    const fullLen = cameraWaypointDirScratch.length();
+    const horizLen = Math.hypot(cameraWaypointDirScratch.x, cameraWaypointDirScratch.z);
+    // Below this, horizontal position is close enough to the vertical axis through the
+    // centre that its direction is noise, not signal — scaled to the model so it means the
+    // same thing on a tiny model as a huge one.
+    const horizStable = horizLen > Math.max(modelMaxDim * 0.05, 1e-3);
+    let azX;
+    let azZ;
+    if (horizStable) {
+      azX = cameraWaypointDirScratch.x / horizLen;
+      azZ = cameraWaypointDirScratch.z / horizLen;
+    } else {
+      azX = prevAzimuthX;
+      azZ = prevAzimuthZ;
+    }
+    prevAzimuthX = azX;
+    prevAzimuthZ = azZ;
+    // Debug-only: the sweep ratchet's value after this stop, so a probe can confirm it never
+    // decreases without having to reverse-engineer it out of the final normalised viewDir.
+    if (sweepDirection) g.sweepProgress = sweepProgressMax;
+
+    // How far down a stop is allowed to look is part of the plan too, not a constant applied
+    // everywhere: a stop whose parts mostly arrive from ABOVE (stacking) still wants the
+    // elevated angle that lets you watch them land, but one whose parts arrive mostly from the
+    // SIDE reads better near eye level — forcing the same floor on both is what made a part
+    // going in sideways still get watched from overhead.
+    let floor = FOLLOW_MIN_ELEVATION_HARD;
+    if (lockGroundOrbitEl.checked) floor = Math.max(floor, FOLLOW_MIN_ELEVATION * verticalness);
+    const rawElevation = fullLen > 1e-6 ? cameraWaypointDirScratch.y / fullLen : floor;
+    const elevation = Math.min(Math.max(rawElevation, floor), 0.999);
+    const horizScale = Math.sqrt(Math.max(0, 1 - elevation * elevation));
+    g.viewDir = new THREE.Vector3(azX * horizScale, elevation, azZ * horizScale).normalize();
+  });
+  return waypoints;
+}
+
+function buildCameraWaypoints() {
+  cameraPositionWaypoints = buildWaypointSchedule(CAMERA_POSITION_CLUSTER_FACTOR, CAMERA_POSITION_MAX_HOLD_SECONDS, false);
+  cameraOrbitWaypoints = buildWaypointSchedule(CAMERA_ORBIT_CLUSTER_FACTOR, CAMERA_ORBIT_MAX_HOLD_SECONDS, true);
+  cameraPositionCursor = 0;
+  cameraOrbitCursor = 0;
+  orbitSweepProgressMax = -Infinity;
+}
+
+// Spherical interpolation between two unit view directions — a straight lerp would cut the
+// corner through the sphere's interior, which both shortens the swing (reads as a sudden
+// speed-up right in the middle of the pan) and, for two directions on opposite sides of the
+// assembly, can dip toward looking through the model itself. `t` is assumed already eased.
+function slerpDirections(out, a, b, t) {
+  const cosTheta = THREE.MathUtils.clamp(a.dot(b), -1, 1);
+  const theta = Math.acos(cosTheta);
+  if (theta < 1e-4) return out.copy(a).lerp(b, t).normalize();
+  const sinTheta = Math.sin(theta);
+  const wa = Math.sin((1 - t) * theta) / sinTheta;
+  const wb = Math.sin(t * theta) / sinTheta;
+  return out.set(a.x * wa + b.x * wb, a.y * wa + b.y * wb, a.z * wa + b.z * wb).normalize();
+}
+
+// Where a schedule says the camera should be at `elapsed`, easing smoothly from one stop to
+// the next rather than sliding at a constant rate. Returns the cursor to store back into the
+// caller's own cursor variable (the index of the most recent stop reached), or null if the
+// schedule is empty. Cursor only advances forward: playback only moves elapsed time forward,
+// and the one caller that can jump it backward (__debugPoseAt, for the audit) is rare enough
+// that re-scanning from the front on those calls only is the right trade. Both `outFocus` and
+// `outViewDir` are optional, so the same function serves the position schedule (focus only)
+// and the orbit schedule (direction only) without computing the half neither one wants.
+function evaluateWaypointSchedule(waypoints, cursor, elapsed, outFocus, outViewDir) {
+  if (!waypoints.length) return null;
+  if (elapsed < waypoints[cursor].time) cursor = 0;
+  while (cursor < waypoints.length - 1 && waypoints[cursor + 1].time <= elapsed) cursor++;
+  const cur = waypoints[cursor];
+  const next = waypoints[cursor + 1];
+  const writeAt = (wp) => {
+    if (outFocus) outFocus.copy(wp.focus);
+    if (outViewDir) outViewDir.copy(wp.viewDir);
+  };
+  if (!next || elapsed <= cur.time) { writeAt(cur); return cursor; }
+  const span = Math.max(next.time - cur.time, 1e-6);
+  const settleEnd = cur.time + span * CAMERA_WAYPOINT_SETTLE_FRACTION;
+  if (elapsed >= settleEnd) { writeAt(next); return cursor; }
+  const frac = (elapsed - cur.time) / (settleEnd - cur.time);
+  const eased = frac * frac * (3 - 2 * frac);
+  if (outFocus) outFocus.copy(cur.focus).lerp(next.focus, eased);
+  if (outViewDir) slerpDirections(outViewDir, cur.viewDir, next.viewDir, eased);
+  return cursor;
+}
+
+function evaluatePositionSchedule(elapsed, outFocus) {
+  const cursor = evaluateWaypointSchedule(cameraPositionWaypoints, cameraPositionCursor, elapsed, outFocus, null);
+  if (cursor === null) return false;
+  cameraPositionCursor = cursor;
+  return true;
+}
+
+function evaluateOrbitSchedule(elapsed, outViewDir) {
+  const cursor = evaluateWaypointSchedule(cameraOrbitWaypoints, cameraOrbitCursor, elapsed, null, outViewDir);
+  if (cursor === null) return false;
+  cameraOrbitCursor = cursor;
+  applyOrbitSweepRatchet(outViewDir);
+  return true;
+}
+
+// Mutates orbitSweepProgressMax — stateful by design (it has to compare this frame against
+// every previous one), so it belongs only on the real per-frame call above. The debug schedule
+// probe deliberately does NOT go through this: it needs to answer "what does this elapsed time
+// map to" as a pure query, including being called with times out of order, without disturbing
+// whatever real playback might currently be partway through ratcheting.
+//
+// Two earlier versions of this got the geometry wrong in ways that only showed up as small,
+// intermittent regressions rather than an outright break, which is why each took a dedicated
+// measurement to catch:
+//   1. Clamped the sweep-axis component and called .normalize() on the whole vector — which
+//      does not hold the ratcheted value steady, because normalizing after changing one
+//      component rescales ALL of them, so the same "clamped" numerator lands on a different
+//      final z once elevation or the other horizontal axis has moved on since. Measured
+//      regressing 23 times over one build even with the per-waypoint clamp already in place.
+//   2. Held elevation fixed and solved for the horizontal pair directly instead — closer, but
+//      still regressed 21 times, because elevation and the sweep axis are NOT independent
+//      degrees of freedom on a unit vector: a near-vertical look (elevation near its max) has
+//      almost no horizontal budget left at all, so a ratchet value set while looking mostly
+//      level literally cannot be reproduced once some later stop looks nearly straight down —
+//      something has to give, and forcing elevation to hold meant the sweep axis silently ate
+//      the deficit instead, which is invisible in the numbers were fixed but not in the ratio.
+// What actually removes the coupling: track progress as a FRACTION of whatever horizontal
+// budget is currently available (sweep component divided by the horizontal length, range
+// [-1, 1]) rather than the sweep component's raw value. That fraction means the same thing —
+// "how far around toward the target side, of what elevation currently leaves to work with" —
+// regardless of how much horizontal budget elevation happens to leave at any given moment, so
+// reconstructing from it against THIS frame's own horizontal budget never conflicts with
+// whatever elevation this stop or interpolated moment actually wants.
+function applyOrbitSweepRatchet(outViewDir) {
+  const sweepDirection = BUILD_DIRECTIONS[buildDirectionEl.value] || BUILD_DIRECTIONS.auto;
+  const isX = sweepDirection.axis === 'x';
+  const sweepComp = isX ? outViewDir.x : outViewDir.z;
+  const perpComp = isX ? outViewDir.z : outViewDir.x;
+  const horizScale = Math.hypot(sweepComp, perpComp);
+  if (horizScale < 1e-6) return; // looking straight up/down: azimuth is undefined, nothing to ratchet
+  const normalizedProgress = sweepDirection.sign * (sweepComp / horizScale);
+  if (normalizedProgress > orbitSweepProgressMax) {
+    orbitSweepProgressMax = normalizedProgress;
+    return;
+  }
+  const targetSweep = orbitSweepProgressMax * sweepDirection.sign * horizScale;
+  const targetPerpMag = Math.sqrt(Math.max(0, horizScale * horizScale - targetSweep * targetSweep));
+  const targetPerp = Math.sign(perpComp || 1) * targetPerpMag;
+  if (isX) { outViewDir.x = targetSweep; outViewDir.z = targetPerp; } else { outViewDir.z = targetSweep; outViewDir.x = targetPerp; }
+}
 
 // --- "Makeover" reveal: a scripted multi-angle sweep around the FINISHED model,
 // triggered automatically the instant assembly completes. It runs through
@@ -7521,6 +7858,13 @@ const BOUNCE_MAX_LDU = 1.2;   // absolute: a sub-stud settle whatever the model'
 // already touch.
 const INSTANT_SNAP_UNDERSIZE = 0.18;
 const INSTANT_SNAP_SETTLE = 0.18;   // seconds
+// Optional cinematic variant: the part appears flipped 180 degrees off its final orientation
+// and rotates back over the same settle window, instead of appearing already right-side up.
+// Reuses spinAxisFor's connection-axis choice (see SPIN_TRANSIT_TURNS above) rather than a
+// random axis, so the flip reads as the part turning on the same axis it would have arrived
+// along, not tumbling arbitrarily.
+const INSTANT_SNAP_FLIP_ANGLE = Math.PI;
+const instantFlipQuat = new THREE.Quaternion();
 
 function applyLandingBounce(e) {
   if (e.bounceDir === undefined) {
@@ -7708,6 +8052,56 @@ window.__debugExactVerify = function () {
     total: explodeParts.length,
     fallbackCount: fallback.length,
     fallbackParts: fallback.map((e) => e.part.name || e.part.uuid),
+  };
+};
+
+function describeWaypoints(waypoints) {
+  return waypoints.map((w) => ({
+    time: +w.time.toFixed(3),
+    focus: w.focus.toArray().map((v) => +v.toFixed(1)),
+    viewDir: w.viewDir.toArray().map((v) => +v.toFixed(3)),
+    sweepProgress: w.sweepProgress !== undefined ? +w.sweepProgress.toFixed(2) : undefined,
+  }));
+}
+window.__debugCameraSchedule = function () {
+  return {
+    positionWaypointCount: cameraPositionWaypoints.length,
+    orbitWaypointCount: cameraOrbitWaypoints.length,
+    positionWaypoints: describeWaypoints(cameraPositionWaypoints),
+    orbitWaypoints: describeWaypoints(cameraOrbitWaypoints),
+    // A pure query — uses its OWN local cursors and skips applyOrbitSweepRatchet rather than
+    // going through evaluatePositionSchedule/evaluateOrbitSchedule, both of which mutate module
+    // state (the cursor, and for orbit, the sweep ratchet's high-water mark) that real playback
+    // may be partway through. Calling this mid-playback, or with times out of order, must not
+    // disturb whatever the real camera is currently doing.
+    evaluate(elapsed) {
+      const focus = new THREE.Vector3();
+      const dir = new THREE.Vector3();
+      const okA = evaluateWaypointSchedule(cameraPositionWaypoints, 0, elapsed, focus, null) !== null;
+      const okB = evaluateWaypointSchedule(cameraOrbitWaypoints, 0, elapsed, null, dir) !== null;
+      if (!okA && !okB) return null;
+      return {
+        focus: okA ? focus.toArray().map((v) => +v.toFixed(2)) : null,
+        viewDir: okB ? dir.toArray().map((v) => +v.toFixed(3)) : null,
+      };
+    },
+  };
+};
+
+// Interactive-only tuning hook (the query-param overrides above only apply under ?audit=1) —
+// rebuilds both schedules immediately against whatever is already prepared, for comparing
+// clustering settings live without a page reload.
+window.__debugSetCameraTuning = function ({
+  positionClusterFactor, positionMaxHold, orbitClusterFactor, orbitMaxHold,
+} = {}) {
+  if (positionClusterFactor !== undefined) CAMERA_POSITION_CLUSTER_FACTOR = positionClusterFactor;
+  if (positionMaxHold !== undefined) CAMERA_POSITION_MAX_HOLD_SECONDS = positionMaxHold;
+  if (orbitClusterFactor !== undefined) CAMERA_ORBIT_CLUSTER_FACTOR = orbitClusterFactor;
+  if (orbitMaxHold !== undefined) CAMERA_ORBIT_MAX_HOLD_SECONDS = orbitMaxHold;
+  if (explodeParts.length) refreshFollowParams();
+  return {
+    CAMERA_POSITION_CLUSTER_FACTOR, CAMERA_POSITION_MAX_HOLD_SECONDS,
+    CAMERA_ORBIT_CLUSTER_FACTOR, CAMERA_ORBIT_MAX_HOLD_SECONDS,
   };
 };
 
@@ -8598,7 +8992,6 @@ function stepSimulation(dt, isRecordingStep) {
           playSnapSound();
         }
         e.part.position.copy(e.toPos);
-        e.part.quaternion.copy(e.toQuat);
         // The click, as a brief growth in SCALE rather than position. Scale is the one channel
         // that cannot move the part off its spot or out of its orientation, so the piece reads
         // as being pressed home while staying exactly where it belongs — and it grows INTO
@@ -8608,6 +9001,14 @@ function stepSimulation(dt, isRecordingStep) {
           (explodeState.elapsed - e.landTime) / INSTANT_SNAP_SETTLE, 0, 1
         );
         const remaining = 1 - settle;
+        e.part.quaternion.copy(e.toQuat);
+        if (instantSnapFlipEl.checked && remaining > 0) {
+          // Linear in `remaining`, not squared like the scale — the flip is meant to read as a
+          // fast spin that arrives, not a soft settle, so it should still be turning quickly
+          // right up to the moment it snaps flush with toQuat.
+          instantFlipQuat.setFromAxisAngle(spinAxisFor(e), INSTANT_SNAP_FLIP_ANGLE * remaining);
+          e.part.quaternion.multiply(instantFlipQuat);
+        }
         e.part.scale.copy(e.restScale).multiplyScalar(1 - INSTANT_SNAP_UNDERSIZE * remaining * remaining);
         return;
       }
@@ -8644,19 +9045,21 @@ function stepSimulation(dt, isRecordingStep) {
     });
 
     if (cameraFollowEl.checked) {
-      const activePart = getActiveAssemblyPart(explodeState.elapsed);
-      if (activePart) {
-        // Aim at the installation point, not the brick's scattered flight position.
-        // Following a part from the floor/pile made the shot dive down and sweep back
-        // up on every new brick, like a camera operator falling toward the ground.
-        // Use the part's rest-pose bounding-box CENTER, not its raw origin/pivot point
-        // (getRestWorldPosition) — an LDraw part's pivot is often at a corner or edge,
-        // not its visual middle, so for a large flat part (a baseplate, say) aiming at
-        // the pivot could point the camera almost edge-on into its own surface at close
-        // range — the "camera is basically touching a wall of studs" shot users
-        // actually saw, not a comfortable framing bug from distance alone.
-        getRestWorldAABB(activePart).getCenter(followWorldPos);
-
+      // Where the pre-planned POSITION schedule says to look right now — already easing toward
+      // whichever stop is next well before the piece that needs it actually arrives, see
+      // buildCameraWaypoints above. The bounding-box CENTER of the parts folded into that stop,
+      // not any one part's raw origin/pivot point (getRestWorldPosition) — an LDraw part's
+      // pivot is often at a corner or edge, not its visual middle, so aiming at the pivot could
+      // point the camera almost edge-on into its own surface at close range for a large flat
+      // part (a baseplate, say) — the "camera is basically touching a wall of studs" shot users
+      // actually saw, not a comfortable framing bug from distance alone.
+      //
+      // The ORBIT schedule is evaluated separately (deliberately not tied to whether this call
+      // succeeds) because it clusters far more loosely than position does — see the two
+      // schedules' comment above — so scheduledViewDir keeps updating even across a stretch
+      // where the position schedule is sitting still on one stop.
+      evaluateOrbitSchedule(explodeState.elapsed, scheduledViewDir);
+      if (evaluatePositionSchedule(explodeState.elapsed, followWorldPos)) {
         // This control is intentionally treated as camera responsiveness. A low value
         // means a slower operator-like pan; it never multiplies jump distance into an
         // uncapped whip-pan.
@@ -8706,21 +9109,16 @@ function stepSimulation(dt, isRecordingStep) {
         // around the model like an operator walking round it. Individual bricks come and go
         // far quicker than the cap allows, so it never snaps to each one — it follows the
         // general migration of the work.
-        viewDirTarget.copy(followWorldPos).sub(followCenterWorld);
+        // The schedule already carries a stable, per-stop view direction (see
+        // buildCameraWaypoints) — elevation floor included, adapted to whether that stop's
+        // parts actually arrive from above or from the side. Only a defensive re-clamp here,
+        // in case two stops' directions were far enough apart in azimuth for the slerp between
+        // them to dip under the hard floor partway through — the schedule itself never places
+        // a stop below it, so this should rarely if ever actually bind.
+        viewDirTarget.copy(scheduledViewDir);
         if (viewDirTarget.lengthSq() > 1e-6) {
           viewDirTarget.normalize();
-          // Keep the operator's eye level: an elevated angle reads the build far better
-          // than a flat one, and this is the same floor the initial direction was given.
-          //
-          // A shallow floor applies even with the checkbox off, for the same reason the height
-          // clamp does — a camera at or below its subject's own level is looking along the
-          // ground, and the build is the thing that then hides itself behind its own
-          // foreground. Measured under Instant Snap the angle sat at a median of 52 degrees
-          // with the box ticked but a median of -1 without it.
           viewDirTarget.y = Math.max(viewDirTarget.y, FOLLOW_MIN_ELEVATION_HARD);
-          if (lockGroundOrbitEl.checked) {
-            viewDirTarget.y = Math.max(viewDirTarget.y, FOLLOW_MIN_ELEVATION);
-          }
           viewDirTarget.normalize();
           const maxTurn = FOLLOW_TURN_RATE * responsiveness * dt;
           const angle = followViewDir.angleTo(viewDirTarget);
