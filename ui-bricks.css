@@ -1,0 +1,294 @@
+/* EIL Bricks — tombol bergaya balok plastik.
+ *
+ * Dipakai bersama oleh Perakit (index.html) dan Editor MPD (editor.html). Satu berkas,
+ * bukan disalin ke dua tempat: dua definisi tombol yang berangkat sama pasti menyimpang
+ * setelah beberapa kali disentuh, dan yang terlihat pengguna adalah dua aplikasi yang
+ * "hampir sama tapi ada yang aneh".
+ *
+ * Prinsip bentuknya satu: setiap tombol adalah balok plastik yang benar-benar ditekan.
+ * Permukaannya punya kilau tipis di atas, dan di bawahnya ada BIBIR gelap setebal 4px
+ * (box-shadow tanpa blur) yang berperan sebagai sisi balok. Saat ditekan, tombol turun
+ * sejauh bibirnya dan bibirnya menyusut — jadi total tinggi tetap dan tidak ada yang
+ * bergeser di sekitarnya, tapi jarinya merasakan "klik". Itu sebabnya bibir memakai
+ * box-shadow, bukan border-bottom: border ikut menghitung ukuran kotak dan akan
+ * menggoyang tata letak setiap kali tombol ditekan.
+ *
+ * Warna diambil dari palet LEGO resmi supaya senada dengan brick di viewport.
+ */
+
+:root {
+  --brick-red: #d01012;
+  --brick-red-lip: #8d0b0d;
+  --brick-blue: #0d69ab;
+  --brick-blue-lip: #094a78;
+  --brick-green: #00852b;
+  --brick-green-lip: #005b1d;
+  --brick-yellow: #f5c518;
+  --brick-yellow-lip: #b78f0d;
+  --brick-grey: #e3e7ec;
+  --brick-grey-lip: #b3bbc6;
+  --brick-ink: #16202c;
+  --brick-lift: 4px; /* tebal bibir = jarak turun saat ditekan */
+}
+
+/* Dasar: dipakai semua varian. Selector-nya sengaja menyebut kelas tombol yang sudah ada
+   di kedua halaman, supaya tidak ada markup yang perlu diubah hanya demi tampilan. */
+.brick-btn,
+button.btn-primary,
+button.btn-secondary,
+.previewConfirmBar .btn-confirm,
+.previewConfirmBar .btn-cancel,
+.btnPrimary,
+.actBtn,
+.navBtn,
+#newTabBtn,
+#fileChoices button,
+.choiceGrid button {
+  position: relative;
+  border: 0;
+  border-radius: 10px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+  cursor: pointer;
+  color: #fff;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.28), rgba(255, 255, 255, 0) 46%);
+  background-color: var(--brick-blue);
+  box-shadow: 0 var(--brick-lift) 0 var(--brick-blue-lip);
+  /* Hanya transform & shadow yang dianimasikan — keduanya tidak memicu layout, jadi
+     menekan tombol tidak pernah membuat panel di sekitarnya ikut dihitung ulang. */
+  transition: transform 90ms ease, box-shadow 90ms ease, filter 120ms ease;
+  transform: translateY(0);
+}
+
+.brick-btn:hover:not(:disabled),
+button.btn-primary:hover:not(:disabled),
+button.btn-secondary:hover:not(:disabled),
+.previewConfirmBar .btn-confirm:hover:not(:disabled),
+.previewConfirmBar .btn-cancel:hover:not(:disabled),
+.btnPrimary:hover:not(:disabled),
+.actBtn:hover:not(:disabled),
+.navBtn:hover:not(:disabled),
+#newTabBtn:hover:not(:disabled),
+#fileChoices button:hover,
+.choiceGrid button:hover {
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+  box-shadow: 0 calc(var(--brick-lift) + 1px) 0 var(--brick-blue-lip);
+}
+
+/* Ditekan: turun sejauh bibirnya, bibir tinggal 1px. */
+.brick-btn:active:not(:disabled),
+button.btn-primary:active:not(:disabled),
+button.btn-secondary:active:not(:disabled),
+.previewConfirmBar .btn-confirm:active:not(:disabled),
+.previewConfirmBar .btn-cancel:active:not(:disabled),
+.btnPrimary:active:not(:disabled),
+.actBtn:active:not(:disabled),
+.navBtn:active:not(:disabled),
+#newTabBtn:active:not(:disabled),
+#fileChoices button:active,
+.choiceGrid button:active {
+  transform: translateY(3px);
+  box-shadow: 0 1px 0 var(--brick-blue-lip);
+  filter: brightness(0.98);
+}
+
+/* Fokus keyboard tetap terlihat jelas di atas warna apa pun. */
+.brick-btn:focus-visible,
+button.btn-primary:focus-visible,
+button.btn-secondary:focus-visible,
+.btnPrimary:focus-visible,
+.actBtn:focus-visible,
+.navBtn:focus-visible,
+#newTabBtn:focus-visible,
+.menuBtn:focus-visible,
+.menuItem:focus-visible {
+  outline: 3px solid #ffd21f;
+  outline-offset: 2px;
+}
+
+/* --- Varian warna --- */
+.brick-red, button.btn-primary, .previewConfirmBar .btn-confirm, .btnPrimary {
+  background-color: var(--brick-red);
+  box-shadow: 0 var(--brick-lift) 0 var(--brick-red-lip);
+}
+.brick-red:hover:not(:disabled), button.btn-primary:hover:not(:disabled),
+.previewConfirmBar .btn-confirm:hover:not(:disabled), .btnPrimary:hover:not(:disabled) {
+  box-shadow: 0 calc(var(--brick-lift) + 1px) 0 var(--brick-red-lip);
+}
+.brick-red:active:not(:disabled), button.btn-primary:active:not(:disabled),
+.previewConfirmBar .btn-confirm:active:not(:disabled), .btnPrimary:active:not(:disabled) {
+  box-shadow: 0 1px 0 var(--brick-red-lip);
+}
+
+.brick-green, #newTabBtn {
+  background-color: var(--brick-green);
+  box-shadow: 0 var(--brick-lift) 0 var(--brick-green-lip);
+}
+.brick-green:hover:not(:disabled), #newTabBtn:hover:not(:disabled) {
+  box-shadow: 0 calc(var(--brick-lift) + 1px) 0 var(--brick-green-lip);
+}
+.brick-green:active:not(:disabled), #newTabBtn:active:not(:disabled) {
+  box-shadow: 0 1px 0 var(--brick-green-lip);
+}
+
+.brick-yellow {
+  background-color: var(--brick-yellow);
+  color: var(--brick-ink);
+  box-shadow: 0 var(--brick-lift) 0 var(--brick-yellow-lip);
+}
+.brick-yellow:hover:not(:disabled) { box-shadow: 0 calc(var(--brick-lift) + 1px) 0 var(--brick-yellow-lip); }
+.brick-yellow:active:not(:disabled) { box-shadow: 0 1px 0 var(--brick-yellow-lip); }
+
+/* Abu-abu: tombol sekunder yang jumlahnya banyak. Teks gelap supaya kontrasnya tetap
+   memenuhi ambang keterbacaan di atas permukaan terang. */
+.brick-grey, button.btn-secondary, .previewConfirmBar .btn-cancel, .navBtn, #fileChoices button, .choiceGrid button {
+  background-color: var(--brick-grey);
+  color: var(--brick-ink);
+  box-shadow: 0 var(--brick-lift) 0 var(--brick-grey-lip);
+}
+.brick-grey:hover:not(:disabled), button.btn-secondary:hover:not(:disabled),
+.previewConfirmBar .btn-cancel:hover:not(:disabled), .navBtn:hover:not(:disabled),
+#fileChoices button:hover, .choiceGrid button:hover {
+  box-shadow: 0 calc(var(--brick-lift) + 1px) 0 var(--brick-grey-lip);
+}
+.brick-grey:active:not(:disabled), button.btn-secondary:active:not(:disabled),
+.previewConfirmBar .btn-cancel:active:not(:disabled), .navBtn:active:not(:disabled),
+#fileChoices button:active, .choiceGrid button:active {
+  box-shadow: 0 1px 0 var(--brick-grey-lip);
+}
+
+/* --- Penyesuaian per tempat --- */
+
+/* Tombol aksi di status bar editor: berwarna sesuai akibatnya. Hapus merah karena
+   merusak, sisanya biru. */
+.actBtn { padding: 6px 12px; font-size: 12px; }
+#actDelete:not(:disabled) {
+  background-color: var(--brick-red);
+  color: #fff;
+  box-shadow: 0 var(--brick-lift) 0 var(--brick-red-lip);
+}
+#actDelete:not(:disabled):hover { box-shadow: 0 calc(var(--brick-lift) + 1px) 0 var(--brick-red-lip); }
+#actDelete:not(:disabled):active { box-shadow: 0 1px 0 var(--brick-red-lip); }
+#actColour:not(:disabled), #actDuplicate:not(:disabled) {
+  background-color: var(--brick-blue);
+  color: #fff;
+  box-shadow: 0 var(--brick-lift) 0 var(--brick-blue-lip);
+}
+
+/* Bantalan navigasi viewport: balok kecil persegi. Permukaannya dibuat putih, bukan abu-abu
+   seperti tombol sekunder lain — tombol ini melayang DI ATAS viewport yang juga abu-abu
+   terang, jadi permukaan abu-abu membuatnya nyaris lenyap ke latar. */
+.navBtn {
+  --brick-lift: 3px;
+  font-weight: 700;
+  background-color: #ffffff;
+  box-shadow: 0 3px 0 #aeb7c2;
+}
+.navBtn:hover:not(:disabled) { box-shadow: 0 4px 0 #aeb7c2; }
+.navBtn:active:not(:disabled) { box-shadow: 0 1px 0 #aeb7c2; }
+
+/* Angka zoom bukan tombol, tapi berdiri sederet dengan tombol nav — dibuat seperti tile
+   yang tertanam (bibir ke DALAM) supaya jelas terbaca sebagai penunjuk, bukan sesuatu yang
+   bisa dipencet. */
+#zoomReadout {
+  border: 0;
+  border-radius: 10px;
+  background: #ffffff;
+  box-shadow: inset 0 2px 0 rgba(0, 0, 0, 0.12);
+}
+
+/* Bilah menu: TIDAK dibuat balok tebal. Menu bar berisi banyak item berdekatan; balok
+   bertumpuk di sana terbaca seperti deretan tombol rusak, bukan menu. Cukup diberi
+   permukaan yang menyala saat disorot supaya tetap terasa satu keluarga. */
+.menuBtn {
+  border-radius: 8px;
+  font-weight: 650;
+  transition: background 120ms ease, color 120ms ease;
+}
+.menuBtn:hover { background: rgba(13, 105, 171, 0.12); color: #0d69ab; }
+.menu.open > .menuBtn { background: var(--brick-blue); color: #fff; }
+
+/* Isi dropdown tetap berupa daftar — yang berubah hanya sorotannya. */
+.menuItem:hover:not(:disabled) { background: rgba(13, 105, 171, 0.12); }
+
+/* Tab lembar kerja: dibuat seperti plate yang menempel, bukan tombol melayang. */
+.wsTab {
+  border-radius: 10px 10px 0 0;
+  font-weight: 650;
+  border: 0;
+  background: #d7dde4;
+  box-shadow: inset 0 -3px 0 rgba(0, 0, 0, 0.12);
+  transition: background 120ms ease, box-shadow 120ms ease;
+}
+.wsTab:hover { background: #e4e9ee; }
+.wsTab.active {
+  background: #fff;
+  box-shadow: inset 0 3px 0 var(--brick-red);
+}
+.wsTab .close { border-radius: 6px; font-weight: 700; }
+
+/* Tab panel di Perakit: sama, supaya kedua halaman terasa satu aplikasi. */
+.tabBtn {
+  border-radius: 8px;
+  font-weight: 650;
+  border: 0;
+  transition: background 120ms ease, color 120ms ease, box-shadow 120ms ease;
+}
+.tabBtn:hover { background: rgba(13, 105, 171, 0.12); }
+.tabBtn.active {
+  background: var(--brick-blue);
+  color: #fff;
+  box-shadow: 0 2px 0 var(--brick-blue-lip);
+}
+
+/* Petak warna di palet: diberi bibir tipis supaya terasa seperti tile yang bisa dipencet.
+   Warna latarnya diatur inline per tombol, jadi di sini hanya bentuknya. */
+#paletteGrid button {
+  border-radius: 8px;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.28);
+  transition: transform 90ms ease, box-shadow 90ms ease;
+}
+#paletteGrid button:hover { transform: translateY(-1px); box-shadow: 0 3px 0 rgba(0, 0, 0, 0.3); }
+#paletteGrid button:active { transform: translateY(2px); box-shadow: 0 0 0 rgba(0, 0, 0, 0.3); }
+
+/* Pemilih model: kartu yang bisa dipencet, bukan sekadar kotak berbingkai. */
+#fileChoices button, .choiceGrid button { text-align: left; padding: 10px 12px; }
+
+/* Tombol ciutkan panel Perakit tetap kecil dan datar — letaknya di pojok header, balok
+   tebal di sana hanya menambah berat visual tanpa ada yang diuntungkan. */
+#collapseToggle { border-radius: 8px; font-weight: 700; box-shadow: none; }
+#collapseToggle:active { transform: none; }
+
+/* --- Keadaan nonaktif: sengaja paling akhir ---
+ *
+ * Ditaruh di bawah semua varian warna supaya urutan yang memutuskan, bukan aritmetika
+ * kekhususan yang harus dihitung ulang setiap kali varian warna baru ditambahkan.
+ *
+ * Nonaktif dibedakan lewat BENTUK (bibirnya hilang, jadi tidak lagi tampak bisa ditekan),
+ * bukan hanya lewat warna pudar yang mudah terlewat di layar terang.
+ *
+ * CATATAN UNTUK PENGUKURAN, bukan untuk gaya: `transition` di aturan dasar mencakup
+ * box-shadow tapi tidak mencakup background. Di browser otomatis (headless) transisi bisa
+ * beku di currentTime 0, sehingga getComputedStyle melaporkan latar abu-abu nonaktif
+ * BERSAMA bibir berwarna dari keadaan sebelumnya — tampak seperti bug kaskade padahal
+ * bukan. Probe apa pun atas tombol ini harus mematikan transisi lebih dulu
+ * (`* { transition: none !important }`) sebelum membaca box-shadow.
+ */
+.brick-btn:disabled,
+button:disabled,
+.actBtn:disabled,
+.navBtn:disabled,
+#newTabBtn:disabled,
+#actDelete:disabled,
+#actColour:disabled,
+#actDuplicate:disabled {
+  background-image: none;
+  background-color: #dfe3e8;
+  color: #98a1ab;
+  box-shadow: none;
+  transform: none;
+  filter: none;
+  cursor: default;
+}

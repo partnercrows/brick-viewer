@@ -13,3 +13,7 @@ scripts/audit-results/*
 # the models they were recorded from, and there are hundreds of megabytes of them - they are
 # output, not source.
 *.mp4
+
+# Screenshot dan JSON hasil probe saat mengembangkan editor. Ini keluaran alat ukur sekali
+# pakai, bukan sumber - sama sifatnya dengan scripts/audit-results per-tahap di atas.
+scratchpad-editor/

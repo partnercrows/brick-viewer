@@ -1,0 +1,1840 @@
+// EIL Bricks — Editor MPD, Fase 1: rasa navigasi viewport.
+//
+// Sengaja BERDIRI SENDIRI dari app.js. Perakit/perekam sudah jalan dan kameranya sudah
+// ditala lama (jadwal follow-cam, ratchet sapuan, dsb.); editor butuh kamera dengan
+// perilaku berbeda — tombol kiri harus bisa dipakai seleksi, dan pengguna harus boleh
+// melihat dari bawah lantai. Menyatukan keduanya berarti satu set kontrol harus
+// melayani dua kebutuhan yang bertentangan, jadi editor memakai scene + kamera sendiri.
+// Yang dibagi lewat modul hanyalah hal yang tidak punya dua jawaban: resolusi berkas
+// part LDraw lokal (connectors.js).
+//
+// Referensi perilaku navigasi: source LeoCAD (common/camera.cpp, common/lc_view.cpp,
+// common/lc_shortcuts.cpp). Yang diadopsi dan yang TIDAK, beserta alasannya, dicatat di
+// masing-masing tempat di bawah supaya tidak ada angka yang tampak sembarangan.
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { localLdrawManifestReady, resolveLocalLdrawPath } from './connectors.js';
+import {
+  parseDocument, serializeDocument, refsOf, rootFileNames, findFile, isSubfileRef, refToLine,
+  setRefColour, translateRef, removeRefs, addRef, snapshotDocument, restoreDocument,
+  mergeDocumentAsGroup, ungroupRef, rotateRefsAbout,
+} from './mpd.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+
+const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
+const STUDIO_COLOR = 0xc1d4d7;
+const SKY_RADIUS = 12000;
+// Satu stud LDraw = 20 LDU. Petak sebesar itu adalah kisi yang benar-benar dipakai part
+// saat dipasang, jadi berguna bukan cuma sebagai hiasan — Fase 2 akan memakai angka yang
+// sama untuk snapping geser.
+const STUD_LDU = 20;
+
+// --- DOM ---
+const viewportEl = document.getElementById('viewport');
+const emptyStateEl = document.getElementById('emptyState');
+const fileInputEl = document.getElementById('fileInput');
+const selInfoEl = document.getElementById('selInfo');
+const zoomReadoutEl = document.getElementById('zoomReadout');
+const gridMenuItemEl = document.getElementById('miGrid');
+const fileChooserEl = document.getElementById('fileChooser');
+const fileChoicesEl = document.getElementById('fileChoices');
+
+// --- Scene ---
+const scene = new THREE.Scene();
+
+// Langit dan lantai memakai material tak-tersinari yang sama seperti viewer, supaya
+// keduanya benar-benar sewarna setelah tone mapping (material tersinari akan tampak
+// beda walau hex-nya identik). depthWrite dimatikan agar lantai selalu menimpa langit
+// dan tidak ada garis rambut di horizon.
+const skyMat = new THREE.MeshBasicMaterial({ color: STUDIO_COLOR, side: THREE.BackSide, toneMapped: true });
+skyMat.depthWrite = false;
+const skySphere = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, 32, 16), skyMat);
+skySphere.renderOrder = -1000;
+scene.add(skySphere);
+
+const groundMat = new THREE.MeshBasicMaterial({ color: STUDIO_COLOR, toneMapped: true });
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3), groundMat);
+ground.rotation.x = -Math.PI / 2;
+scene.add(ground);
+
+const shadowCatcher = new THREE.Mesh(
+  new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3),
+  new THREE.ShadowMaterial({ opacity: 0.32, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 })
+);
+shadowCatcher.receiveShadow = true;
+ground.add(shadowCatcher);
+
+// Petak dibiarkan di y=0, TIDAK digeser ke dasar model: y=0 adalah bidang alas LDraw
+// yang sesungguhnya (setelah flip Y di bawah), jadi petak di situ menunjukkan kisi yang
+// benar-benar dipakai koordinat file — bukan garis hiasan yang ikut pindah per model.
+let gridHelper = null;
+function rebuildGrid(modelSpan) {
+  const visible = gridHelper ? gridHelper.visible : true;
+  if (gridHelper) {
+    scene.remove(gridHelper);
+    gridHelper.geometry.dispose();
+    gridHelper.material.dispose();
+  }
+  const studs = Math.max(16, Math.ceil((modelSpan * 1.6) / STUD_LDU));
+  const size = studs * STUD_LDU;
+  gridHelper = new THREE.GridHelper(size, studs, 0x8fa3a8, 0xa9bdc1);
+  gridHelper.material.transparent = true;
+  gridHelper.material.opacity = 0.55;
+  gridHelper.position.y = 0.02; // tepat di atas lantai supaya tidak z-fighting
+  gridHelper.visible = visible;
+  scene.add(gridHelper);
+}
+
+const camera = new THREE.PerspectiveCamera(45, 1, 0.1, 5000);
+camera.position.set(180, 160, 260);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.VSMShadowMap;
+// Viewer mematikan autoUpdate dan memanggil needsUpdate sendiri di setiap titik perubahan —
+// hemat, karena di sana geometri hanya berubah pada momen yang jelas (impor, scatter, langkah
+// rekaman). Editor tidak punya daftar momen seperti itu: geser/hapus/tempel mengubah geometri
+// terus-menerus, dan peta bayangan VSM yang basi tidak tampak seperti bayangan yang salah —
+// modelnya menjadi gelap seluruhnya seolah kehilangan cahaya utama (terukur: model merah/emas
+// tampil coklat gelap sampai pass bayangan dijalankan ulang). Jadi di sini kebenaran didahulukan;
+// kalau nanti model besar terasa berat, invalidasi manual bisa dipasang lagi dengan pengukuran.
+renderer.shadowMap.autoUpdate = true;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.85;
+viewportEl.appendChild(renderer.domElement);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+pmrem.dispose();
+
+const LIGHT_DIR = new THREE.Vector3(200, 300, 200).normalize();
+const keyLight = new THREE.DirectionalLight(0xffffff, 0.6);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(2048, 2048);
+keyLight.shadow.bias = -0.00008;
+keyLight.shadow.normalBias = 0.02;
+keyLight.shadow.radius = 4;
+keyLight.shadow.blurSamples = 8;
+scene.add(keyLight);
+const fillLight = new THREE.DirectionalLight(0xdce8f0, 0.22);
+fillLight.position.copy(LIGHT_DIR).multiplyScalar(-420).setY(180);
+scene.add(fillLight);
+const rimLight = new THREE.DirectionalLight(0xfff2e0, 0.3);
+rimLight.position.set(-260, 220, -420);
+scene.add(rimLight);
+
+function fitLightsTo(span) {
+  const dist = Math.max(span * 1.5, 50);
+  keyLight.position.copy(LIGHT_DIR).multiplyScalar(dist);
+  const frustum = Math.max(span * 1.5, 50);
+  const cam = keyLight.shadow.camera;
+  cam.left = -frustum; cam.right = frustum; cam.top = frustum; cam.bottom = -frustum;
+  cam.near = Math.max(0.1, dist - span * 3);
+  cam.far = dist + span * 3;
+  cam.updateProjectionMatrix();
+  renderer.shadowMap.needsUpdate = true;
+}
+
+// --- Kontrol navigasi ---
+//
+// Pemetaan tombol mengikuti pola LeoCAD (common/lc_shortcuts.cpp Reset(): orbit di
+// tombol KANAN, pan di tengah/Shift+kanan) dengan satu penyesuaian gaya Stud.io:
+// tombol KIRI juga mengorbit selama tidak menyentuh piece. Alasannya sama dengan alasan
+// LeoCAD menjauhkan orbit dari tombol kiri — kiri dibutuhkan untuk memilih dan menggeser
+// piece (Fase 2) — tapi memaksa pengguna memakai klik kanan hanya untuk memutar model
+// terasa asing di alat yang seharusnya "Canva untuk MPD". Fase 2 akan mencegat pointerdown
+// di atas piece sebelum OrbitControls melihatnya, sehingga kiri-di-atas-piece = pilih,
+// kiri-di-ruang-kosong = orbit.
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.08;
+controls.mouseButtons = {
+  LEFT: THREE.MOUSE.ROTATE,
+  MIDDLE: THREE.MOUSE.PAN,
+  RIGHT: THREE.MOUSE.ROTATE,
+};
+
+// LeoCAD memutar 0.1 * MouseSensitivity radian per piksel, dengan MouseSensitivity =
+// 0.5/(21-11) = 0.05 pada setelan bawaan → 0.005 rad/px ≈ 0.29°/px. OrbitControls
+// memutar 2π * rotateSpeed / tinggi-viewport per piksel, jadi pada viewport ~900px
+// rotateSpeed 0.72 menghasilkan laju yang sama. Bawaan OrbitControls (1.0) terasa ~40%
+// lebih cepat dari LeoCAD, yang membuat model gampang kebablasan sewaktu diputar halus.
+// Dibiarkan relatif terhadap tinggi viewport (bukan absolut seperti LeoCAD) supaya satu
+// tarikan penuh dari atas ke bawah selalu berarti sudut yang sama di layar kecil maupun besar.
+controls.rotateSpeed = 0.72;
+
+// Orbit HARUS mempertahankan titik fokus, jadi zoom tetap gaya OrbitControls (jarak ke
+// target mengecil) dan BUKAN gaya LeoCAD. lcCamera::Zoom memaju posisi DAN target
+// bersamaan (camera.cpp:1188) sehingga kamera bisa terbang menembus model tanpa batas —
+// itu memang membuat zoom terasa tanpa dinding, tapi konsekuensinya titik orbit ikut
+// melayang dan permintaannya justru sebaliknya: ada batas supaya kamera tidak masuk ke
+// dalam model, dan orbit tetap mengelilingi titik yang sama.
+controls.enableZoom = false; // diganti zoom halus sendiri di bawah — lihat applySmoothedZoom
+// Editor perlu bisa melihat dari BAWAH (memeriksa sisi bawah plate, lubang axle), tidak
+// seperti viewer yang mengunci kamera di atas lantai. Dipangkas sedikit dari kutub supaya
+// tidak pernah terjadi gimbal flip di ujungnya.
+controls.minPolarAngle = 0.05;
+controls.maxPolarAngle = Math.PI - 0.05;
+
+let targetZoomDistance = null;
+let fitDistance = 260; // jarak "100%" — hasil terakhir Atur Ulang Tampilan / muat model
+let modelSpan = 200;
+const ZOOM_LERP = 0.18;
+const zoomDollyVec = new THREE.Vector3();
+
+function clampZoomTarget(value) {
+  return THREE.MathUtils.clamp(value, controls.minDistance, controls.maxDistance);
+}
+
+function nudgeZoom(scale) {
+  const current = camera.position.distanceTo(controls.target);
+  if (targetZoomDistance === null) targetZoomDistance = current;
+  targetZoomDistance = clampZoomTarget(targetZoomDistance * scale);
+}
+
+renderer.domElement.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  // Rumusnya sama dengan viewer (dan dengan OrbitControls sendiri), tapi LeoCAD punya
+  // satu ide yang layak diambil: pengubah kehalusan langkah — Shift memperhalus, Ctrl
+  // mempercepat (lc_view.cpp:3184, skala 1/10/100). Tanpa itu, satu ukuran langkah tidak
+  // pernah pas untuk mendekat ke satu stud sekaligus menjauh ke seluruh model.
+  let step = 0.01;
+  if (e.shiftKey) step = 0.004;
+  else if (e.ctrlKey || e.metaKey) step = 0.025;
+  nudgeZoom(Math.pow(0.95, -e.deltaY * step));
+}, { passive: false });
+
+// Pinch dua jari — `enableZoom = false` juga mematikan pinch bawaan OrbitControls, jadi
+// tanpa ini perangkat sentuh kehilangan zoom sepenuhnya.
+let pinchLast = null;
+const pinchDistance = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+renderer.domElement.addEventListener('touchstart', (e) => {
+  if (e.touches.length === 2) pinchLast = pinchDistance(e.touches);
+}, { passive: true });
+renderer.domElement.addEventListener('touchmove', (e) => {
+  if (e.touches.length !== 2) return;
+  e.preventDefault();
+  const d = pinchDistance(e.touches);
+  if (pinchLast === null) { pinchLast = d; return; }
+  nudgeZoom(pinchLast / d);
+  pinchLast = d;
+}, { passive: false });
+renderer.domElement.addEventListener('touchend', (e) => {
+  if (e.touches.length < 2) pinchLast = null;
+}, { passive: true });
+
+// Zoom di-lerp per frame, bukan dipakai langsung: OrbitControls hanya meredam rotate/pan,
+// sedangkan perubahan jaraknya sekali-jalan — jadi zoom bawaan terasa melompat
+// dibandingkan orbit yang halus. Pola ini diambil dari viewer, yang sudah memperbaikinya.
+function applySmoothedZoom() {
+  if (targetZoomDistance === null) return;
+  const current = camera.position.distanceTo(controls.target);
+  if (Math.abs(current - targetZoomDistance) < 1e-4) return;
+  const next = THREE.MathUtils.lerp(current, targetZoomDistance, ZOOM_LERP);
+  zoomDollyVec.copy(camera.position).sub(controls.target).setLength(next);
+  camera.position.copy(controls.target).add(zoomDollyVec);
+}
+
+// Spasi+drag = geser, seperti alat kanvas 2D pada umumnya. OrbitControls tidak punya
+// pemetaan berbasis pengubah, jadi tombol kiri ditukar sementara selama spasi ditahan.
+let spaceHeld = false;
+function setPanOverride(on) {
+  if (spaceHeld === on) return;
+  spaceHeld = on;
+  controls.mouseButtons.LEFT = on ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
+  renderer.domElement.style.cursor = on ? 'grab' : '';
+}
+
+// Klik kanan dipakai untuk orbit, jadi menu konteks browser harus dicegah — kalau tidak,
+// setiap tarikan kanan diakhiri dengan menu yang muncul di tengah viewport.
+renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// --- Framing ---
+//
+// Dipakai bersama oleh muat-model, Atur Ulang Tampilan, dan (Fase 2) Fokus ke Pilihan —
+// satu tempat, supaya ketiganya tidak bisa berselisih soal seberapa longgar bingkainya.
+function frameBox(box, { setFit = false } = {}) {
+  if (box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3());
+  const center = box.getCenter(new THREE.Vector3());
+  const maxDim = Math.max(size.x, size.y, size.z) || 1;
+
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
+  const dist = Math.max(size.y / 2 / Math.tan(vFov / 2), size.x / 2 / Math.tan(hFov / 2)) * 1.35 + maxDim * 0.5;
+
+  // Arah pandang dipertahankan kalau kamera sudah punya sudut — Atur Ulang Tampilan
+  // seharusnya membingkai ulang, bukan memutar balik pengguna ke sudut bawaan yang
+  // kebetulan dipakai saat model baru dimuat.
+  const dir = new THREE.Vector3().subVectors(camera.position, controls.target);
+  if (dir.lengthSq() < 1e-6) dir.set(1, 0.7, 1);
+  dir.normalize();
+
+  camera.position.copy(center).addScaledVector(dir, dist);
+  camera.near = Math.max(0.01, maxDim / 100);
+  camera.far = Math.max(maxDim * 20, SKY_RADIUS * 1.2);
+  camera.updateProjectionMatrix();
+  controls.target.copy(center);
+
+  // Batas zoom yang diminta: cukup dekat untuk memeriksa satu stud, tapi tidak sampai
+  // menembus bidang near (brick akan terpotong, bukan cuma memenuhi layar), dan tidak
+  // sampai model menjadi titik di kejauhan.
+  controls.minDistance = Math.max(camera.near * 4, maxDim * 0.04);
+  controls.maxDistance = dist * 6;
+
+  controls.update();
+  targetZoomDistance = null; // jangan biarkan target zoom lama menarik kamera setelah dibingkai ulang
+  if (setFit) fitDistance = dist;
+  updateZoomReadout();
+}
+
+function resetView() {
+  if (!model) return;
+  frameBox(new THREE.Box3().setFromObject(model), { setFit: true });
+}
+
+function updateZoomReadout() {
+  const current = camera.position.distanceTo(controls.target) || 1;
+  zoomReadoutEl.textContent = `${Math.round((fitDistance / current) * 100)}%`;
+}
+
+// --- Pemuatan model ---
+//
+// URL modifier ini menyalin perilaku viewer: LDrawLoader menebak subpart ada di `parts/`
+// padahal library yang dipakai menaruhnya di `parts/s/`, lalu apa pun yang sudah ada
+// salinan lokalnya diarahkan ke sana supaya tidak bergantung pada CDN.
+const loadingManager = new THREE.LoadingManager();
+loadingManager.setURLModifier((url) => {
+  const match = url.match(/(\/complete\/ldraw\/parts\/)([^/]*s\d+\.dat)(?=\?|$)/i);
+  const cdnUrl = (!match || match[1].endsWith('/parts/s/')) ? url : url.replace(match[1], `${match[1]}s/`);
+  const relMatch = cdnUrl.match(/\/complete\/ldraw\/(.+?)(?:\?|$)/i);
+  const relPath = relMatch && relMatch[1];
+  if (!relPath) return cdnUrl;
+  const localHit = resolveLocalLdrawPath(relPath);
+  return localHit ? `ldraw-library/${localHit}` : cdnUrl;
+});
+
+// --- Keadaan dokumen ---
+//
+// `doc` adalah sumber kebenaran (lihat mpd.js). Scene di bawah hanyalah tampilannya:
+// setiap baris tipe-1 di sub-berkas yang sedang diedit punya SATU node instance, dan
+// pemetaannya dicatat dua arah. Sempat dicoba jalan yang lebih murah — biarkan
+// LDrawLoader mengurai seluruh berkas lalu cocokkan anak-anak hasilnya ke baris dokumen
+// berdasarkan urutan — dan itu TERUKUR tidak bisa dipercaya: cocok 37/37 pada satu model
+// dan 43/43 pada model lain, tetapi pada Iron Man 5 baris dokumen hanya menghasilkan 4
+// anak dan cuma 1 yang namanya cocok, karena loader menyusun ulang referensi submodel.
+// Membangun sendiri dari dokumen membuat pemetaan itu dijamin, bukan diharapkan.
+let model = null;            // wadah semua instance, sudah di-flip ke Y-atas
+let modelName = '';
+let modelText = '';          // teks asli, untuk pembanding "sudah berubah atau belum"
+let doc = null;
+let editFileName = '';       // sub-berkas mana yang sedang diedit
+let instances = new Map(); // id ref -> Object3D
+let nodeToRef = new Map(); // Object3D (akar instance) -> ref
+
+function setStatusText(text) { selInfoEl.textContent = text; }
+
+// --- Pemuatan geometri part ---
+//
+// Satu loader dipakai berulang supaya tabel materialnya (LDConfig) hanya diunduh sekali.
+let sharedLoader = null;
+let templateCache = new Map(); // templateKey() -> node siap-klon
+const templateKey = (file, colour) => `${String(file).toLowerCase()}|${colour}`;
+const colourTable = new Map();   // kode warna LDraw -> { name, hex }
+
+async function ensureLoader() {
+  if (sharedLoader) return sharedLoader;
+  // Manifest part lokal harus siap SEBELUM parse apa pun, kalau tidak
+  // resolveLocalLdrawPath menjawab "tidak ada" untuk semua dan setiap part diambil dari CDN.
+  await localLdrawManifestReady.catch(() => {});
+  // Manager diberikan secara posisional — THREE.Loader membaca argumen pertama sebagai
+  // manager, jadi membungkusnya dalam objek akan membuat URL modifier di atas tidak
+  // pernah terpakai.
+  const loader = new LDrawLoader(loadingManager);
+  loader.smoothNormals = true;
+  loader.setPartsLibraryPath(PARTS_LIBRARY_PATH);
+  try {
+    await loader.preloadMaterials(`${PARTS_LIBRARY_PATH}LDConfig.ldr`);
+    loader.materials.forEach((m) => {
+      if (!m || m.userData?.code === undefined || !m.color) return;
+      const code = String(m.userData.code);
+      if (colourTable.has(code)) return;
+      colourTable.set(code, {
+        name: (m.name || `Warna ${code}`).trim().replace(/_/g, ' '),
+        hex: `#${m.color.getHexString()}`,
+      });
+    });
+  } catch {
+    // Bukan penghalang: tanpa LDConfig part tetap terbentuk dengan material bawaan loader,
+    // hanya nama warnanya yang tidak tersedia.
+  }
+  sharedLoader = loader;
+  return loader;
+}
+
+/**
+ * Semua bagian dokumen SELAIN model yang sedang diedit, apa adanya. Ini yang dilampirkan
+ * ke setiap permintaan template supaya LDrawLoader bisa menyelesaikan sendiri referensi ke
+ * submodel inline — termasuk submodel yang isinya bukan referensi part melainkan poligon
+ * mentah (baris tipe 2-5).
+ *
+ * Versi pertama tidak melakukan ini: submodel dirakit sendiri di sini dengan menelusuri
+ * baris tipe-1-nya secara rekursif. Itu TERUKUR salah — dibandingkan dengan hasil parse
+ * dokumen utuh milik perakit, Iron Man kehilangan seluruh warna Medium Azure dan Metallic
+ * Silver (masing-masing 175 segitiga) sementara emas bertambah 515, karena cetakan arc
+ * reactor-nya bukan referensi part sama sekali, melainkan poligon yang ditulis langsung di
+ * dalam submodel — dan penelusuran "hanya baris tipe-1" melewatinya tanpa jejak.
+ */
+let subfileContextCache = null;
+function docSubfileContext() {
+  if (subfileContextCache !== null) return subfileContextCache;
+  const lines = [];
+  doc.files.forEach((file) => {
+    if (!file.name) return; // .ldr tunggal tanpa `0 FILE` tidak bisa dirujuk namanya
+    file.items.forEach((item) => {
+      lines.push(item.kind === 'ref' && (item.dirty || item.raw === undefined) ? refToLine(item) : item.raw);
+    });
+  });
+  subfileContextCache = lines.length ? `\n${lines.join('\n')}\n` : '';
+  return subfileContextCache;
+}
+
+/**
+ * Node siap-klon untuk satu (berkas, kode warna) — berkas boleh part dari library maupun
+ * submodel di dalam dokumen. Cara memuatnya: minta LDrawLoader mengurai berkas sintetis
+ * berisi SATU referensi pada warna itu, dengan seluruh sub-berkas dokumen dilampirkan
+ * sebagai konteks. Terlihat memutar, tapi inilah yang membuat warna, penghalusan normal,
+ * resolusi library lokal, DAN geometri inline diselesaikan persis seperti di perakit —
+ * tanpa menulis pengurai .dat sendiri.
+ */
+async function getPartTemplate(file, colour) {
+  const key = templateKey(file, colour);
+  if (templateCache.has(key)) return templateCache.get(key);
+  const loader = await ensureLoader();
+  const text = `0 FILE __eil_inst.ldr\n1 ${colour} 0 0 0 1 0 0 0 1 0 0 0 1 ${file}\n0 NOFILE\n${docSubfileContext()}`;
+  const node = await new Promise((resolve) => {
+    loader.parse(text, (group) => {
+      // Referensi tunggal pada matriks identitas: anak pertama adalah isinya sendiri.
+      const part = group.children.length === 1 ? group.children[0] : group;
+      part.updateMatrixWorld(true);
+      resolve(part);
+    }, undefined, () => resolve(null));
+  });
+  templateCache.set(key, node);
+  return node;
+}
+
+// LDraw: kode 16 berarti "pakai warna induk". Harus diselesaikan saat membangun, kalau
+// tidak part di dalam submodel akan tampil dengan warna bawaan alih-alih warna instansnya.
+function resolveColour(refColour, inherited) {
+  return refColour === 16 ? inherited : refColour;
+}
+
+/**
+ * Kombinasi (berkas, warna) yang perlu dimuat untuk model yang sedang diedit. Tidak perlu
+ * menelusuri ke dalam submodel: LDrawLoader menyelesaikan isinya sendiri karena seluruh
+ * sub-berkas dokumen dilampirkan sebagai konteks (lihat docSubfileContext). Dikembalikan
+ * sebagai Map berkunci sama dengan templateCache supaya tidak ada string yang perlu
+ * dipecah lagi di pemanggil — versi pertama memakai kunci gabungan "berkas<pemisah>warna"
+ * dengan pemisah yang ternyata tertulis sebagai byte NUL, tak terlihat di editor mana pun.
+ */
+function collectTemplateNeeds(file, inherited, out = new Map()) {
+  if (!file) return out;
+  refsOf(file).forEach((ref) => {
+    const colour = resolveColour(ref.colour, inherited);
+    out.set(templateKey(ref.file, colour), { file: ref.file, colour });
+  });
+  return out;
+}
+
+function refMatrix(ref) {
+  const [a, b, c, d, e, f, g, h, i] = ref.mat;
+  // Matrix4.set menerima baris-mayor, dan susunan LDraw adalah
+  //   | a b c x |
+  //   | d e f y |
+  //   | g h i z |
+  return new THREE.Matrix4().set(
+    a, b, c, ref.pos.x,
+    d, e, f, ref.pos.y,
+    g, h, i, ref.pos.z,
+    0, 0, 0, 1
+  );
+}
+
+/**
+ * Transform node diambil UTUH dari matriks dokumen, bukan lewat position/quaternion.
+ * Matriks LDraw boleh memuat pencerminan dan shear yang tidak bisa diwakili pasangan
+ * quaternion+skala, dan karena dokumenlah sumber kebenaran, node tidak pernah perlu
+ * diedit langsung — cukup ditulis ulang dari dokumen setiap kali dokumen berubah.
+ */
+function applyRefTransform(node, ref) {
+  node.matrixAutoUpdate = false;
+  node.matrix.copy(refMatrix(ref));
+  node.updateMatrixWorld(true);
+}
+
+/**
+ * Bangun satu instance. Submodel maupun part library ditangani jalur yang SAMA, karena
+ * loader-lah yang merakit isi submodel (lihat docSubfileContext) — jadi satu referensi
+ * submodel tetap menjadi SATU keping yang bisa dipilih, seperti di LeoCAD dan seperti yang
+ * dibutuhkan "impor sebagai grup sementara" nanti. Isi submodel tidak bisa dipilih
+ * satu-satu di fase ini; itu batas yang disengaja, bukan kelalaian.
+ */
+function instantiate(ref, inherited) {
+  const colour = resolveColour(ref.colour, inherited);
+  const template = templateCache.get(templateKey(ref.file, colour));
+  if (!template) return null; // gagal dimuat — dihitung dan dilaporkan di status, bukan didiamkan
+  const node = template.clone();
+  node.userData.refId = ref.id;
+  node.userData.isSubmodel = isSubfileRef(doc, ref.file);
+  node.traverse((n) => {
+    if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; }
+  });
+  applyRefTransform(node, ref);
+  return node;
+}
+
+/**
+ * Model yang sedang diedit boleh memuat poligon mentah sendiri (baris tipe 2-5), bukan
+ * hanya referensi part. Itu bukan keping yang bisa dipilih — tidak ada baris tipe-1 yang
+ * mewakilinya — tapi harus tetap tampil, kalau tidak model terlihat kehilangan bagian.
+ */
+async function buildInlineGeometry(file) {
+  const rawGeom = file.items.filter((item) => item.kind === 'raw' && /^\s*[2-5]\s/.test(item.raw));
+  if (!rawGeom.length) return null;
+  const loader = await ensureLoader();
+  const text = `0 FILE __eil_inline.ldr\n${rawGeom.map((i) => i.raw).join('\n')}\n0 NOFILE\n${docSubfileContext()}`;
+  return new Promise((resolve) => {
+    loader.parse(text, (group) => {
+      group.traverse((n) => { if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; } });
+      resolve(group);
+    }, undefined, () => resolve(null));
+  });
+}
+
+async function buildScene() {
+  if (model) {
+    scene.remove(model);
+    disposeTree(model, { keepShared: true });
+  }
+  instances.clear();
+  nodeToRef.clear();
+  selection.clear();
+
+  model = new THREE.Group();
+  // LDraw memakai Y ke bawah; putar 180° di X supaya model berdiri benar. Sama seperti
+  // viewer — dan ini yang membuat y=0 tetap bidang alas, tempat petak berada.
+  model.rotation.x = Math.PI;
+  scene.add(model);
+
+  const file = findFile(doc, editFileName) || doc.files[0];
+  const refs = refsOf(file);
+
+  // Muat semua template yang dibutuhkan secara paralel (dibatasi) dulu, supaya instansiasi
+  // di bawah bisa sinkron dan urutannya persis urutan baris dokumen.
+  const needs = [...collectTemplateNeeds(file, 16).values()];
+  const CONCURRENCY = 8; // sama seperti connectors.js: lebih dari ini menyumbat pool koneksi
+  let cursor = 0;
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, needs.length) }, async () => {
+    while (cursor < needs.length) {
+      const need = needs[cursor++];
+      await getPartTemplate(need.file, need.colour);
+    }
+  }));
+
+  let missing = 0;
+  const missingFiles = new Set();
+  refs.forEach((ref) => {
+    const node = instantiate(ref, 16);
+    if (!node) { missing++; missingFiles.add(ref.file); return; }
+    model.add(node);
+    instances.set(ref.id, node);
+    nodeToRef.set(node, ref);
+  });
+  if (missing) console.warn('EIL editor: part gagal dimuat:', [...missingFiles]);
+
+  const inline = await buildInlineGeometry(file);
+  if (inline) model.add(inline);
+
+  const box = new THREE.Box3().setFromObject(model);
+  if (!box.isEmpty()) {
+    const size = box.getSize(new THREE.Vector3());
+    modelSpan = Math.max(size.x, size.y, size.z) || 1;
+    fitLightsTo(modelSpan);
+    rebuildGrid(modelSpan);
+  }
+  renderer.shadowMap.needsUpdate = true;
+  return { placed: instances.size, missing, box };
+}
+
+function disposeTree(root, { keepShared = false } = {}) {
+  root.traverse((n) => {
+    if (!n.isMesh && !n.isLineSegments) return;
+    // Geometri/material part berasal dari template yang di-cache dan dipakai banyak
+    // instance — membuangnya saat membangun ulang akan mengosongkan cache-nya juga dan
+    // membuat instance berikutnya tampil kosong. Hanya milik outline seleksi yang dibuang.
+    if (keepShared && !n.userData.isSelectionOutline) return;
+    n.geometry?.dispose();
+    const mats = Array.isArray(n.material) ? n.material : [n.material];
+    mats.forEach((m) => m?.dispose());
+  });
+}
+
+/** Pilih sub-berkas mana yang dibuka, tanyakan kalau memang ada beberapa model utuh. */
+function chooseRootFile(text) {
+  const roots = rootFileNames(doc);
+  if (roots.length <= 1) return Promise.resolve(roots[0] || (doc.files[0] && doc.files[0].name) || '');
+  return new Promise((resolve) => {
+    fileChoicesEl.innerHTML = '';
+    roots.forEach((name) => {
+      const file = findFile(doc, name);
+      const count = file ? refsOf(file).length : 0;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.innerHTML = `<div>${name.replace(/\.(ldr|mpd|dat)$/i, '')}</div><div class="meta">${count} baris part</div>`;
+      btn.addEventListener('click', () => {
+        fileChooserEl.style.display = 'none';
+        resolve(name);
+      });
+      fileChoicesEl.appendChild(btn);
+    });
+    fileChooserEl.style.display = 'grid';
+  });
+}
+
+function loadText(text, label, opts = {}) {
+  return enqueue(() => loadTextNow(text, label, opts));
+}
+
+async function loadTextNow(text, label, opts = {}) {
+  setStatusText(`Memuat ${label}...`);
+
+  // Berkas yang dibuka masuk ke lembar kerja BARU, kecuali lembar kerja aktif masih kosong
+  // dan belum disentuh — membiarkan tab kosong menggantung di sebelah tab yang baru dibuka
+  // hanya menambah sampah yang harus ditutup pengguna.
+  if (!opts.intoActive) {
+    const activeIsBlank = !activeWs || !activeWs.doc || (instances.size === 0 && !wsIsDirty(activeWs));
+    if (!activeIsBlank) activateWorkspace(createWorkspace({ label }));
+  }
+
+  doc = parseDocument(text);
+  subfileContextCache = null; // konteks milik dokumen lama tidak boleh ikut terbawa
+  templateCache.clear();      // template dibangun DENGAN konteks itu, jadi ikut kedaluwarsa
+  modelText = text;
+  modelName = opts.blank ? '' : label;
+  editFileName = opts.file !== undefined ? opts.file : await chooseRootFile(text);
+  history = { past: [], future: [] }; // riwayat milik dokumen sebelumnya tidak berlaku lagi
+
+  const result = await buildScene();
+  // Lembar kerja kosong tetap menampilkan kartu sambutan: di situ Tempel (Ctrl+V) sudah
+  // bisa dipakai, jadi kartunya menyebut itu selain tombol buka berkas.
+  emptyStateEl.style.display = result.placed ? 'none' : 'grid';
+  if (result.placed) frameBox(result.box, { setFit: true });
+  if (activeWs) {
+    if (!opts.blank) activeWs.label = label;
+    activeWs.modelName = modelName;
+    activeWs.editFileName = editFileName;
+  }
+  captureActive();
+  renderTabs();
+  syncHistoryUI();
+  updateSelectionInfo(result.missing);
+  return model;
+}
+
+async function openFile(file) {
+  if (!file) return;
+  try {
+    const text = await file.text();
+    await loadText(text, file.name);
+  } catch (err) {
+    setStatusText(`Gagal memuat: ${err?.message || err}`);
+    console.error(err);
+  }
+}
+
+// --- Seleksi ---
+//
+// Indikator seleksi TIDAK boleh mengubah warna asli part (permintaan eksplisit): warna
+// adalah data yang sedang diedit, jadi memakainya sebagai penanda membuat pengguna tidak
+// bisa membedakan "part ini merah" dari "part ini terpilih". Jadi penandanya berupa kotak
+// garis di sekeliling keping, digambar menembus geometri (depthTest mati) supaya keping
+// yang terpilih di balik model tetap terlihat saat memilih banyak.
+let selection = new Set(); // id ref
+const SELECTION_COLOUR = 0xffa200;
+const selectionMaterial = new THREE.LineBasicMaterial({
+  color: SELECTION_COLOUR, depthTest: false, transparent: true, opacity: 0.95,
+});
+
+/** Kotak batas dalam ruang node itu sendiri, jadi penanda ikut miring bersama keping. */
+function localBoundingBox(node) {
+  const box = new THREE.Box3();
+  const tmp = new THREE.Box3();
+  const toLocal = new THREE.Matrix4();
+  node.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(node.matrixWorld).invert();
+  node.traverse((child) => {
+    if (!child.isMesh || !child.geometry || child.userData.isSelectionOutline) return;
+    if (!child.geometry.boundingBox) child.geometry.computeBoundingBox();
+    tmp.copy(child.geometry.boundingBox);
+    toLocal.multiplyMatrices(inv, child.matrixWorld);
+    tmp.applyMatrix4(toLocal);
+    box.union(tmp);
+  });
+  return box;
+}
+
+function addOutline(node) {
+  if (node.userData.outline) return;
+  const box = localBoundingBox(node);
+  if (box.isEmpty()) return;
+  const size = box.getSize(new THREE.Vector3());
+  const centre = box.getCenter(new THREE.Vector3());
+  const geom = new THREE.EdgesGeometry(new THREE.BoxGeometry(
+    Math.max(size.x, 0.5), Math.max(size.y, 0.5), Math.max(size.z, 0.5)
+  ));
+  const outline = new THREE.LineSegments(geom, selectionMaterial);
+  outline.position.copy(centre);
+  outline.renderOrder = 999;
+  outline.userData.isSelectionOutline = true;
+  node.add(outline);
+  node.userData.outline = outline;
+}
+
+function removeOutline(node) {
+  const outline = node.userData.outline;
+  if (!outline) return;
+  node.remove(outline);
+  outline.geometry.dispose(); // materialnya dibagi, jangan dibuang
+  node.userData.outline = null;
+}
+
+function refreshSelectionVisuals() {
+  instances.forEach((node, id) => {
+    if (selection.has(id)) addOutline(node);
+    else removeOutline(node);
+  });
+}
+
+function colourLabel(code) {
+  const entry = colourTable.get(String(code));
+  return entry ? `${entry.name} (${code})` : `Kode ${code}`;
+}
+
+function updateSelectionInfo(missing = 0) {
+  const total = instances.size;
+  const missingNote = missing ? ` · ${missing} part gagal dimuat` : '';
+  if (!selection.size) {
+    setStatusText(`${modelName || 'Belum ada model'}${total ? ` — ${total} piece` : ''}${missingNote}`);
+    return;
+  }
+  if (selection.size === 1) {
+    const ref = nodeToRef.get(instances.get([...selection][0]));
+    if (ref) {
+      const p = ref.pos;
+      const kind = isSubfileRef(doc, ref.file) ? 'Submodel' : 'Part';
+      setStatusText(`${kind}: ${ref.file} · Warna: ${colourLabel(ref.colour)} · Posisi: ${p.x} / ${p.y} / ${p.z}`);
+      return;
+    }
+  }
+  setStatusText(`${selection.size} piece dipilih dari ${total}${missingNote}`);
+}
+
+function setSelection(ids) {
+  selection.clear();
+  ids.forEach((id) => { if (instances.has(id)) selection.add(id); });
+  refreshSelectionVisuals();
+  updateSelectionInfo();
+  syncSelectionDependentUI();
+}
+
+function toggleSelection(id) {
+  if (selection.has(id)) selection.delete(id);
+  else selection.add(id);
+  refreshSelectionVisuals();
+  updateSelectionInfo();
+  syncSelectionDependentUI();
+}
+
+function selectAll() { setSelection([...instances.keys()]); }
+function clearSelection() { setSelection([]); }
+
+/** Semua keping dengan kode warna LDraw yang sama dengan yang sedang dipilih. */
+function selectSameColour() {
+  if (!selection.size) return;
+  const wanted = new Set();
+  selection.forEach((id) => {
+    const ref = nodeToRef.get(instances.get(id));
+    if (ref) wanted.add(ref.colour);
+  });
+  const ids = [];
+  instances.forEach((node, id) => {
+    const ref = nodeToRef.get(node);
+    if (ref && wanted.has(ref.colour)) ids.push(id);
+  });
+  setSelection(ids);
+}
+
+/** Node instance terluar yang memuat objek hasil raycast. */
+function instanceRootOf(object) {
+  let node = object;
+  while (node && node !== model) {
+    if (nodeToRef.has(node)) return node;
+    node = node.parent;
+  }
+  return null;
+}
+
+const raycaster = new THREE.Raycaster();
+const pointerNDC = new THREE.Vector2();
+function pickAt(clientX, clientY) {
+  if (!model) return null;
+  const rect = renderer.domElement.getBoundingClientRect();
+  pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
+  raycaster.setFromCamera(pointerNDC, camera);
+  const hits = raycaster.intersectObject(model, true);
+  const hit = hits.find((h) => h.object.isMesh && !h.object.userData.isSelectionOutline);
+  return hit ? instanceRootOf(hit.object) : null;
+}
+
+// Klik memilih, tarikan mengorbit — batas 6 piksel, sama seperti yang dipakai viewer.
+// Tarikan TIDAK dicegat di atas keping (tidak seperti LeoCAD yang menyisakan tombol kiri
+// khusus untuk seleksi): dengan begitu orbit tetap bisa dimulai dari mana saja, termasuk
+// dari atas model, dan memindahkan keping nanti dikerjakan lewat gizmo yang punya
+// pegangannya sendiri.
+const CLICK_SLOP_PX = 6;
+let pointerDownAt = null;
+renderer.domElement.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0) { pointerDownAt = null; return; }
+  pointerDownAt = { x: e.clientX, y: e.clientY };
+});
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (e.button !== 0 || !pointerDownAt) return;
+  const moved = Math.hypot(e.clientX - pointerDownAt.x, e.clientY - pointerDownAt.y);
+  pointerDownAt = null;
+  if (moved > CLICK_SLOP_PX) return; // itu tarikan orbit, bukan klik
+  const node = pickAt(e.clientX, e.clientY);
+  if (!node) {
+    if (e.ctrlKey || e.metaKey || e.shiftKey) return;
+    // Klik di ruang kosong membubarkan grup sementara hasil impor, sesuai perilaku yang
+    // diminta ("setelah klik area kosong, pieces kembali jadi object individual"). Ini
+    // operasi biasa yang masuk riwayat, jadi Ctrl+Z mengembalikan grupnya kalau tidak sengaja.
+    if (temporaryGroupId !== null && selection.has(temporaryGroupId)) {
+      ungroupSelection();
+      return;
+    }
+    clearSelection();
+    return;
+  }
+  const id = node.userData.refId;
+  if (e.ctrlKey || e.metaKey || e.shiftKey) toggleSelection(id);
+  else setSelection([id]);
+});
+
+// --- Lembar kerja (tab) ---
+//
+// Pendekatannya: variabel modul di atas tetap menjadi SATU set "yang sedang aktif" yang
+// dipakai seluruh kode, dan berpindah tab menyimpan set itu ke objek lembar kerja lama lalu
+// memuat set dari yang baru. Alternatifnya — mengubah setiap acuan menjadi `ws.doc`,
+// `ws.selection`, dan seterusnya — menyentuh hampir semua fungsi di berkas ini demi hasil
+// yang sama, dengan risiko satu acuan terlewat yang tidak akan tertangkap pemeriksa sintaks.
+// Yang penting justru daftar state-nya lengkap, dan itu diuji langsung: pindah tab lalu
+// periksa semuanya pulih.
+//
+// templateCache DAN subfileContextCache ikut per-lembar-kerja, bukan dibagi. Template
+// dibangun dengan melampirkan sub-berkas dokumennya sebagai konteks (lihat
+// docSubfileContext), jadi template milik dokumen A bisa memuat definisi submodel yang
+// artinya lain di dokumen B — persis jenis kesalahan yang tampil sebagai "part tiba-tiba
+// salah bentuk" dan sangat sulit dilacak.
+let workspaces = [];
+let activeWs = null;
+let wsCounter = 0;
+
+const wsTabsEl = document.getElementById('wsTabs');
+
+function captureActive() {
+  if (!activeWs) return;
+  Object.assign(activeWs, {
+    doc, model, modelName, modelText, editFileName,
+    instances, nodeToRef, selection, history, templateCache, subfileContextCache,
+    modelSpan, fitDistance, moveMode: moveModeOn,
+    camPos: camera.position.clone(),
+    camTarget: controls.target.clone(),
+    gridVisible: gridHelper ? gridHelper.visible : true,
+  });
+}
+
+function activateWorkspace(ws) {
+  if (activeWs === ws) return;
+  captureActive();
+  setMoveMode(false);
+  closePalette();
+
+  if (activeWs && activeWs.model) scene.remove(activeWs.model);
+  activeWs = ws;
+
+  doc = ws.doc;
+  model = ws.model;
+  modelName = ws.modelName;
+  modelText = ws.modelText;
+  editFileName = ws.editFileName;
+  instances = ws.instances;
+  nodeToRef = ws.nodeToRef;
+  selection = ws.selection;
+  history = ws.history;
+  templateCache = ws.templateCache;
+  subfileContextCache = ws.subfileContextCache;
+  modelSpan = ws.modelSpan;
+  fitDistance = ws.fitDistance;
+
+  if (model) scene.add(model);
+  fitLightsTo(modelSpan);
+  rebuildGrid(modelSpan);
+  if (gridHelper) gridHelper.visible = ws.gridVisible !== false;
+
+  // Kamera dipulihkan apa adanya, bukan dibingkai ulang: berpindah tab lalu kembali harus
+  // memberi sudut dan zoom yang sama persis seperti saat ditinggalkan.
+  camera.position.copy(ws.camPos);
+  controls.target.copy(ws.camTarget);
+  targetZoomDistance = null;
+  controls.update();
+
+  emptyStateEl.style.display = instances.size ? 'none' : 'grid';
+  refreshSelectionVisuals();
+  updateSelectionInfo();
+  syncSelectionDependentUI();
+  syncHistoryUI();
+  updateZoomReadout();
+  renderTabs();
+  renderer.shadowMap.needsUpdate = true;
+  if (ws.moveMode) setMoveMode(true);
+}
+
+function createWorkspace({ label }) {
+  wsCounter += 1;
+  const ws = {
+    id: wsCounter,
+    label: label || `Lembar Kerja ${wsCounter}`,
+    doc: null,
+    model: null,
+    modelName: '',
+    modelText: '',
+    editFileName: '',
+    instances: new Map(),
+    nodeToRef: new Map(),
+    selection: new Set(),
+    history: { past: [], future: [] },
+    templateCache: new Map(),
+    subfileContextCache: null,
+    modelSpan: 200,
+    fitDistance: 260,
+    moveMode: false,
+    camPos: new THREE.Vector3(180, 160, 260),
+    camTarget: new THREE.Vector3(0, 0, 0),
+    gridVisible: true,
+  };
+  workspaces.push(ws);
+  return ws;
+}
+
+/** Lembar kerja kosong tetap punya dokumen, supaya Tempel bisa langsung bekerja. */
+async function newWorkspace() {
+  const ws = createWorkspace({});
+  activateWorkspace(ws);
+  const name = `${ws.label}.ldr`;
+  await loadText(`0 FILE ${name}\n0 NOFILE\n`, ws.label, { file: name, intoActive: true, blank: true });
+  renderTabs();
+  return ws;
+}
+
+function closeWorkspace(ws) {
+  if (ws.doc && serializeDocument(ws.doc) !== ws.modelText.replace(/\r\n?/g, '\n')) {
+    // eslint-disable-next-line no-alert
+    if (!window.confirm(`"${ws.label}" punya perubahan yang belum disimpan. Tutup saja?`)) return;
+  }
+  const idx = workspaces.indexOf(ws);
+  if (idx < 0) return;
+  workspaces.splice(idx, 1);
+  if (ws.model) {
+    scene.remove(ws.model);
+    disposeTree(ws.model, { keepShared: true });
+  }
+  if (activeWs === ws) {
+    activeWs = null; // sudah dilepas dari scene; jangan dicoba disimpan lagi
+    const next = workspaces[Math.min(idx, workspaces.length - 1)];
+    if (next) activateWorkspace(next);
+    else newWorkspace();
+  } else {
+    renderTabs();
+  }
+}
+
+function wsIsDirty(ws) {
+  return !!ws.doc && serializeDocument(ws.doc) !== ws.modelText.replace(/\r\n?/g, '\n');
+}
+
+function renderTabs() {
+  wsTabsEl.innerHTML = '';
+  workspaces.forEach((ws) => {
+    const tab = document.createElement('div');
+    tab.className = `wsTab${ws === activeWs ? ' active' : ''}`;
+    tab.title = ws.modelName ? `${ws.modelName}${ws.editFileName ? ` — ${ws.editFileName}` : ''}` : ws.label;
+    const name = document.createElement('span');
+    name.className = 'name';
+    name.textContent = ws.label;
+    tab.appendChild(name);
+    if (wsIsDirty(ws)) {
+      const dot = document.createElement('span');
+      dot.className = 'dirty';
+      dot.textContent = '•';
+      dot.title = 'Ada perubahan yang belum disimpan';
+      tab.appendChild(dot);
+    }
+    const close = document.createElement('button');
+    close.className = 'close';
+    close.type = 'button';
+    close.textContent = '×';
+    close.title = 'Tutup lembar kerja';
+    close.addEventListener('click', (e) => { e.stopPropagation(); closeWorkspace(ws); });
+    tab.appendChild(close);
+    tab.addEventListener('click', () => activateWorkspace(ws));
+    wsTabsEl.appendChild(tab);
+  });
+}
+
+// --- Clipboard (berlaku antar lembar kerja) ---
+//
+// Isinya data biasa, bukan acuan ke ref atau node — itulah yang membuat tempel antar-tab
+// benar dengan sendirinya: tidak ada apa pun yang masih menunjuk dokumen sumber, jadi
+// menutup tab sumber setelah menyalin tetap aman.
+let clipboard = null;
+
+function copySelection() {
+  const refs = selectedRefsInOrder();
+  if (!refs.length) return;
+  clipboard = {
+    sourceWorkspaceId: activeWs ? activeWs.id : null,
+    items: refs.map((ref) => ({
+      file: ref.file, colour: ref.colour, pos: { ...ref.pos }, mat: Array.from(ref.mat),
+    })),
+  };
+  setStatusText(`${refs.length} piece disalin`);
+  syncSelectionDependentUI();
+}
+
+function pasteClipboard() {
+  if (!clipboard || !clipboard.items.length || !doc) return Promise.resolve();
+  const file = findFile(doc, editFileName) || doc.files[0];
+  if (!file) return Promise.resolve();
+  // Ditempel pada koordinat aslinya, kecuali menempel kembali ke lembar kerja yang sama —
+  // di situ salinannya akan tertimpa persis di atas aslinya dan pengguna tidak bisa melihat
+  // hasilnya, jadi digeser satu stud. Antar-tab justru sebaliknya: koordinat asli itulah
+  // yang membuat bagian yang disalin mendarat di tempat yang sama seperti di model sumber.
+  const sameWs = clipboard.sourceWorkspaceId === (activeWs ? activeWs.id : null);
+  const offset = sameWs ? STUD_LDU : 0;
+  const created = [];
+  return commit(`Tempel ${clipboard.items.length} piece`, () => {
+    clipboard.items.forEach((item) => {
+      const clone = addRef(doc, file, item);
+      clone.pos.x += offset;
+      created.push(clone.id);
+    });
+  }).then(() => {
+    // Hasil tempel langsung terpilih, supaya bisa digeser bersama-sama tanpa memilih ulang.
+    setSelection(created);
+    return created;
+  });
+}
+
+// --- Fase 4: gabung model, grup sementara, putar ---
+//
+// Model yang diimpor masuk sebagai SATU sub-berkas .mpd dengan satu baris referensi ke sana.
+// Itu bukan trik: submodel memang mekanisme MPD untuk "sekumpulan part yang diperlakukan
+// sebagai satu benda", jadi impornya langsung bisa digeser/diputar utuh, dan berkas hasil
+// simpannya tetap sah dibaca alat LDraw lain. "Lepaskan Grup" mengganti baris itu dengan
+// isinya, dengan transform grup dikomposisikan ke tiap keping — lihat ungroupRef.
+let temporaryGroupId = null; // id ref grup yang baru diimpor dan belum dilepas
+
+function setTemporaryGroup(refId) {
+  temporaryGroupId = refId;
+  syncSelectionDependentUI();
+}
+
+async function addModelToWorkspace(file) {
+  if (!file || !doc) return;
+  const text = await file.text();
+  const source = parseDocument(text);
+  if (!source.files.length) { setStatusText('Berkas tidak berisi model.'); return; }
+  const targetFile = findFile(doc, editFileName) || doc.files[0];
+  if (!targetFile) return;
+
+  let groupRefId = null;
+  await commit(`Tambahkan ${file.name}`, () => {
+    const groupRef = mergeDocumentAsGroup(doc, source, targetFile, { groupName: file.name });
+    if (groupRef) groupRefId = groupRef.id;
+  });
+  if (groupRefId === null) { setStatusText('Gagal menambahkan model.'); return; }
+
+  // Langsung terpilih sebagai satu keping, persis seperti menaruh objek ke kanvas: bisa
+  // langsung digeser/diputar tanpa memilih apa pun lebih dulu.
+  setSelection([groupRefId]);
+  setTemporaryGroup(groupRefId);
+  setMoveMode(true);
+  setStatusText(`${file.name} ditambahkan sebagai grup — geser/putar, lalu Lepaskan Grup kalau sudah pas`);
+}
+
+function ungroupSelection() {
+  const refs = selectedRefsInOrder().filter((ref) => isSubfileRef(doc, ref.file));
+  if (!refs.length) return Promise.resolve();
+  const created = [];
+  return commit(`Lepaskan grup (${refs.length})`, () => {
+    refs.forEach((ref) => {
+      const ids = ungroupRef(doc, ref);
+      if (ids) created.push(...ids);
+    });
+  }).then(() => {
+    setTemporaryGroup(null);
+    if (created.length) setSelection(created);
+  });
+}
+
+// --- Putar ---
+//
+// Sudutnya dikunci ke kelipatan 90 derajat. Model LDraw hampir selalu dibangun pada orientasi
+// tegak lurus, dan sudut bebas hasil tarikan mouse akan menghasilkan matriks berisi angka
+// seperti 0.9998 yang membuat part tidak pernah benar-benar duduk pas di stud.
+const ROTATION_STEP_DEG = 90;
+
+/** Matriks rotasi LDraw untuk satu sumbu dunia. */
+function rotationMatrixFor(axis, degrees) {
+  const r = THREE.MathUtils.degToRad(degrees);
+  const c = Math.round(Math.cos(r) * 1e9) / 1e9; // 90 derajat harus menghasilkan 0 dan 1 bulat,
+  const s = Math.round(Math.sin(r) * 1e9) / 1e9; // bukan 6.1e-17 yang mengotori berkas
+  if (axis === 'x') return [1, 0, 0, 0, c, -s, 0, s, c];
+  if (axis === 'z') return [c, -s, 0, s, c, 0, 0, 0, 1];
+  return [c, 0, s, 0, 1, 0, -s, 0, c]; // y
+}
+
+/** Titik pusat pilihan dalam ruang LDraw (rata-rata posisi referensinya). */
+function selectionCentreLdraw() {
+  const refs = selectedRefsInOrder();
+  if (!refs.length) return { x: 0, y: 0, z: 0 };
+  const sum = refs.reduce((acc, r) => ({ x: acc.x + r.pos.x, y: acc.y + r.pos.y, z: acc.z + r.pos.z }), { x: 0, y: 0, z: 0 });
+  return { x: sum.x / refs.length, y: sum.y / refs.length, z: sum.z / refs.length };
+}
+
+function rotateSelection(axis, degrees = ROTATION_STEP_DEG) {
+  const refs = selectedRefsInOrder();
+  if (!refs.length) return Promise.resolve();
+  const centre = selectionCentreLdraw();
+  const ids = refs.map((r) => r.id);
+  const label = `Putar ${refs.length} piece ${degrees}° (${axis.toUpperCase()})`;
+  return commit(label, () => {
+    const file = findFile(doc, editFileName) || doc.files[0];
+    const live = refsOf(file).filter((r) => ids.includes(r.id));
+    rotateRefsAbout(live, rotationMatrixFor(axis, degrees), centre);
+  });
+}
+
+// --- Simpan ---
+//
+// Dokumenlah yang ditulis, bukan scene — jadi berkas keluaran memuat baris yang tidak
+// disentuh persis seperti aslinya (lihat serializeDocument), dan hanya baris yang benar-benar
+// diedit yang diformat ulang.
+function downloadText(filename, text) {
+  const blob = new Blob([text], { type: 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function suggestedFileName() {
+  const base = (modelName || activeWs?.label || 'model').replace(/\.(mpd|ldr)$/i, '');
+  const ext = /\.ldr$/i.test(modelName) ? 'ldr' : 'mpd';
+  return `${base}.${ext}`;
+}
+
+function saveActive({ askName = false } = {}) {
+  if (!doc) return;
+  let filename = suggestedFileName();
+  if (askName) {
+    // eslint-disable-next-line no-alert
+    const answer = window.prompt('Simpan sebagai:', filename);
+    if (!answer) return;
+    filename = answer;
+  }
+  const text = serializeDocument(doc);
+  downloadText(filename, text);
+  // Setelah disimpan, teks inilah acuan "belum berubah" yang baru — kalau tidak, tanda •
+  // akan tetap menyala walau pengguna baru saja menyimpan.
+  modelText = text;
+  if (activeWs) {
+    activeWs.modelText = text;
+    activeWs.label = filename;
+    activeWs.modelName = filename;
+  }
+  modelName = filename;
+  updateDirtyMarker();
+  renderTabs();
+  setStatusText(`Disimpan sebagai ${filename}`);
+}
+
+// --- Interaksi UI ---
+fileInputEl.addEventListener('change', () => {
+  const file = fileInputEl.files?.[0];
+  fileInputEl.value = ''; // supaya memilih berkas yang sama dua kali tetap memicu change
+  openFile(file);
+});
+const pickFile = () => fileInputEl.click();
+document.getElementById('emptyOpenBtn').addEventListener('click', pickFile);
+document.getElementById('miOpen').addEventListener('click', pickFile);
+
+['dragenter', 'dragover'].forEach((type) => {
+  viewportEl.addEventListener(type, (e) => {
+    e.preventDefault();
+    viewportEl.classList.add('dragover');
+  });
+});
+['dragleave', 'drop'].forEach((type) => {
+  viewportEl.addEventListener(type, (e) => {
+    e.preventDefault();
+    if (type === 'dragleave' && e.relatedTarget && viewportEl.contains(e.relatedTarget)) return;
+    viewportEl.classList.remove('dragover');
+  });
+});
+viewportEl.addEventListener('drop', (e) => openFile(e.dataTransfer?.files?.[0]));
+
+// Menu bar: satu menu terbuka sekaligus, tertutup saat klik di luar atau Esc.
+const menus = Array.from(document.querySelectorAll('[data-menu]'));
+function closeMenus() { menus.forEach((m) => m.classList.remove('open')); }
+menus.forEach((menu) => {
+  menu.querySelector('.menuBtn').addEventListener('click', (e) => {
+    e.stopPropagation();
+    const wasOpen = menu.classList.contains('open');
+    closeMenus();
+    if (!wasOpen) menu.classList.add('open');
+  });
+  // Berpindah menu dengan hover hanya SETELAH satu menu dibuka, meniru perilaku menu bar
+  // desktop: sebelum ada yang terbuka, sekadar melewatkan kursor tidak membuka apa pun.
+  menu.querySelector('.menuBtn').addEventListener('mouseenter', () => {
+    if (!menus.some((m) => m.classList.contains('open'))) return;
+    closeMenus();
+    menu.classList.add('open');
+  });
+});
+document.addEventListener('click', closeMenus);
+document.querySelectorAll('.menuItem').forEach((item) => {
+  item.addEventListener('click', closeMenus);
+  // Item yang belum aktif diberi keterangan fase, bukan dibiarkan mati tanpa penjelasan.
+  const phase = item.dataset.phase;
+  if (phase && item.disabled) item.title = `Tersedia di Fase ${phase}`;
+});
+
+// --- Riwayat (Urungkan / Ulangi) ---
+//
+// Berbasis snapshot dokumen, bukan pasangan do/undo per operasi. Alasannya: dokumen ini
+// kecil (ratusan baris, bukan ratusan ribu), dan setiap operasi baru otomatis dapat undo
+// yang benar tanpa harus menulis kebalikannya — kebalikan yang salah tulis adalah sumber
+// bug undo yang paling umum dan paling sulit dilihat. Batas riwayat menjaga memori.
+const HISTORY_LIMIT = 60;
+let history = { past: [], future: [] };
+
+async function applyDocumentChange() {
+  // Selalu bangun ulang penuh dari dokumen, bukan menambal node yang berubah. Untuk model
+  // sebesar ini biayanya klon puluhan node (template sudah di-cache, tidak ada unduhan),
+  // dan imbalannya scene TIDAK MUNGKIN menyimpang dari dokumen — kelas bug tambal-sebagian
+  // yang paling mahal untuk dilacak nanti.
+  const keep = [...selection];
+  const result = await buildScene();
+  setSelection(keep.filter((id) => instances.has(id)));
+  updateDirtyMarker();
+  updateSelectionInfo(result.missing);
+  syncHistoryUI();
+  return result;
+}
+
+// Mutasi dijalankan berurutan, satu per satu. Membangun ulang scene itu async (template
+// bisa perlu dimuat), dan di tengahnya `instances` sengaja dikosongkan dulu — jadi operasi
+// kedua yang menyusul sebelum yang pertama selesai akan membaca keadaan setengah jadi dan
+// diam-diam tidak melakukan apa pun. Itu bukan skenario karangan: menekan Hapus dua kali
+// cepat, atau memilih warna sementara rebuild sebelumnya masih jalan, sudah cukup.
+let mutationQueue = Promise.resolve();
+function enqueue(task) {
+  mutationQueue = mutationQueue.then(task, task); // kegagalan satu operasi tidak boleh membekukan sisanya
+  return mutationQueue;
+}
+
+function commit(label, mutate) {
+  return enqueue(async () => {
+    const before = snapshotDocument(doc);
+    mutate();
+    history.past.push({ label, snapshot: before });
+    if (history.past.length > HISTORY_LIMIT) history.past.shift();
+    history.future.length = 0;
+    subfileContextCache = null; // dokumen berubah: konteks & template ikut kedaluwarsa
+    templateCache.clear();
+    await applyDocumentChange();
+  });
+}
+
+function undo() {
+  return enqueue(async () => {
+    if (!history.past.length) return;
+    const entry = history.past.pop();
+    history.future.push({ label: entry.label, snapshot: snapshotDocument(doc) });
+    restoreDocument(doc, entry.snapshot);
+    subfileContextCache = null;
+    templateCache.clear();
+    await applyDocumentChange();
+    setStatusText(`Diurungkan: ${entry.label}`);
+  });
+}
+
+function redo() {
+  return enqueue(async () => {
+    if (!history.future.length) return;
+    const entry = history.future.pop();
+    history.past.push({ label: entry.label, snapshot: snapshotDocument(doc) });
+    restoreDocument(doc, entry.snapshot);
+    subfileContextCache = null;
+    templateCache.clear();
+    await applyDocumentChange();
+    setStatusText(`Diulangi: ${entry.label}`);
+  });
+}
+
+function syncHistoryUI() {
+  const undoBtn = document.getElementById('miUndo');
+  const redoBtn = document.getElementById('miRedo');
+  if (undoBtn) {
+    undoBtn.disabled = !history.past.length;
+    undoBtn.title = history.past.length ? `Urungkan: ${history.past[history.past.length - 1].label}` : '';
+  }
+  if (redoBtn) {
+    redoBtn.disabled = !history.future.length;
+    redoBtn.title = history.future.length ? `Ulangi: ${history.future[history.future.length - 1].label}` : '';
+  }
+}
+
+/**
+ * Tanda "belum disimpan" digambar ulang bersama seluruh tab strip. Tab-nya dinamis sekarang
+ * (satu per lembar kerja), jadi menambal satu elemen tanda tidak lagi cukup — dan tandanya
+ * juga harus benar untuk tab yang TIDAK sedang aktif.
+ */
+function updateDirtyMarker() {
+  if (activeWs) activeWs.doc = doc;
+  renderTabs();
+}
+
+// --- Operasi pada keping terpilih ---
+const selectedRefsInOrder = () => [...selection]
+  .map((id) => nodeToRef.get(instances.get(id)))
+  .filter(Boolean);
+
+function deleteSelection() {
+  const refs = selectedRefsInOrder();
+  if (!refs.length) return Promise.resolve();
+  const ids = refs.map((r) => r.id);
+  return commit(`Hapus ${refs.length} piece`, () => removeRefs(doc, ids));
+}
+
+function duplicateSelection() {
+  const refs = selectedRefsInOrder();
+  if (!refs.length) return Promise.resolve();
+  const file = findFile(doc, editFileName) || doc.files[0];
+  const created = [];
+  return commit(`Duplikat ${refs.length} piece`, () => {
+    refs.forEach((ref) => {
+      const clone = addRef(doc, file, ref);
+      // Digeser satu stud supaya salinannya terlihat, bukan tersembunyi persis di bawah
+      // aslinya — kalau menumpuk, pengguna tidak tahu duplikatnya jadi atau tidak.
+      clone.pos.x += STUD_LDU;
+      created.push(clone.id);
+    });
+  }).then(() => setSelection(created));
+}
+
+function applyColourToSelection(code) {
+  const refs = selectedRefsInOrder();
+  if (!refs.length) return Promise.resolve();
+  const label = colourTable.get(String(code))?.name || `kode ${code}`;
+  return commit(`Ganti warna ${refs.length} piece ke ${label}`, () => {
+    refs.forEach((ref) => setRefColour(ref, code));
+  });
+}
+
+// --- Palet warna ---
+const paletteEl = document.getElementById('palette');
+const paletteGridEl = document.getElementById('paletteGrid');
+const paletteSearchEl = document.getElementById('paletteSearch');
+const paletteTitleEl = document.getElementById('paletteTitle');
+
+function renderPalette(filter = '') {
+  const q = filter.trim().toLowerCase();
+  const current = new Set(selectedRefsInOrder().map((r) => String(r.colour)));
+  paletteGridEl.innerHTML = '';
+  const entries = [...colourTable.entries()]
+    .filter(([code, info]) => !q || info.name.toLowerCase().includes(q) || code.includes(q))
+    .sort((a, b) => Number(a[0]) - Number(b[0]));
+  if (!entries.length) {
+    const note = document.createElement('div');
+    note.id = 'paletteEmpty';
+    note.textContent = 'Tidak ada warna yang cocok.';
+    paletteGridEl.appendChild(note);
+    return;
+  }
+  entries.forEach(([code, info]) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.style.background = info.hex;
+    btn.title = `${info.name} (kode ${code})`;
+    if (current.has(code)) btn.classList.add('current');
+    btn.addEventListener('click', () => {
+      closePalette();
+      applyColourToSelection(Number(code));
+    });
+    paletteGridEl.appendChild(btn);
+  });
+}
+
+function openPalette() {
+  if (!selection.size) return;
+  paletteTitleEl.textContent = `Ganti Warna — ${selection.size} piece terpilih`;
+  paletteSearchEl.value = '';
+  renderPalette();
+  paletteEl.style.display = 'grid';
+  paletteSearchEl.focus();
+}
+function closePalette() { paletteEl.style.display = 'none'; }
+const paletteOpen = () => paletteEl.style.display !== 'none';
+
+paletteSearchEl.addEventListener('input', () => renderPalette(paletteSearchEl.value));
+document.getElementById('paletteClose').addEventListener('click', closePalette);
+paletteEl.addEventListener('click', (e) => { if (e.target === paletteEl) closePalette(); });
+
+// --- Geser: gizmo X/Y/Z dengan snap kisi LDraw ---
+//
+// Snap-nya BEDA per sumbu, dan itu bukan pilihan gaya: kisi LEGO memang tidak seragam —
+// jarak stud 20 LDU secara horizontal, sedangkan tinggi satu plate 8 LDU (bata = 3 plate =
+// 24). TransformControls hanya punya satu nilai snap seragam (setTranslationSnap), jadi
+// snapnya dikerjakan sendiri di sini, di ruang LDraw, bukan diserahkan ke gizmo.
+const SNAP_HORIZONTAL_LDU = STUD_LDU; // 20
+const SNAP_VERTICAL_LDU = 8;          // tinggi satu plate
+
+const gizmo = new TransformControls(camera, renderer.domElement);
+gizmo.setMode('translate');
+gizmo.setSize(0.85);
+// Proxy hidup di ruang DUNIA, bukan sebagai anak `model`. `model` diputar 180° di X untuk
+// membalik Y-bawah milik LDraw, jadi gizmo yang menjadi anaknya akan menampilkan panah
+// atas-bawah terbalik terhadap yang dilihat pengguna. Dengan proxy di ruang dunia, panah
+// hijau selalu benar-benar ke atas layar, dan selisihnya dikonversi ke ruang LDraw di bawah.
+const gizmoProxy = new THREE.Object3D();
+scene.add(gizmoProxy);
+let gizmoDragStart = null; // { proxy: Vector3, refs: [{ref, pos}] }
+let gizmoAttached = false;
+
+// Selisih dunia -> selisih LDraw. `model.rotation.x = Math.PI` memetakan (x,y,z) menjadi
+// (x,-y,-z), jadi kebalikannya membalik Y DAN Z. Sempat mudah keliru hanya membalik Y.
+function worldDeltaToLdraw(d) {
+  return { x: d.x, y: -d.y, z: -d.z };
+}
+const snapTo = (value, step) => Math.round(value / step) * step;
+
+function selectionCentreWorld(out = new THREE.Vector3()) {
+  const box = new THREE.Box3();
+  selection.forEach((id) => {
+    const node = instances.get(id);
+    if (node) box.expandByObject(node);
+  });
+  return box.isEmpty() ? out.set(0, 0, 0) : box.getCenter(out);
+}
+
+function attachGizmo() {
+  if (!selection.size) { detachGizmo(); return; }
+  selectionCentreWorld(gizmoProxy.position);
+  gizmoProxy.rotation.set(0, 0, 0);
+  gizmoProxy.updateMatrixWorld(true);
+  if (!gizmoAttached) {
+    gizmo.attach(gizmoProxy);
+    scene.add(gizmo.getHelper ? gizmo.getHelper() : gizmo);
+    gizmoAttached = true;
+  }
+}
+
+function detachGizmo() {
+  if (!gizmoAttached) return;
+  gizmo.detach();
+  scene.remove(gizmo.getHelper ? gizmo.getHelper() : gizmo);
+  gizmoAttached = false;
+}
+
+let moveModeOn = false;
+function setMoveMode(on) {
+  moveModeOn = on && selection.size > 0;
+  const item = document.getElementById('miMoveGizmo');
+  if (item) item.textContent = moveModeOn ? 'Selesai Geser' : 'Geser';
+  if (item) { const k = document.createElement('kbd'); k.textContent = 'M'; item.appendChild(k); }
+  if (moveModeOn) attachGizmo(); else detachGizmo();
+}
+
+// Orbit harus mati selama pegangan gizmo ditarik, kalau tidak kamera ikut berputar sambil
+// keping digeser dan tidak ada yang bisa dikendalikan dengan tepat.
+gizmo.addEventListener('dragging-changed', (e) => {
+  controls.enabled = !e.value;
+  if (e.value) {
+    gizmoDragStart = {
+      proxy: gizmoProxy.position.clone(),
+      refs: selectedRefsInOrder().map((ref) => ({ ref, pos: { ...ref.pos } })),
+    };
+  } else if (gizmoDragStart) {
+    const moved = gizmoDragStart.refs.some(({ ref, pos }) => (
+      ref.pos.x !== pos.x || ref.pos.y !== pos.y || ref.pos.z !== pos.z
+    ));
+    if (moved) {
+      // Riwayat dicatat SEKALI per tarikan, bukan per frame: kembalikan dulu ke posisi
+      // awal lalu jalankan lewat commit(), supaya satu Ctrl+Z membatalkan seluruh
+      // gerakan itu — bukan memutar ulang puluhan langkah kecil.
+      const target = gizmoDragStart.refs.map(({ ref }) => ({ id: ref.id, pos: { ...ref.pos } }));
+      gizmoDragStart.refs.forEach(({ ref, pos }) => { ref.pos = { ...pos }; ref.dirty = false; });
+      const label = `Geser ${target.length} piece`;
+      commit(label, () => {
+        target.forEach(({ id, pos }) => {
+          const ref = refsOf(findFile(doc, editFileName) || doc.files[0]).find((r) => r.id === id);
+          if (ref) { ref.pos = { ...pos }; ref.dirty = true; }
+        });
+      }).then(() => { if (moveModeOn) attachGizmo(); });
+    }
+    gizmoDragStart = null;
+  }
+});
+
+gizmo.addEventListener('objectChange', () => {
+  if (!gizmoDragStart) return;
+  const worldDelta = gizmoProxy.position.clone().sub(gizmoDragStart.proxy);
+  const d = worldDeltaToLdraw(worldDelta);
+  const snapped = {
+    x: snapTo(d.x, SNAP_HORIZONTAL_LDU),
+    y: snapTo(d.y, SNAP_VERTICAL_LDU),
+    z: snapTo(d.z, SNAP_HORIZONTAL_LDU),
+  };
+  // Posisi ditulis ulang dari posisi AWAL setiap kali, bukan ditambahkan bertahap —
+  // menambahkan bertahap akan mengakumulasi pembulatan snap sepanjang tarikan.
+  gizmoDragStart.refs.forEach(({ ref, pos }) => {
+    ref.pos = { x: pos.x + snapped.x, y: pos.y + snapped.y, z: pos.z + snapped.z };
+    ref.dirty = true;
+    const node = instances.get(ref.id);
+    if (node) applyRefTransform(node, ref);
+  });
+  updateSelectionInfo();
+});
+
+// --- UI yang bergantung pada seleksi ---
+//
+// Satu tempat yang menyalakan/mematikan semuanya, dipanggil setiap seleksi berubah. Tanpa
+// ini setiap operasi baru harus ingat mengurus tombolnya sendiri, dan yang terlupa akan
+// tampak aktif padahal tidak melakukan apa pun.
+const focusButtons = [document.getElementById('navFocus'), document.getElementById('miFocus')];
+// Semua yang hanya bermakna kalau ada keping terpilih — satu daftar, jadi operasi baru
+// cukup ditambahkan di sini dan tidak bisa tertinggal dalam keadaan aktif-tapi-tak-berfungsi.
+const selectionOnlyItems = [
+  'miSelectSameColour', 'miColour', 'miMoveGizmo', 'miDelete', 'miDuplicate', 'miCopy',
+  'miRotateX', 'miRotateY', 'miRotateZ',
+  'actColour', 'actDelete', 'actDuplicate',
+].map((id) => document.getElementById(id));
+function syncSelectionDependentUI() {
+  const hasModel = !!model && instances.size > 0;
+  const hasSelection = selection.size > 0;
+  document.getElementById('miSelectAll').disabled = !hasModel;
+  document.getElementById('miDeselect').disabled = !hasSelection;
+  selectionOnlyItems.forEach((el) => { if (el) el.disabled = !hasSelection; });
+  // Tempel tidak butuh pilihan — hanya butuh isi clipboard dan dokumen tujuan.
+  const pasteBtn = document.getElementById('miPaste');
+  if (pasteBtn) {
+    pasteBtn.disabled = !clipboard || !clipboard.items.length || !doc;
+    pasteBtn.title = clipboard && clipboard.items.length
+      ? `Tempel ${clipboard.items.length} piece`
+      : 'Clipboard kosong';
+  }
+  ['miSave', 'miSaveAs'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !doc;
+  });
+  const closeWsBtn = document.getElementById('miCloseWs');
+  if (closeWsBtn) closeWsBtn.disabled = !activeWs;
+  const addBtn = document.getElementById('miAddModel');
+  if (addBtn) addBtn.disabled = !doc;
+  // Lepaskan Grup hanya bermakna kalau yang terpilih memang submodel — untuk part biasa
+  // tidak ada yang bisa dilepas.
+  const ungroupBtn = document.getElementById('miUngroup');
+  if (ungroupBtn) {
+    const groups = doc ? selectedRefsInOrder().filter((r) => isSubfileRef(doc, r.file)).length : 0;
+    ungroupBtn.disabled = groups === 0;
+    ungroupBtn.title = groups ? `Lepaskan ${groups} grup menjadi keping masing-masing` : 'Pilih grup/submodel dulu';
+  }
+  // Gizmo tidak boleh tertinggal menggantung di tempat keping yang sudah tidak terpilih.
+  if (!hasSelection) setMoveMode(false);
+  else if (moveModeOn) attachGizmo();
+  // Fokus ke Pilihan tetap berguna tanpa seleksi — jatuh ke seluruh model — jadi cukup
+  // butuh model, dan judulnya menjelaskan mana yang sedang berlaku.
+  focusButtons.forEach((el) => {
+    if (!el) return;
+    el.disabled = !hasModel;
+    el.title = hasSelection ? 'Fokus ke Pilihan (F)' : 'Fokus ke seluruh model (F)';
+  });
+}
+
+/** Bingkai ulang kamera ke keping terpilih, atau ke seluruh model kalau belum ada pilihan. */
+function focusSelection() {
+  if (!model) return;
+  const box = new THREE.Box3();
+  if (selection.size) {
+    selection.forEach((id) => {
+      const node = instances.get(id);
+      if (node) box.expandByObject(node);
+    });
+  }
+  if (box.isEmpty()) box.setFromObject(model);
+  // `setFit` sengaja TIDAK dipakai: 100% harus tetap berarti "seluruh model terlihat",
+  // kalau tidak, angka zoom akan berubah artinya setiap kali fokus dipindah ke satu keping.
+  frameBox(box);
+}
+
+const ZOOM_BUTTON_STEP = 1.25;
+document.getElementById('navZoomIn').addEventListener('click', () => nudgeZoom(1 / ZOOM_BUTTON_STEP));
+document.getElementById('navZoomOut').addEventListener('click', () => nudgeZoom(ZOOM_BUTTON_STEP));
+document.getElementById('miZoomIn').addEventListener('click', () => nudgeZoom(1 / ZOOM_BUTTON_STEP));
+document.getElementById('miZoomOut').addEventListener('click', () => nudgeZoom(ZOOM_BUTTON_STEP));
+document.getElementById('navReset').addEventListener('click', resetView);
+document.getElementById('miReset').addEventListener('click', resetView);
+document.getElementById('navFocus').addEventListener('click', focusSelection);
+document.getElementById('miFocus').addEventListener('click', focusSelection);
+document.getElementById('miSelectAll').addEventListener('click', selectAll);
+document.getElementById('miSelectSameColour').addEventListener('click', selectSameColour);
+document.getElementById('miDeselect').addEventListener('click', clearSelection);
+document.getElementById('miUndo').addEventListener('click', undo);
+document.getElementById('miRedo').addEventListener('click', redo);
+document.getElementById('miDelete').addEventListener('click', deleteSelection);
+document.getElementById('miDuplicate').addEventListener('click', duplicateSelection);
+document.getElementById('miColour').addEventListener('click', openPalette);
+document.getElementById('miMoveGizmo').addEventListener('click', () => setMoveMode(!moveModeOn));
+document.getElementById('actColour').addEventListener('click', openPalette);
+document.getElementById('actDelete').addEventListener('click', deleteSelection);
+document.getElementById('actDuplicate').addEventListener('click', duplicateSelection);
+document.getElementById('miCopy').addEventListener('click', copySelection);
+document.getElementById('miPaste').addEventListener('click', pasteClipboard);
+document.getElementById('miNewWs').addEventListener('click', newWorkspace);
+document.getElementById('newTabBtn').addEventListener('click', newWorkspace);
+document.getElementById('miCloseWs').addEventListener('click', () => { if (activeWs) closeWorkspace(activeWs); });
+document.getElementById('miSave').addEventListener('click', () => saveActive());
+document.getElementById('miSaveAs').addEventListener('click', () => saveActive({ askName: true }));
+document.getElementById('miUngroup').addEventListener('click', ungroupSelection);
+document.getElementById('miRotateY').addEventListener('click', () => rotateSelection('y'));
+document.getElementById('miRotateX').addEventListener('click', () => rotateSelection('x'));
+document.getElementById('miRotateZ').addEventListener('click', () => rotateSelection('z'));
+
+const addModelInputEl = document.getElementById('addModelInput');
+document.getElementById('miAddModel').addEventListener('click', () => addModelInputEl.click());
+addModelInputEl.addEventListener('change', () => {
+  const file = addModelInputEl.files?.[0];
+  addModelInputEl.value = '';
+  addModelToWorkspace(file);
+});
+
+function toggleGrid() {
+  if (!gridHelper) return;
+  gridHelper.visible = !gridHelper.visible;
+  gridMenuItemEl.textContent = gridHelper.visible ? 'Sembunyikan Petak' : 'Tampilkan Petak';
+  const kbd = document.createElement('kbd');
+  kbd.textContent = 'G';
+  gridMenuItemEl.appendChild(kbd);
+}
+gridMenuItemEl.addEventListener('click', toggleGrid);
+
+window.addEventListener('keydown', (e) => {
+  const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || '');
+  if (typing) return;
+  if (e.code === 'Space') {
+    e.preventDefault(); // kalau tidak, spasi menekan tombol yang sedang fokus
+    setPanOverride(true);
+    return;
+  }
+  if (e.key === 'Escape') {
+    // Esc melepas satu lapis keadaan sekaligus, dari yang paling "di depan": palet dulu,
+    // lalu menu, baru pilihan. Kalau semuanya dilepas bersamaan, menutup palet akan ikut
+    // menghapus pilihan yang baru saja mau diwarnai.
+    if (paletteOpen()) { closePalette(); return; }
+    const menuOpen = menus.some((m) => m.classList.contains('open'));
+    closeMenus();
+    if (menuOpen) return;
+    if (moveModeOn) { setMoveMode(false); return; }
+    clearSelection();
+    return;
+  }
+  if (e.ctrlKey || e.metaKey) {
+    const key = e.key.toLowerCase();
+    if (key === 'o') { e.preventDefault(); pickFile(); }
+    else if (key === 'a') { e.preventDefault(); selectAll(); }
+    else if (key === 'd') { e.preventDefault(); duplicateSelection(); }
+    else if (key === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
+    else if (key === 'y') { e.preventDefault(); redo(); }
+    else if (key === 'c') { e.preventDefault(); copySelection(); }
+    else if (key === 'v') { e.preventDefault(); pasteClipboard(); }
+    else if (key === 'g' && e.shiftKey) { e.preventDefault(); ungroupSelection(); }
+    else if (key === 'n') { e.preventDefault(); newWorkspace(); }
+    else if (key === 'w') { e.preventDefault(); if (activeWs) closeWorkspace(activeWs); }
+    else if (key === 's') { e.preventDefault(); saveActive({ askName: e.shiftKey }); }
+    return;
+  }
+  switch (e.key) {
+    case '+': case '=': nudgeZoom(1 / ZOOM_BUTTON_STEP); break;
+    case '-': case '_': nudgeZoom(ZOOM_BUTTON_STEP); break;
+    case 'Home': resetView(); break;
+    case 'g': case 'G': toggleGrid(); break;
+    case 'f': case 'F': focusSelection(); break;
+    case 'm': case 'M': setMoveMode(!moveModeOn); break;
+    case 'r': case 'R':
+      // Satu tombol, tiga sumbu lewat pengubah — memutar hampir selalu berarti "putar tegak",
+      // jadi itu yang dapat tombol polosnya.
+      rotateSelection(e.shiftKey ? 'x' : (e.altKey ? 'z' : 'y'));
+      break;
+    case 'Delete': case 'Backspace': e.preventDefault(); deleteSelection(); break;
+    default: break;
+  }
+});
+window.addEventListener('keyup', (e) => {
+  if (e.code === 'Space') setPanOverride(false);
+});
+// Melepas spasi di luar jendela tidak menghasilkan keyup — tanpa ini, kontrol bisa
+// tertinggal dalam mode geser setelah pengguna berpindah aplikasi.
+window.addEventListener('blur', () => setPanOverride(false));
+
+function resize() {
+  const w = viewportEl.clientWidth;
+  const h = viewportEl.clientHeight;
+  if (!w || !h) return;
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  renderer.setSize(w, h, false);
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Lembar kerja pertama dibuat sejak awal, kosong: dengan begitu tidak ada keadaan khusus
+// "belum ada lembar kerja" yang harus ditangani di mana-mana — Tempel, Simpan, dan tab strip
+// semuanya bekerja dengan aturan yang sama sejak halaman terbuka.
+newWorkspace();
+
+// Keadaan awal: belum ada model dan belum ada pilihan, jadi semua tombol yang butuh salah
+// satunya harus sudah mati sejak halaman terbuka — bukan menunggu interaksi pertama.
+syncSelectionDependentUI();
+syncHistoryUI();
+
+// Angka zoom hanya ditulis ke DOM saat jaraknya benar-benar berubah — orbit dan pan
+// tidak mengubah jarak, jadi menulis ulang tiap frame hanya menambah kerja layout gratis.
+let lastZoomDistance = -1;
+function tick() {
+  requestAnimationFrame(tick);
+  applySmoothedZoom();
+  controls.update();
+  const distance = camera.position.distanceTo(controls.target);
+  if (Math.abs(distance - lastZoomDistance) > 1e-3) {
+    lastZoomDistance = distance;
+    updateZoomReadout();
+  }
+  renderer.render(scene, camera);
+}
+tick();
+
+// Dibuka lewat hook debug supaya bisa diuji otomatis (Playwright) tanpa dialog berkas,
+// dan supaya keadaan kamera bisa diperiksa dari luar seperti di viewer.
+window.__editor = {
+  THREE, scene, camera, controls, renderer,
+  get model() { return model; },
+  get modelText() { return modelText; },
+  get modelName() { return modelName; },
+  get doc() { return doc; },
+  get editFileName() { return editFileName; },
+  get instanceCount() { return instances.size; },
+  get selection() { return [...selection]; },
+  get selectedRefs() {
+    return [...selection].map((id) => {
+      const ref = nodeToRef.get(instances.get(id));
+      return ref ? { id: ref.id, file: ref.file, colour: ref.colour, pos: { ...ref.pos } } : null;
+    }).filter(Boolean);
+  },
+  get statusText() { return selInfoEl.textContent; },
+  serialize: () => serializeDocument(doc),
+  probeTemplate: (file, colour) => getPartTemplate(file, colour),
+  refList: () => refsOf(findFile(doc, editFileName) || doc.files[0])
+    .map((r) => ({ id: r.id, file: r.file, colour: r.colour, pos: { ...r.pos }, dirty: r.dirty })),
+  setSelection, toggleSelection, selectAll, selectSameColour, clearSelection, focusSelection,
+  deleteSelection, duplicateSelection, applyColourToSelection, undo, redo,
+  copySelection, pasteClipboard, newWorkspace, saveActive,
+  ungroupSelection, rotateSelection,
+  addModelText: async (text, name) => {
+    // Jalur yang sama dengan menu "Tambahkan MPD", tapi menerima teks langsung supaya bisa
+    // diuji tanpa dialog berkas.
+    await addModelToWorkspace({ name, text: async () => text });
+    return temporaryGroupId;
+  },
+  get temporaryGroupId() { return temporaryGroupId; },
+  simulateEmptyClick: () => {
+    if (temporaryGroupId !== null && selection.has(temporaryGroupId)) return ungroupSelection();
+    clearSelection();
+    return Promise.resolve();
+  },
+  closeWorkspace: (id) => {
+    const ws = workspaces.find((w) => w.id === id) || activeWs;
+    if (ws) closeWorkspace(ws);
+  },
+  activateWorkspace: (id) => {
+    const ws = workspaces.find((w) => w.id === id);
+    if (ws) activateWorkspace(ws);
+    return !!ws;
+  },
+  get workspaces() {
+    return workspaces.map((w) => ({
+      id: w.id, label: w.label, active: w === activeWs,
+      refs: w.doc ? refsOf(findFile(w.doc, w.editFileName) || w.doc.files[0] || { items: [] }).length : 0,
+      instances: w === activeWs ? instances.size : w.instances.size,
+      selection: w === activeWs ? selection.size : w.selection.size,
+      historyPast: (w === activeWs ? history : w.history).past.length,
+      dirty: wsIsDirty(w),
+      camPos: (w === activeWs ? camera.position : w.camPos).toArray().map((v) => +v.toFixed(2)),
+      camTarget: (w === activeWs ? controls.target : w.camTarget).toArray().map((v) => +v.toFixed(2)),
+    }));
+  },
+  get activeWorkspaceId() { return activeWs ? activeWs.id : null; },
+  get clipboard() { return clipboard ? { count: clipboard.items.length, from: clipboard.sourceWorkspaceId } : null; },
+  setMoveMode: (on) => setMoveMode(on),
+  get moveMode() { return moveModeOn; },
+  get historyDepth() { return { past: history.past.length, future: history.future.length }; },
+  get isDirty() { return doc ? serializeDocument(doc) !== modelText.replace(/\r\n?/g, '\n') : false; },
+  get colourCount() { return colourTable.size; },
+  // Untuk uji gizmo tanpa harus menggerakkan mouse di atas pegangan 3D-nya.
+  simulateGizmoDrag: (worldDelta) => {
+    if (!selection.size) return null;
+    gizmoDragStart = {
+      proxy: gizmoProxy.position.clone(),
+      refs: selectedRefsInOrder().map((ref) => ({ ref, pos: { ...ref.pos } })),
+    };
+    gizmoProxy.position.add(new THREE.Vector3(worldDelta.x || 0, worldDelta.y || 0, worldDelta.z || 0));
+    gizmo.dispatchEvent({ type: 'objectChange' });
+    gizmo.dispatchEvent({ type: 'dragging-changed', value: false });
+    return true;
+  },
+  loadText,
+  resetView,
+  nudgeZoom,
+  get zoomPercent() { return Math.round((fitDistance / (camera.position.distanceTo(controls.target) || 1)) * 100); },
+  get limits() { return { min: controls.minDistance, max: controls.maxDistance, fit: fitDistance }; },
+};
