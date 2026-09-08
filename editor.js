@@ -1725,6 +1725,7 @@ function loadPartCatalog() {
       .then(([data]) => (data.parts || []).map((p) => ({
         id: p.id,
         desc: p.desc || p.id,
+        category: p.category || 'other',
         dim: p.studsX && p.studsZ ? `${p.studsX}×${p.studsZ}` : '',
         // Katalog memuat 6267 part sementara salinan lokal hanya ~1268; sisanya diambil
         // dari CDN saat dipakai. Ditandai di daftar karena tanpa koneksi part seperti itu
@@ -2219,7 +2220,9 @@ const dockEl = document.getElementById('partDock');
 const dockListEl = document.getElementById('dockList');
 const dockSearchEl = document.getElementById('dockSearch');
 const dockNoteEl = document.getElementById('dockNote');
-const DOCK_RESULT_LIMIT = 60; // tiap baris merender gambar 3D; 60 sudah cukup panjang untuk digulir
+const dockCategoryEl = document.getElementById('dockCategory');
+// Gambar dirender hanya untuk baris yang terlihat, jadi daftar panjang tidak mahal.
+const DOCK_RESULT_LIMIT = 250;
 
 const dockOpen = () => !!dockEl && !dockEl.hidden;
 
@@ -2230,6 +2233,12 @@ function setDockOpen(on) {
   // tahu sendiri.
   resize();
   if (on) {
+    // Lembar kerja kosong tidak punya "part yang dipakai", dan daftar kosong adalah hal
+    // pertama yang dilihat orang yang justru ingin merakit dari nol. Untuk kasus itu
+    // panel dibuka pada kategori Bata.
+    const file = doc ? (findFile(doc, editFileName) || doc.files[0]) : null;
+    const adaPart = !!file && refsOf(file).some((r) => !isSubfileRef(doc, r.file));
+    if (!adaPart && dockCategoryEl.value === 'used') dockCategoryEl.value = 'brick';
     dockSearchEl.focus();
     loadPartCatalog().then((catalog) => { if (dockOpen()) renderDockList(catalog, dockSearchEl.value); })
       .catch(() => { dockNoteEl.textContent = 'Katalog part tidak bisa dimuat.'; });
@@ -2238,36 +2247,45 @@ function setDockOpen(on) {
 
 function renderDockList(catalog, filter) {
   const q = String(filter || '').trim().toLowerCase();
+  const cat = dockCategoryEl.value;
   dockListEl.innerHTML = '';
+
+  const usedCounts = new Map();
+  const file = doc ? (findFile(doc, editFileName) || doc.files[0]) : null;
+  (file ? refsOf(file) : []).forEach((ref) => {
+    if (isSubfileRef(doc, ref.file)) return;
+    usedCounts.set(ref.file, (usedCounts.get(ref.file) || 0) + 1);
+  });
+
   let rows;
-  if (!q) {
-    // Tanpa kata kunci: part yang sudah dipakai di lembar kerja ini. Untuk menambah, itu
-    // hampir selalu yang dicari - keping yang sepadan dengan model biasanya sudah ada.
-    const used = new Map();
-    const file = doc ? (findFile(doc, editFileName) || doc.files[0]) : null;
-    (file ? refsOf(file) : []).forEach((ref) => {
-      if (isSubfileRef(doc, ref.file)) return;
-      used.set(ref.file, (used.get(ref.file) || 0) + 1);
-    });
+  if (cat === 'used' && !q) {
     const byId = new Map(catalog.map((p) => [p.id.toLowerCase(), p]));
-    rows = [...used.entries()].sort((a, b) => b[1] - a[1]).map(([file, n]) => {
-      const hit = byId.get(file.toLowerCase());
-      return { id: file, desc: hit ? hit.desc : file, dim: `${n}×`, local: true };
+    rows = [...usedCounts.entries()].sort((a, b) => b[1] - a[1]).map(([id, n]) => {
+      const hit = byId.get(id.toLowerCase());
+      return { id, desc: hit ? hit.desc : id, note: `${n}×`, local: true };
     });
     dockNoteEl.textContent = rows.length
-      ? `${rows.length} part dari lembar kerja ini · ketik untuk cari di katalog`
-      : 'Ketik untuk mencari part.';
+      ? `${rows.length} part dari lembar kerja ini`
+      : 'Lembar kerja ini masih kosong — pilih kategori lain, atau ketik untuk mencari.';
   } else {
-    const all = catalog.filter((p) => p.hay.includes(q));
-    rows = all.slice(0, DOCK_RESULT_LIMIT);
-    dockNoteEl.textContent = all.length > rows.length
-      ? `${rows.length} dari ${all.length} hasil` : `${all.length} hasil`;
+    const pool = cat === 'all' || cat === 'used' ? catalog : catalog.filter((p) => (p.category || 'other') === cat);
+    const hits = q ? pool.filter((p) => p.hay.includes(q)) : pool;
+    // Yang ada salinan lokalnya didahulukan: part itu muncul seketika dan tetap bekerja
+    // tanpa internet, sementara sisanya harus diunduh saat dipakai.
+    const sorted = [...hits].sort((a, b) => (b.local ? 1 : 0) - (a.local ? 1 : 0) || a.id.localeCompare(b.id));
+    rows = sorted.slice(0, DOCK_RESULT_LIMIT).map((p) => ({
+      id: p.id, desc: p.desc, note: p.local ? '' : 'unduh', local: p.local,
+    }));
+    dockNoteEl.textContent = hits.length > rows.length
+      ? `${rows.length} dari ${hits.length} part — persempit dengan kata kunci`
+      : `${hits.length} part`;
   }
+
   if (!rows.length) { dockNoteEl.textContent = 'Tidak ada part yang cocok.'; return; }
   rows.forEach((row) => {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.title = `${row.id} — ${row.desc}${row.local ? '' : ' (perlu unduh)'}`;
+    btn.title = `${row.id} — ${row.desc}${row.local ? '' : ' (diambil dari internet saat dipakai)'}`;
     const img = document.createElement('img');
     img.className = 'thumb pending';
     img.alt = '';
@@ -2276,7 +2294,7 @@ function renderDockList(catalog, filter) {
     text.className = 'dockText';
     const d = document.createElement('span'); d.className = 'dockDesc'; d.textContent = row.desc;
     const i = document.createElement('span'); i.className = 'dockId';
-    i.textContent = row.dim ? `${row.id} · ${row.dim}` : row.id;
+    i.textContent = row.note ? `${row.id} · ${row.note}` : row.id;
     text.append(d, i);
     btn.append(img, text);
     btn.addEventListener('click', () => addPartToDocument(row.id));
@@ -2285,6 +2303,9 @@ function renderDockList(catalog, filter) {
   });
 }
 
+dockCategoryEl.addEventListener('change', () => {
+  loadPartCatalog().then((catalog) => { if (dockOpen()) renderDockList(catalog, dockSearchEl.value); }).catch(() => {});
+});
 dockSearchEl.addEventListener('input', () => {
   loadPartCatalog().then((catalog) => { if (dockOpen()) renderDockList(catalog, dockSearchEl.value); }).catch(() => {});
 });

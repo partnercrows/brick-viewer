@@ -182,7 +182,7 @@
       color: var(--ink-dim); cursor: pointer; padding: 2px 6px; border-radius: 6px;
     }
     .dockHead .close:hover { background: rgba(0, 0, 0, 0.08); }
-    #dockSearch { font: inherit; padding: 7px 9px; border: 1px solid var(--bar-border); border-radius: 8px; }
+    #dockSearch, #dockCategory { font: inherit; padding: 7px 9px; border: 1px solid var(--bar-border); border-radius: 8px; background: #fff; width: 100%; }
     #dockNote { color: var(--ink-dim); font-size: 11.5px; }
     #dockList { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
     #dockList button {
@@ -543,6 +543,20 @@
           <h2>Tambah Piece</h2>
           <button class="close" type="button" id="dockClose" title="Tutup panel">×</button>
         </div>
+        <select id="dockCategory">
+          <option value="used">Dipakai di lembar kerja ini</option>
+          <option value="brick">Bata (Brick)</option>
+          <option value="plate">Plate</option>
+          <option value="tile">Tile</option>
+          <option value="slope">Slope</option>
+          <option value="technic">Technic</option>
+          <option value="wheel">Roda &amp; ban</option>
+          <option value="window">Jendela</option>
+          <option value="door">Pintu</option>
+          <option value="arch">Lengkung</option>
+          <option value="other">Lainnya</option>
+          <option value="all">Semua part</option>
+        </select>
         <input id="dockSearch" type="text" placeholder="Cari part..." autocomplete="off" />
         <div id="dockNote"></div>
         <div id="dockList"></div>
