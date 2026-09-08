@@ -159,8 +159,23 @@ function basenameOf(ref) {
   return slash >= 0 ? ref.slice(slash + 1) : ref;
 }
 
+// Nama sub-berkas milik dokumen MPD yang sedang dibuka. Diisi oleh pemanggil sebelum
+// profil diminta; kosong berarti perilaku lama persis.
+//
+// Tanpa ini nama submodel MPD tidak bisa dibedakan dari nama part, jadi setiap satu di
+// antaranya menghabiskan empat permintaan CDN yang pasti 404. Terukur pada Vespa 10298: itu
+// sebagian besar dari 134 kegagalan yang tersisa setelah loader-nya sendiri diperbaiki.
+// Jawabannya bukan menebak dari bentuk namanya - dokumen tahu persis apa isinya.
+let documentSubfileNames = new Set();
+export function setDocumentSubfileNames(names) {
+  documentSubfileNames = new Set([...(names || [])].map(normalizeRef));
+}
+
 async function fetchDat(ref) {
   const key = normalizeRef(ref);
+  // Definisi ada di dalam dokumen, bukan di library: tidak ada yang bisa diambil, dan
+  // part itu memang tidak menyumbang konektor (reason: inline-submodel).
+  if (documentSubfileNames.has(key)) return null;
   if (textCache.has(key)) return textCache.get(key);
   const promise = (async () => {
     await localLdrawManifestReady;

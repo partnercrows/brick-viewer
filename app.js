@@ -8,7 +8,7 @@ import { computeAABB, detectOverlaps, detectFloating, findRestingSurfaceY, xzOve
 import {
   KIND, kindsMate, isAxialKind, deriveSocketField, getConnectorProfile,
   ensureConnectorProfiles, primeFromParts, partFileName, connectorStats,
-  resolveLocalLdrawPath,
+  resolveLocalLdrawPath, setDocumentSubfileNames,
 } from './connectors.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
@@ -29,6 +29,53 @@ let sequentialOverlap = 0.15; // mutable — build-style presets tune this
 // `6015s01.dat`. Redirect only that subpart naming pattern; ordinary parts must
 // continue resolving from `parts/` and primitives from `p/`.
 const ldrawLoadingManager = new THREE.LoadingManager();
+// --- Sub-berkas MPD disajikan dari memori, bukan dari jaringan ---
+//
+// MPD LEGO asli menamai submodelnya dengan awalan gaya subpart, misalnya
+// `0 FILE s\10298 - 3660bs01.dat`, dan rujukannya sama persis. LDrawLoader tetap membuang
+// awalan `s\` lalu mencari berkas itu ke internet. Terukur pada samples/10298-1 vespa.mpd:
+// 436 permintaan 404, hampir semuanya untuk sub-berkas yang sejak awal ADA di dalam berkas
+// yang sedang dibuka, dan modelnya tidak selesai disiapkan dalam 180 detik.
+//
+// Perbaikan yang sama sudah terbukti di editor. Nama dokumen sengaja menang atas part
+// library bernama sama: begitulah arti definisi inline di MPD.
+let mpdSubfileBlobs = null;
+const normaliseMpdKey = (name) => String(name)
+  .replace(/\\/g, '/')
+  .replace(/^(?:parts\/|p\/|s\/)+/i, '')
+  .toLowerCase();
+
+function releaseMpdSubfiles() {
+  if (!mpdSubfileBlobs) return;
+  mpdSubfileBlobs.forEach((url) => URL.revokeObjectURL(url));
+  mpdSubfileBlobs = null;
+}
+
+function registerMpdSubfiles(text) {
+  releaseMpdSubfiles();
+  const lines = String(text).replace(/\r\n?/g, '\n').split('\n');
+  const map = new Map();
+  let name = null;
+  let buf = [];
+  const rawNames = [];
+  const flush = () => {
+    if (!name) return;
+    rawNames.push(name);
+    map.set(normaliseMpdKey(name), URL.createObjectURL(new Blob([`${buf.join('\n')}\n`], { type: 'text/plain' })));
+  };
+  lines.forEach((line) => {
+    const m = line.trim().match(/^0\s+FILE\s+(.+)$/i);
+    if (m) { flush(); name = m[1].trim(); buf = [line]; return; }
+    if (name) buf.push(line);
+  });
+  flush();
+  if (map.size) mpdSubfileBlobs = map;
+  // connectors.js mengambil berkas part sendiri, di luar loading manager, jadi ia perlu
+  // diberi tahu nama mana yang milik dokumen - kalau tidak, tiap nama menghabiskan empat
+  // permintaan CDN yang pasti gagal.
+  setDocumentSubfileNames(rawNames);
+}
+
 ldrawLoadingManager.setURLModifier((url) => {
   const match = url.match(/(\/complete\/ldraw\/parts\/)([^/]*s\d+\.dat)(?=\?|$)/i);
   const cdnUrl = (!match || match[1].endsWith('/parts/s/')) ? url : url.replace(match[1], `${match[1]}s/`);
@@ -37,9 +84,20 @@ ldrawLoadingManager.setURLModifier((url) => {
   const relPath = relMatch && relMatch[1];
   if (!relPath) return cdnUrl;
 
+  const own = mpdSubfileBlobs && mpdSubfileBlobs.get(normaliseMpdKey(decodeURIComponent(relPath)));
+  if (own) return own;
+
   const localHit = resolveLocalLdrawPath(relPath);
   if (localHit) return `ldraw-library/${localHit}`;
-  return cdnUrl;
+  // Jalur untuk CDN dirapikan juga, bukan hanya jalur pencarian lokal. LDrawLoader menebak
+  // lokasi berkas dengan MENUMPUK awalan (`parts/p/48/x.dat`, `parts/parts/s/x.dat`);
+  // tebakan seperti itu 404 di mana pun, jadi loader tidak pernah sampai ke tebakan
+  // berikutnya yang benar. Yang dibuang hanya tumpukannya - awalan terakhir dipertahankan.
+  const canonical = relPath.replace(/^((?:(?:parts|p)\/)+)/i, (run) => {
+    const segs = run.replace(/\/$/, '').split('/');
+    return `${segs[segs.length - 1]}/`;
+  });
+  return canonical === relPath ? cdnUrl : cdnUrl.replace(relPath, canonical);
 });
 const ASPECT_PRESETS = {
   '9:16': { w: 1080, h: 1920 },
@@ -465,7 +523,11 @@ const skySphere = new THREE.Mesh(new THREE.SphereGeometry(SKY_RADIUS, 32, 16), s
 skySphere.renderOrder = -1000;
 scene.add(skySphere);
 
-const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 5000);
+// far = SKY_RADIUS * 1.2, bukan 5000. Bola langit berjari-jari 12000, jadi dengan far 5000
+// ia ada DI LUAR jangkauan kamera dan layar tampak hitam pekat sampai sebuah model dibingkai
+// - saat itu barulah frameCameraToBox menaikkan far. Nilai awalnya kini sama dengan nilai
+// yang toh dipakai aplikasi ini sepanjang waktu setelah model pertama dimuat.
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, SKY_RADIUS * 1.2);
 camera.position.set(150, 150, 250);
 
 const renderer = new THREE.WebGLRenderer({
@@ -935,6 +997,41 @@ function setStatus(text, state) {
   statusPillEl.textContent = text;
   statusPillEl.classList.remove('state-loading', 'state-ready', 'state-error', 'state-recording');
   if (state) statusPillEl.classList.add(`state-${state}`);
+}
+
+// --- Indikator pemuatan di atas kanvas ---
+//
+// Pil status di dalam panel menulis "Memuat model..." tapi panelnya bisa diciutkan, dan
+// pada model besar tidak ada apa pun di layar selama puluhan detik. Overlay ini memakai
+// gaya yang sama dengan editor (satu definisi di ui-bricks.css) supaya berpindah antara
+// kedua halaman tidak terasa seperti berpindah aplikasi.
+const loadingOverlayEl = document.getElementById('loadingOverlay');
+const loadingTextEl = document.getElementById('loadingText');
+const loadingBarEl = document.getElementById('loadingBar');
+let loadingTicker = null;
+
+function showLoading(text) {
+  if (!loadingOverlayEl) return;
+  loadingTextEl.textContent = text;
+  loadingOverlayEl.style.display = 'grid';
+  // LDrawLoader tidak melaporkan kemajuan per berkas, jadi bilahnya merayap menuju 90%
+  // dan baru penuh saat parse selesai. Ini isyarat "masih bekerja", bukan klaim tahu
+  // sudah sampai mana - karena itu ia tidak pernah sampai 100% sendiri.
+  let pct = 0;
+  clearInterval(loadingTicker);
+  loadingBarEl.style.width = '0%';
+  loadingTicker = setInterval(() => {
+    pct += Math.max(0.4, (90 - pct) * 0.04);
+    loadingBarEl.style.width = `${Math.min(90, pct)}%`;
+  }, 120);
+}
+
+function hideLoading() {
+  if (!loadingOverlayEl) return;
+  clearInterval(loadingTicker);
+  loadingTicker = null;
+  loadingBarEl.style.width = '100%';
+  loadingOverlayEl.style.display = 'none';
 }
 
 function frameCameraToBox(box) {
@@ -5517,7 +5614,9 @@ function applyColorTheme(root, themeKey) {
 // --- Loading ---
 function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
   setStatus('Memuat model...', 'loading');
+  showLoading(`Memuat ${fileLabel || 'model'}`);
 
+  registerMpdSubfiles(text);
   const loader = new LDrawLoader(ldrawLoadingManager);
   loader.smoothNormals = true;
   loader.setPartsLibraryPath(PARTS_LIBRARY_PATH);
@@ -5545,6 +5644,7 @@ function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
       loader.parse(
         text,
         (group) => {
+          hideLoading();
           group.rotation.x = Math.PI; // LDraw uses Y-down; flip for a natural upright view
           group.traverse((node) => {
             if (node.isMesh) node.castShadow = true;
@@ -5555,6 +5655,7 @@ function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
           if (opts.skipPreview) commitPendingImport();
         },
         (err) => {
+          hideLoading();
           console.error(err);
           setStatus('Gagal memuat model. Cek console (F12) untuk detail.', 'error');
         }
