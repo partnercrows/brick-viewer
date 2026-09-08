@@ -162,6 +162,47 @@
     #paletteEmpty { color: var(--ink-dim); padding: 8px 2px; }
 
 
+
+    /* --- Area kerja: viewport + panel kanan ---
+       Panel MENYUSUTKAN viewport, tidak menutupinya - itu bedanya dengan dialog, dan itu
+       yang membuat memilih part sambil melihat model jadi mungkin. */
+    #workarea { display: flex; flex: 1; min-height: 0; }
+    #partDock {
+      flex: 0 0 264px; min-width: 0; display: flex; flex-direction: column; gap: 8px;
+      padding: 10px; background: var(--bar); border-left: 1px solid var(--bar-border);
+    }
+    /* Wajib: aturan id di atas menyetel display:flex, dan itu MENGALAHKAN display:none
+       bawaan atribut [hidden] - panelnya tetap memakan 264px meski tersembunyi. Terukur:
+       viewport 1036px baik sebelum maupun sesudah panel dibuka, di jendela selebar 1300. */
+    #partDock[hidden] { display: none; }
+    .dockHead { display: flex; align-items: center; justify-content: space-between; }
+    .dockHead h2 { margin: 0; font-size: 13px; }
+    .dockHead .close {
+      appearance: none; border: 0; background: transparent; font-size: 18px; line-height: 1;
+      color: var(--ink-dim); cursor: pointer; padding: 2px 6px; border-radius: 6px;
+    }
+    .dockHead .close:hover { background: rgba(0, 0, 0, 0.08); }
+    #dockSearch { font: inherit; padding: 7px 9px; border: 1px solid var(--bar-border); border-radius: 8px; }
+    #dockNote { color: var(--ink-dim); font-size: 11.5px; }
+    #dockList { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 4px; }
+    #dockList button {
+      appearance: none; cursor: pointer; font: inherit; text-align: left;
+      display: flex; align-items: center; gap: 9px; padding: 5px 7px;
+      border: 1px solid var(--bar-border); border-radius: 9px; background: #fff;
+    }
+    #dockList button:hover { border-color: var(--accent); background: rgba(47, 125, 216, 0.08); }
+    #dockList .thumb {
+      width: 44px; height: 44px; flex: none; border-radius: 7px; object-fit: contain;
+      background: #eef1f5; border: 1px solid rgba(0, 0, 0, 0.06);
+    }
+    /* Kotak kosong sampai gambarnya selesai dirender, bukan ikon rusak. */
+    #dockList .thumb.pending { background: repeating-linear-gradient(45deg, #eef1f5, #eef1f5 6px, #e4e8ee 6px, #e4e8ee 12px); }
+    #dockList .thumb.missing { background: #f3d9d9; }
+    .dockText { display: flex; flex-direction: column; min-width: 0; }
+    .dockDesc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+    .dockId { color: var(--ink-dim); font-size: 11px; font-family: ui-monospace, Consolas, monospace; }
+    .dockFoot { color: var(--ink-dim); font-size: 11px; }
+
     /* Bantuan. Kerangka kartu yang sama dengan palet dan pemilih piece - tiga dialog,
        satu bentuk, jadi tidak ada yang perlu dipelajari ulang. */
     #helpPanel { position: absolute; inset: 0; z-index: 26;
@@ -364,6 +405,7 @@
       <button id="newTabBtn" type="button" title="Buat lembar kerja kosong">+ Lembar Kerja</button>
     </div>
 
+    <div id="workarea">
     <div id="viewport">
       <!-- Sebuah .mpd bisa memuat beberapa model berdiri sendiri (set resmi sering
            menyertakan minifig sebagai berkas terpisah). Untuk editor, membuka yang salah
@@ -493,6 +535,19 @@
         </div>
         <button class="navBtn" type="button" id="navFocus" title="Fokus ke Pilihan (F)">⊙</button>
       </div>
+    </div>
+
+
+      <aside id="partDock" hidden>
+        <div class="dockHead">
+          <h2>Tambah Piece</h2>
+          <button class="close" type="button" id="dockClose" title="Tutup panel">×</button>
+        </div>
+        <input id="dockSearch" type="text" placeholder="Cari part..." autocomplete="off" />
+        <div id="dockNote"></div>
+        <div id="dockList"></div>
+        <div class="dockFoot">Klik satu part untuk menambahkannya di titik yang sedang dilihat kamera.</div>
+      </aside>
     </div>
 
     <div id="statusbar">

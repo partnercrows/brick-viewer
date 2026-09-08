@@ -2123,6 +2123,173 @@ document.getElementById('miDuplicate').addEventListener('click', duplicateSelect
 document.getElementById('miColour').addEventListener('click', openPalette);
 document.getElementById('miMoveGizmo').addEventListener('click', () => setMoveMode(!moveModeOn));
 document.getElementById('actColour').addEventListener('click', openPalette);
+// --- Thumbnail part, dirender sendiri ---
+//
+// Nama seperti "3069bpw0.dat" tidak memberi tahu apa pun, dan deskripsi teks hanya sedikit
+// membantu. Gambarnya dibuat di sini dari geometri part yang toh sudah dimuat - bukan
+// diambil dari layanan gambar di luar, supaya tetap bekerja tanpa internet dan tidak
+// bergantung pada pihak lain yang bisa berubah atau hilang.
+//
+// Renderer kedua yang kecil, bukan renderer utama: menumpang renderer utama berarti
+// mengubah ukuran, kamera dan target render editor di tengah sesi, dan mengembalikannya
+// persis seperti semula setiap kali. Satu konteks 96x96 jauh lebih murah daripada risiko itu.
+const THUMB_PX = 96;
+const THUMB_COLOUR = 71; // Light Bluish Gray - netral, tidak menyaru dengan warna model
+const thumbCache = new Map();
+const thumbPending = new Map();
+let thumbRig = null;
+
+function ensureThumbRig() {
+  if (thumbRig) return thumbRig;
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+  renderer.setSize(THUMB_PX, THUMB_PX, false);
+  renderer.setClearColor(0x000000, 0);
+  const scene = new THREE.Scene();
+  scene.add(new THREE.HemisphereLight(0xffffff, 0x8899aa, 2.2));
+  const key = new THREE.DirectionalLight(0xffffff, 1.6);
+  key.position.set(1, 1.4, 1);
+  scene.add(key);
+  const camera = new THREE.PerspectiveCamera(35, 1, 0.1, 10000);
+  thumbRig = { renderer, scene, camera };
+  return thumbRig;
+}
+
+/** data URL gambar part, atau null kalau geometrinya tidak bisa dimuat. */
+function partThumbnail(fileName) {
+  if (thumbCache.has(fileName)) return Promise.resolve(thumbCache.get(fileName));
+  if (thumbPending.has(fileName)) return thumbPending.get(fileName);
+  const job = (async () => {
+    let url = null;
+    try {
+      const template = await getPartTemplate(fileName, THUMB_COLOUR);
+      if (template) {
+        const { renderer, scene, camera } = ensureThumbRig();
+        const node = template.clone();
+        node.rotation.x = Math.PI; // LDraw memakai Y ke bawah
+        scene.add(node);
+        node.updateMatrixWorld(true);
+        const box = new THREE.Box3().setFromObject(node);
+        if (!box.isEmpty()) {
+          const centre = box.getCenter(new THREE.Vector3());
+          const radius = box.getSize(new THREE.Vector3()).length() * 0.5 || 1;
+          const dist = radius / Math.sin(THREE.MathUtils.degToRad(camera.fov) / 2) * 1.15;
+          // Tiga-perempat dari atas: sudut yang sama dipakai katalog part mana pun, karena
+          // ia memperlihatkan tinggi, panjang DAN permukaan stud sekaligus.
+          camera.position.copy(centre).add(new THREE.Vector3(0.62, 0.55, 0.9).normalize().multiplyScalar(dist));
+          camera.lookAt(centre);
+          camera.near = Math.max(0.01, dist - radius * 2);
+          camera.far = dist + radius * 4;
+          camera.updateProjectionMatrix();
+          renderer.render(scene, camera);
+          url = renderer.domElement.toDataURL('image/png');
+        }
+        scene.remove(node);
+      }
+    } catch { url = null; }
+    thumbCache.set(fileName, url);
+    thumbPending.delete(fileName);
+    return url;
+  })();
+  thumbPending.set(fileName, job);
+  return job;
+}
+
+// Gambar baru dirender saat barisnya benar-benar terlihat. Katalognya 6267 entri; merender
+// semuanya di muka akan menggantung tab selama beberapa menit untuk gambar yang tidak
+// pernah dilihat siapa pun.
+const thumbObserver = new IntersectionObserver((entries) => {
+  entries.forEach((entry) => {
+    if (!entry.isIntersecting) return;
+    const img = entry.target;
+    thumbObserver.unobserve(img);
+    partThumbnail(img.dataset.part).then((url) => {
+      if (url) { img.src = url; img.classList.remove('pending'); }
+      else img.classList.add('missing');
+    });
+  });
+}, { root: document.getElementById('dockList'), rootMargin: '160px' });
+
+// --- Panel Tambah Piece yang tertambat ---
+//
+// Menambah piece itu pekerjaan berulang: pilih part, tempatkan, pilih lagi. Dialog modal
+// menutup model dan harus dibuka ulang tiap kali. Panel ini tinggal di sisi kanan area
+// kerja - viewport menyusut, bukan tertutup - jadi Anda bisa melihat model sambil memilih,
+// dan menambahkan beberapa piece berturut-turut tanpa membuka apa pun lagi.
+const dockEl = document.getElementById('partDock');
+const dockListEl = document.getElementById('dockList');
+const dockSearchEl = document.getElementById('dockSearch');
+const dockNoteEl = document.getElementById('dockNote');
+const DOCK_RESULT_LIMIT = 60; // tiap baris merender gambar 3D; 60 sudah cukup panjang untuk digulir
+
+const dockOpen = () => !!dockEl && !dockEl.hidden;
+
+function setDockOpen(on) {
+  if (!dockEl || dockEl.hidden === !on) return;
+  dockEl.hidden = !on;
+  // Viewport berubah lebar tanpa jendela ikut berubah ukuran, jadi renderer tidak akan
+  // tahu sendiri.
+  resize();
+  if (on) {
+    dockSearchEl.focus();
+    loadPartCatalog().then((catalog) => { if (dockOpen()) renderDockList(catalog, dockSearchEl.value); })
+      .catch(() => { dockNoteEl.textContent = 'Katalog part tidak bisa dimuat.'; });
+  }
+}
+
+function renderDockList(catalog, filter) {
+  const q = String(filter || '').trim().toLowerCase();
+  dockListEl.innerHTML = '';
+  let rows;
+  if (!q) {
+    // Tanpa kata kunci: part yang sudah dipakai di lembar kerja ini. Untuk menambah, itu
+    // hampir selalu yang dicari - keping yang sepadan dengan model biasanya sudah ada.
+    const used = new Map();
+    const file = doc ? (findFile(doc, editFileName) || doc.files[0]) : null;
+    (file ? refsOf(file) : []).forEach((ref) => {
+      if (isSubfileRef(doc, ref.file)) return;
+      used.set(ref.file, (used.get(ref.file) || 0) + 1);
+    });
+    const byId = new Map(catalog.map((p) => [p.id.toLowerCase(), p]));
+    rows = [...used.entries()].sort((a, b) => b[1] - a[1]).map(([file, n]) => {
+      const hit = byId.get(file.toLowerCase());
+      return { id: file, desc: hit ? hit.desc : file, dim: `${n}×`, local: true };
+    });
+    dockNoteEl.textContent = rows.length
+      ? `${rows.length} part dari lembar kerja ini · ketik untuk cari di katalog`
+      : 'Ketik untuk mencari part.';
+  } else {
+    const all = catalog.filter((p) => p.hay.includes(q));
+    rows = all.slice(0, DOCK_RESULT_LIMIT);
+    dockNoteEl.textContent = all.length > rows.length
+      ? `${rows.length} dari ${all.length} hasil` : `${all.length} hasil`;
+  }
+  if (!rows.length) { dockNoteEl.textContent = 'Tidak ada part yang cocok.'; return; }
+  rows.forEach((row) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.title = `${row.id} — ${row.desc}${row.local ? '' : ' (perlu unduh)'}`;
+    const img = document.createElement('img');
+    img.className = 'thumb pending';
+    img.alt = '';
+    img.dataset.part = row.id;
+    const text = document.createElement('span');
+    text.className = 'dockText';
+    const d = document.createElement('span'); d.className = 'dockDesc'; d.textContent = row.desc;
+    const i = document.createElement('span'); i.className = 'dockId';
+    i.textContent = row.dim ? `${row.id} · ${row.dim}` : row.id;
+    text.append(d, i);
+    btn.append(img, text);
+    btn.addEventListener('click', () => addPartToDocument(row.id));
+    dockListEl.appendChild(btn);
+    thumbObserver.observe(img);
+  });
+}
+
+dockSearchEl.addEventListener('input', () => {
+  loadPartCatalog().then((catalog) => { if (dockOpen()) renderDockList(catalog, dockSearchEl.value); }).catch(() => {});
+});
+document.getElementById('dockClose').addEventListener('click', () => setDockOpen(false));
+
 // --- Bantuan & pintasan ---
 //
 // Sebelumnya tidak ada satu tempat pun yang menjelaskan cara memakai editor ini: pintasan
@@ -2138,7 +2305,7 @@ document.getElementById('helpClose').addEventListener('click', closeHelp);
 helpPanelEl.addEventListener('click', (e) => { if (e.target === helpPanelEl) closeHelp(); });
 
 document.getElementById('miSwapPart').addEventListener('click', () => openPartPicker('swap'));
-document.getElementById('miAddPart').addEventListener('click', () => openPartPicker('add'));
+document.getElementById('miAddPart').addEventListener('click', () => setDockOpen(!dockOpen()));
 document.getElementById('actSwapPart').addEventListener('click', () => openPartPicker('swap'));
 document.getElementById('actDelete').addEventListener('click', deleteSelection);
 document.getElementById('actDuplicate').addEventListener('click', duplicateSelection);
@@ -2201,7 +2368,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.ctrlKey || e.metaKey) {
     const key = e.key.toLowerCase();
-    if (key === 'a' && e.shiftKey) { e.preventDefault(); openPartPicker('add'); }
+    if (key === 'a' && e.shiftKey) { e.preventDefault(); setDockOpen(!dockOpen()); }
     else if (key === 'o') { e.preventDefault(); pickFile(); }
     else if (key === 'a') { e.preventDefault(); selectAll(); }
     else if (key === 'd') { e.preventDefault(); duplicateSelection(); }
