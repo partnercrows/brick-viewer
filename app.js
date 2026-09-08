@@ -588,7 +588,28 @@ controls.enableDamping = true;
 // smooth, damped feel as orbiting.
 controls.enableZoom = false;
 let targetZoomDistance = null; // null until first wheel input; then tracks the desired distance
-const ZOOM_LERP = 0.18;
+// Peredaman zoom berbasis KONSTANTA WAKTU, bukan lerp tetap per frame.
+//
+// `lerp(current, target, 0.18)` sekali per frame bergantung pada frame rate: pada 60 fps
+// ia mulus, tapi model LEGO besar membuat perakit turun ke belasan fps dan di situ tiap
+// frame melompat jauh lebih besar - persis keluhan "zoom belum sehalus perpindahan kiri
+// kanan". Orbit tidak punya masalah itu karena diredam OrbitControls dengan cara lain.
+//
+// Bentuk eksponensial di bawah menghasilkan peluruhan yang sama untuk selang waktu yang
+// sama, berapa pun fps-nya. TAU adalah waktu yang dibutuhkan sisa jarak menyusut ke 1/e.
+const ZOOM_TAU_SEC = 0.12;
+let zoomLastTime = 0;
+function zoomSmoothingFactor() {
+  const now = performance.now();
+  // Batas 50 ms, dan angkanya penting. Terukur dengan batas 100 ms: pada frame rate yang
+  // tersendat langkah pertama memakan 12,5 dari total 25,3 LDU - hampir separuh perjalanan
+  // dalam satu frame, yang justru terlihat sebagai lompatan. Membatasi selang membatasi
+  // besar lompatan itu; harganya zoom butuh sedikit lebih lama saat aplikasi sedang berat.
+  // Sekaligus menangani frame pertama dan tab yang lama tidak aktif.
+  const dt = zoomLastTime ? Math.min((now - zoomLastTime) / 1000, 0.05) : 1 / 60;
+  zoomLastTime = now;
+  return 1 - Math.exp(-dt / ZOOM_TAU_SEC);
+}
 const zoomDollyVec = new THREE.Vector3();
 
 renderer.domElement.addEventListener(
@@ -666,7 +687,7 @@ function applySmoothedZoom() {
   if (cameraFollowEl.checked && assemblyPhase === 'playing') return;
   const currentDistance = camera.position.distanceTo(controls.target);
   if (Math.abs(currentDistance - targetZoomDistance) < 1e-4) return;
-  const newDistance = THREE.MathUtils.lerp(currentDistance, targetZoomDistance, ZOOM_LERP);
+  const newDistance = THREE.MathUtils.lerp(currentDistance, targetZoomDistance, zoomSmoothingFactor());
   zoomDollyVec.copy(camera.position).sub(controls.target).setLength(newDistance);
   camera.position.copy(controls.target).add(zoomDollyVec);
 }
@@ -879,6 +900,12 @@ function makeBackgroundPatternTexture(pattern) {
 // ground's OWN transition finished so close to the model that the entire rest of its
 // visible area sat at a flat max-edge color, not matching the sky's value at the
 // shared boundary).
+// Pengali kelembutan gradien latar, dipakai applyGradientBackground di bawah. Dideklarasikan
+// DI SINI, bukan di dekat template Hero yang menyetelnya: applyGradientBackground bisa
+// terpanggil saat inisialisasi, dan  yang dideklarasikan setelahnya akan melempar
+// ReferenceError alih-alih memakai nilai bawaannya.
+let gradientFalloffScale = 1;
+
 function applyRadialGradientColors(geometry, axisComponent, falloffK, nearColorHex, farColorHex) {
   const pos = geometry.attributes.position;
   const count = pos.count;
@@ -904,7 +931,12 @@ function applyRadialGradientColors(geometry, axisComponent, falloffK, nearColorH
 function applyGradientBackground() {
   const centerHex = gradientColorCenterEl.value;
   const edgeHex = gradientColorEdgeEl.value;
-  const falloffK = Math.max(modelMaxDim * 3, 80);
+  // Pengali kelembutan. falloffK diikat ke ukuran MODEL, jadi pada model kecil peredupannya
+  // habis jauh sebelum tepi bingkai: langit menggelap tajam di atas dan gradiennya terbaca
+  // sebagai pita tegak berbatas keras, bukan cahaya studio. Template Hero menaikkannya
+  // supaya peralihannya membentang melewati seluruh bingkai. Bawaannya 1 - tanpa preset,
+  // perilakunya persis seperti sebelumnya.
+  const falloffK = Math.max(modelMaxDim * 3, 80) * gradientFalloffScale;
   // `ground`'s PlaneGeometry lies natively in local XY (rotated -90° on X onto the
   // world floor as a mesh transform, not baked into the geometry) — local Y is the
   // horizontal "world Z" axis here. `skySphere` sits unrotated at the same origin, so
@@ -6775,12 +6807,17 @@ showcaseBtn.addEventListener('click', applyShowcaseSettings);
 // pada sudut default sebuah kendaraan terbaca dari atas, dan wajah depannya — bagian yang
 // membuatnya dikenali — hampir hilang.
 const HERO_CAMERA_DIR = new THREE.Vector3(0.85, 0.48, 1).normalize();
-const HERO_GRADIENT = { center: '#7b4dfa', edge: '#4520a8' };
+// Pusat jauh lebih terang daripada pinggirnya, bukan dua ungu yang sama gelap. Versi
+// pertama memakai #7b4dfa -> #4520a8: keduanya berdekatan dalam kecerahan, jadi gradiennya
+// terbaca rata dan balok gelap tenggelam di dalamnya. Cahaya lembut di tengah memberi
+// subjek tempat berdiri dan itulah yang membuat bidikan rujukan terlihat elegan.
+const HERO_GRADIENT = { center: '#a894f7', edge: '#3a1794', softness: 1.6 };
 
 function applyHeroPreset() {
   recordAspectEl.value = '9:16';
   applyAspectPreset('9:16');
 
+  gradientFalloffScale = HERO_GRADIENT.softness;
   gradientColorCenterEl.value = HERO_GRADIENT.center;
   gradientColorEdgeEl.value = HERO_GRADIENT.edge;
   backgroundPatternEl.value = 'gradient';
@@ -7105,6 +7142,7 @@ function syncGradientPresetActive() {
 }
 gradientPresetRowEl.querySelectorAll('.gradientPresetBtn').forEach((btn) => {
   btn.addEventListener('click', () => {
+    gradientFalloffScale = 1; // memilih swatch sendiri = latar biasa, bukan studio Hero
     gradientColorCenterEl.value = btn.dataset.center;
     gradientColorEdgeEl.value = btn.dataset.edge;
     syncGradientPresetActive();

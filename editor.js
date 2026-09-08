@@ -182,7 +182,28 @@ controls.maxPolarAngle = Math.PI - 0.05;
 let targetZoomDistance = null;
 let fitDistance = 260; // jarak "100%" — hasil terakhir Atur Ulang Tampilan / muat model
 let modelSpan = 200;
-const ZOOM_LERP = 0.18;
+// Peredaman zoom berbasis KONSTANTA WAKTU, bukan lerp tetap per frame.
+//
+// `lerp(current, target, 0.18)` sekali per frame bergantung pada frame rate: pada 60 fps
+// ia mulus, tapi model LEGO besar membuat perakit turun ke belasan fps dan di situ tiap
+// frame melompat jauh lebih besar - persis keluhan "zoom belum sehalus perpindahan kiri
+// kanan". Orbit tidak punya masalah itu karena diredam OrbitControls dengan cara lain.
+//
+// Bentuk eksponensial di bawah menghasilkan peluruhan yang sama untuk selang waktu yang
+// sama, berapa pun fps-nya. TAU adalah waktu yang dibutuhkan sisa jarak menyusut ke 1/e.
+const ZOOM_TAU_SEC = 0.12;
+let zoomLastTime = 0;
+function zoomSmoothingFactor() {
+  const now = performance.now();
+  // Batas 50 ms, dan angkanya penting. Terukur dengan batas 100 ms: pada frame rate yang
+  // tersendat langkah pertama memakan 12,5 dari total 25,3 LDU - hampir separuh perjalanan
+  // dalam satu frame, yang justru terlihat sebagai lompatan. Membatasi selang membatasi
+  // besar lompatan itu; harganya zoom butuh sedikit lebih lama saat aplikasi sedang berat.
+  // Sekaligus menangani frame pertama dan tab yang lama tidak aktif.
+  const dt = zoomLastTime ? Math.min((now - zoomLastTime) / 1000, 0.05) : 1 / 60;
+  zoomLastTime = now;
+  return 1 - Math.exp(-dt / ZOOM_TAU_SEC);
+}
 const zoomDollyVec = new THREE.Vector3();
 
 function clampZoomTarget(value) {
@@ -233,7 +254,7 @@ function applySmoothedZoom() {
   if (targetZoomDistance === null) return;
   const current = camera.position.distanceTo(controls.target);
   if (Math.abs(current - targetZoomDistance) < 1e-4) return;
-  const next = THREE.MathUtils.lerp(current, targetZoomDistance, ZOOM_LERP);
+  const next = THREE.MathUtils.lerp(current, targetZoomDistance, zoomSmoothingFactor());
   zoomDollyVec.copy(camera.position).sub(controls.target).setLength(next);
   camera.position.copy(controls.target).add(zoomDollyVec);
 }
