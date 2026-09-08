@@ -161,6 +161,32 @@
     #paletteGrid button.current { outline: 2px solid var(--ink); outline-offset: 1px; }
     #paletteEmpty { color: var(--ink-dim); padding: 8px 2px; }
 
+
+    /* Bantuan. Kerangka kartu yang sama dengan palet dan pemilih piece - tiga dialog,
+       satu bentuk, jadi tidak ada yang perlu dipelajari ulang. */
+    #helpPanel { position: absolute; inset: 0; z-index: 26;
+      display: grid; place-items: center; padding: 24px; background: rgba(20, 24, 30, 0.42); }
+    #helpPanel .card {
+      background: #fff; border: 1px solid var(--bar-border); border-radius: 14px;
+      padding: 16px 18px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
+      width: min(680px, 94vw); max-height: 84vh; display: flex; flex-direction: column; gap: 8px;
+    }
+    #helpBody { overflow: auto; padding-right: 4px; }
+    #helpBody section { margin: 0 0 14px; }
+    #helpBody h3 {
+      margin: 0 0 6px; font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+      color: var(--ink-dim); font-weight: 700;
+    }
+    #helpBody dl { display: grid; grid-template-columns: minmax(150px, auto) 1fr; gap: 5px 14px; margin: 0; }
+    #helpBody dt { color: var(--ink); font-weight: 600; }
+    #helpBody dd { margin: 0; color: var(--ink-dim); }
+    #helpBody kbd {
+      font: 11px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+      color: var(--ink-dim); background: rgba(0, 0, 0, 0.05);
+      border: 1px solid var(--bar-border); border-radius: 4px; padding: 3px 5px;
+    }
+    .helpNote { margin: 0; color: var(--ink-dim); }
+
     /* Pemilih piece. Memakai kerangka #palette (kartu, kepala, kotak cari) supaya kedua
        dialog "ganti sesuatu pada pilihan" terasa satu keluarga; yang berbeda hanya
        hasilnya: daftar baris teks, bukan petak warna, karena yang membedakan satu part
@@ -320,6 +346,8 @@
           <button class="menuItem" type="button" id="miFocus">Fokus ke Pilihan<kbd>F</kbd></button>
           <button class="menuItem" type="button" id="miReset">Atur Ulang Tampilan<kbd>Home</kbd></button>
           <div class="menuSep"></div>
+          <button class="menuItem" type="button" id="miHelp">Bantuan &amp; Pintasan<kbd>F1</kbd></button>
+          <div class="menuSep"></div>
           <button class="menuItem" type="button" id="miGrid">Sembunyikan Petak<kbd>G</kbd></button>
         </div>
       </div>
@@ -363,6 +391,70 @@
         </div>
       </div>
 
+      <div id="helpPanel" style="display:none;">
+        <div class="card">
+          <div class="paletteHead">
+            <h2>Bantuan &amp; Pintasan</h2>
+            <button class="close" type="button" id="helpClose" title="Tutup (Esc)">×</button>
+          </div>
+          <div id="helpBody">
+            <section>
+              <h3>Menggerakkan kamera</h3>
+              <dl>
+                <dt>Drag kiri</dt><dd>Putar pandangan (orbit)</dd>
+                <dt>Roda mouse</dt><dd>Perbesar / perkecil</dd>
+                <dt>Klik tengah, atau <kbd>Spasi</kbd>+drag</dt><dd>Geser kamera</dd>
+                <dt><kbd>F</kbd></dt><dd>Fokus ke keping terpilih</dd>
+                <dt><kbd>Home</kbd></dt><dd>Atur ulang pandangan</dd>
+                <dt><kbd>G</kbd></dt><dd>Tampilkan / sembunyikan petak</dd>
+              </dl>
+            </section>
+            <section>
+              <h3>Memilih keping</h3>
+              <dl>
+                <dt>Klik</dt><dd>Pilih keping <b>terdalam</b> di bawah kursor — bannya saja, bukan seluruh kendaraan</dd>
+                <dt><kbd>Alt</kbd>+klik</dt><dd>Naik satu tingkat ke grup pembungkusnya — misalnya satu minifig utuh</dd>
+                <dt><kbd>Ctrl</kbd> atau <kbd>Shift</kbd>+klik</dt><dd>Tambah / kurangi dari pilihan</dd>
+                <dt><kbd>Ctrl</kbd>+<kbd>A</kbd></dt><dd>Pilih semua keping</dd>
+                <dt><kbd>Esc</kbd></dt><dd>Batalkan pilihan</dd>
+                <dt>Menu Pilih</dt><dd>Pilih Warna yang Sama</dd>
+              </dl>
+            </section>
+            <section>
+              <h3>Mengubah keping</h3>
+              <dl>
+                <dt><kbd>M</kbd></dt><dd>Nyalakan gizmo geser, lalu seret panahnya. Snap mengikuti kisi LEGO: <b>20 LDU</b> mendatar, <b>8 LDU</b> tegak (tinggi satu plate)</dd>
+                <dt><kbd>R</kbd> / <kbd>Shift</kbd>+<kbd>R</kbd> / <kbd>Alt</kbd>+<kbd>R</kbd></dt><dd>Putar 90° pada sumbu tegak / X / Z</dd>
+                <dt>Piece &rsaquo; Ganti Warna</dt><dd>Warna LDraw untuk semua keping terpilih</dd>
+                <dt>Piece &rsaquo; Ganti Piece</dt><dd>Tukar partnya; posisi, warna dan orientasinya tetap</dd>
+                <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>A</kbd></dt><dd>Tambah piece baru di titik yang sedang dilihat kamera</dd>
+                <dt><kbd>Ctrl</kbd>+<kbd>D</kbd> / <kbd>Del</kbd></dt><dd>Duplikat / hapus</dd>
+              </dl>
+            </section>
+            <section>
+              <h3>Menggabung model</h3>
+              <dl>
+                <dt>File &rsaquo; Tambahkan MPD</dt><dd>Menyisipkan model lain sebagai satu grup yang bisa digeser dan diputar utuh</dd>
+                <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>G</kbd></dt><dd>Lepaskan grup jadi keping masing-masing</dd>
+              </dl>
+            </section>
+            <section>
+              <h3>Lembar kerja &amp; berkas</h3>
+              <dl>
+                <dt><kbd>Ctrl</kbd>+<kbd>N</kbd> / <kbd>Ctrl</kbd>+<kbd>W</kbd></dt><dd>Lembar kerja baru / tutup</dd>
+                <dt><kbd>Ctrl</kbd>+<kbd>O</kbd> / <kbd>Ctrl</kbd>+<kbd>S</kbd></dt><dd>Buka / simpan</dd>
+                <dt><kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>Ctrl</kbd>+<kbd>V</kbd></dt><dd>Salin dan tempel, termasuk <b>antar lembar kerja</b></dd>
+                <dt><kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd></dt><dd>Urungkan / ulangi</dd>
+              </dl>
+            </section>
+            <section>
+              <h3>Yang belum bisa</h3>
+              <p class="helpNote">Disebutkan supaya tidak dicari-cari: <b>teks cetak pada part tidak bisa diubah</b> — tulisan seperti "SHERIFF" dipanggang sebagai geometri ke dalam berkas part-nya sendiri, bukan disimpan sebagai teks, jadi tidak ada yang bisa disunting dari dokumen. Yang bisa dilakukan: menukar ke part bercetak lain lewat <b>Ganti Piece</b>.</p>
+            </section>
+          </div>
+        </div>
+      </div>
+
       <div id="loadingOverlay" style="display:none;">
         <div class="card">
           <div id="loadingText">Memuat…</div>
@@ -388,6 +480,7 @@
           <h2>Buka file MPD atau LDR</h2>
           <p>Seret file ke sini, atau pilih dari komputer. Lembar kerja kosong juga bisa langsung ditempeli piece dari lembar kerja lain dengan <b>Ctrl+V</b>.</p>
           <button class="btnPrimary" type="button" id="emptyOpenBtn">Pilih File...</button>
+          <p class="hint" style="margin:10px 0 0;">Baru pertama kali? Tekan <b>F1</b> untuk daftar pintasan dan cara menggeser, memutar, menukar dan menambah piece.</p>
         </div>
       </div>
 

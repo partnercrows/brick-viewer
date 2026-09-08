@@ -2123,6 +2123,20 @@ document.getElementById('miDuplicate').addEventListener('click', duplicateSelect
 document.getElementById('miColour').addEventListener('click', openPalette);
 document.getElementById('miMoveGizmo').addEventListener('click', () => setMoveMode(!moveModeOn));
 document.getElementById('actColour').addEventListener('click', openPalette);
+// --- Bantuan & pintasan ---
+//
+// Sebelumnya tidak ada satu tempat pun yang menjelaskan cara memakai editor ini: pintasan
+// hanya terlihat kalau menunya dibuka satu per satu, dan cara memindahkan piece sama sekali
+// tidak disebutkan di layar. Dua jalan masuk, karena pengguna baru dan pengguna lama mencari
+// di tempat berbeda: F1 dari mana saja, dan sebaris ajakan di kartu lembar kerja kosong.
+const helpPanelEl = document.getElementById('helpPanel');
+function openHelp() { if (helpPanelEl) helpPanelEl.style.display = 'grid'; }
+function closeHelp() { if (helpPanelEl) helpPanelEl.style.display = 'none'; }
+const helpOpen = () => !!helpPanelEl && helpPanelEl.style.display !== 'none';
+document.getElementById('miHelp').addEventListener('click', openHelp);
+document.getElementById('helpClose').addEventListener('click', closeHelp);
+helpPanelEl.addEventListener('click', (e) => { if (e.target === helpPanelEl) closeHelp(); });
+
 document.getElementById('miSwapPart').addEventListener('click', () => openPartPicker('swap'));
 document.getElementById('miAddPart').addEventListener('click', () => openPartPicker('add'));
 document.getElementById('actSwapPart').addEventListener('click', () => openPartPicker('swap'));
@@ -2164,7 +2178,8 @@ window.addEventListener('keydown', (e) => {
   // carinya sendiri saat dibuka, jadi tanpa pengecualian ini Esc TIDAK PERNAH menutupnya —
   // penjaga `typing` di atas menelan tombolnya lebih dulu. Sengaja disempitkan ke dua
   // dialog itu supaya Esc di kotak isian lain tidak ikut menghapus pilihan.
-  if (typing && !(e.key === 'Escape' && (paletteOpen() || partPickerOpen()))) return;
+  if (e.key === 'F1' || (e.key === '?' && !typing)) { e.preventDefault(); openHelp(); return; }
+  if (typing && !(e.key === 'Escape' && (paletteOpen() || partPickerOpen() || helpOpen()))) return;
   if (e.code === 'Space') {
     e.preventDefault(); // kalau tidak, spasi menekan tombol yang sedang fokus
     setPanOverride(true);
@@ -2174,6 +2189,7 @@ window.addEventListener('keydown', (e) => {
     // Esc melepas satu lapis keadaan sekaligus, dari yang paling "di depan": palet dulu,
     // lalu menu, baru pilihan. Kalau semuanya dilepas bersamaan, menutup palet akan ikut
     // menghapus pilihan yang baru saja mau diwarnai.
+    if (helpOpen()) { closeHelp(); return; }
     if (paletteOpen()) { closePalette(); return; }
     if (partPickerOpen()) { closePartPicker(); return; }
     const menuOpen = menus.some((m) => m.classList.contains('open'));
@@ -2185,7 +2201,8 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.ctrlKey || e.metaKey) {
     const key = e.key.toLowerCase();
-    if (key === 'o') { e.preventDefault(); pickFile(); }
+    if (key === 'a' && e.shiftKey) { e.preventDefault(); openPartPicker('add'); }
+    else if (key === 'o') { e.preventDefault(); pickFile(); }
     else if (key === 'a') { e.preventDefault(); selectAll(); }
     else if (key === 'd') { e.preventDefault(); duplicateSelection(); }
     else if (key === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); }
