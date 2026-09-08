@@ -18,7 +18,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { localLdrawManifestReady, resolveLocalLdrawPath } from './connectors.js';
 import {
   parseDocument, serializeDocument, refsOf, rootFileNames, findFile, isSubfileRef, refToLine,
-  setRefColour, translateRef, removeRefs, addRef, snapshotDocument, restoreDocument,
+  setRefColour, setRefFile, translateRef, removeRefs, addRef, snapshotDocument, restoreDocument,
   mergeDocumentAsGroup, ungroupRef, rotateRefsAbout,
 } from './mpd.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
@@ -415,15 +415,32 @@ async function getPartTemplate(file, colour) {
   if (templateCache.has(key)) return templateCache.get(key);
   const loader = await ensureLoader();
   const text = `0 FILE __eil_inst.ldr\n1 ${colour} 0 0 0 1 0 0 0 1 0 0 0 1 ${file}\n0 NOFILE\n${docSubfileContext()}`;
+  // Batas waktu, dan ini bukan kehati-hatian teoretis. Kalau satu sub-berkas tidak bisa
+  // diambil (part yang hanya ada di CDN sementara jaringan mati), LDrawLoader mengulang
+  // permintaannya dan callback selesai/gagalnya TIDAK PERNAH dipanggil. Terukur: menukar
+  // satu keping ke part yang diblokir membuat instance jatuh dari 43 ke 0 — seluruh model
+  // lenyap dari layar — karena Promise.all di rebuild menunggu selamanya, dan antrean
+  // mutasi ikut terkunci sehingga editor berhenti menanggapi apa pun setelah itu.
+  // 30 detik, bukan 10: pada 10 detik pemuatan biasa scrambler kehilangan 11 dari 43 keping
+  // saat mesinnya sibuk — batasnya ikut memangkas pengambilan yang sebenarnya sehat. Batas
+  // ini hanya untuk memutus penantian yang tidak akan pernah berakhir, jadi ia harus jauh
+  // di atas pengambilan terlambat yang wajar, bukan sedekat mungkin dengannya.
+  const TEMPLATE_TIMEOUT_MS = 30000;
+  let timedOut = false;
   const node = await new Promise((resolve) => {
+    const timer = setTimeout(() => { timedOut = true; resolve(null); }, TEMPLATE_TIMEOUT_MS);
     loader.parse(text, (group) => {
+      clearTimeout(timer);
       // Referensi tunggal pada matriks identitas: anak pertama adalah isinya sendiri.
       const part = group.children.length === 1 ? group.children[0] : group;
       part.updateMatrixWorld(true);
       resolve(part);
-    }, undefined, () => resolve(null));
+    }, undefined, () => { clearTimeout(timer); resolve(null); });
   });
-  templateCache.set(key, node);
+  // Kegagalan yang dilaporkan loader itu final dan boleh di-cache. Kehabisan waktu TIDAK:
+  // penyebabnya biasanya jaringan, dan mencatatnya sebagai "part ini tidak ada" membuat
+  // part itu tetap hilang sepanjang sesi walau koneksinya sudah kembali.
+  if (!timedOut) templateCache.set(key, node);
   return node;
 }
 
@@ -1421,6 +1438,157 @@ paletteSearchEl.addEventListener('input', () => renderPalette(paletteSearchEl.va
 document.getElementById('paletteClose').addEventListener('click', closePalette);
 paletteEl.addEventListener('click', (e) => { if (e.target === paletteEl) closePalette(); });
 
+// --- Ganti Piece ---
+//
+// Menukar part di baris tipe-1 yang terpilih. Hanya nama berkasnya yang berubah: matriks,
+// posisi dan warna tetap milik baris itu, jadi keping penggantinya muncul di tempat dan
+// dengan warna yang sama — persis yang diharapkan dari kata "ganti".
+//
+// Ref yang menunjuk submodel di dalam MPD SENGAJA tidak ikut. Menimpanya dengan satu part
+// akan menghapus seluruh isi grup tanpa jejak, dan itu penghapusan yang menyamar sebagai
+// penggantian. Untuk grup, jalannya Lepaskan Grup dulu.
+const PART_RESULT_LIMIT = 120;
+const partPickerEl = document.getElementById('partPicker');
+const partListEl = document.getElementById('partList');
+const partSearchEl = document.getElementById('partSearch');
+const partTitleEl = document.getElementById('partTitle');
+const partNoteEl = document.getElementById('partNote');
+
+// Katalog 6267 part (nama + deskripsi + ukuran stud) sudah dibuat offline oleh
+// scripts/generate-parts-catalog.mjs. Berkasnya ~1 MB, jadi diambil saat dialog pertama
+// kali dibuka, bukan saat halaman dimuat: sebagian besar sesi mengedit tanpa pernah
+// menukar part sama sekali.
+let partCatalogPromise = null;
+function loadPartCatalog() {
+  if (!partCatalogPromise) {
+    partCatalogPromise = Promise.all([
+      fetch('data/partsCatalog.json').then((r) => (r.ok ? r.json() : Promise.reject(new Error(`HTTP ${r.status}`)))),
+      localLdrawManifestReady,
+    ])
+      .then(([data]) => (data.parts || []).map((p) => ({
+        id: p.id,
+        desc: p.desc || p.id,
+        dim: p.studsX && p.studsZ ? `${p.studsX}×${p.studsZ}` : '',
+        // Katalog memuat 6267 part sementara salinan lokal hanya ~1268; sisanya diambil
+        // dari CDN saat dipakai. Ditandai di daftar karena tanpa koneksi part seperti itu
+        // gagal dimuat dan kepingnya hilang dari layar — pengguna berhak tahu SEBELUM
+        // memilih, bukan sesudah kepingnya lenyap.
+        local: !!resolveLocalLdrawPath(`parts/${p.id}`),
+        hay: `${p.id} ${p.desc || ''}`.toLowerCase(),
+      })))
+      .catch((err) => { partCatalogPromise = null; throw err; });
+  }
+  return partCatalogPromise;
+}
+
+/** Ref terpilih yang benar-benar bisa ditukar: baris part, bukan baris submodel. */
+function swappableRefs() {
+  return doc ? selectedRefsInOrder().filter((ref) => !isSubfileRef(doc, ref.file)) : [];
+}
+
+function swapPartOnSelection(fileName) {
+  const refs = swappableRefs();
+  if (!refs.length) return Promise.resolve();
+  return commit(`Ganti ${refs.length} piece ke ${fileName}`, () => {
+    refs.forEach((ref) => setRefFile(ref, fileName));
+  }).then(() => {
+    // Part yang gagal diambil tidak menjatuhkan rebuild — instansnya saja yang tidak
+    // terbentuk (lihat rebuild: `missing`). Tanpa laporan ini kepingnya cuma lenyap dari
+    // layar dan pengguna menyangka Ganti Piece-lah yang menghapusnya, padahal barisnya
+    // masih ada di dokumen dan Ctrl+Z tetap mengembalikannya.
+    const gone = refs.filter((ref) => !instances.has(ref.id));
+    if (gone.length) {
+      setStatusText(`${gone.length} piece tidak bisa dimuat (${fileName}) — part ini diambil dari internet. `
+        + 'Barisnya tetap ada di dokumen; Ctrl+Z untuk membatalkan.');
+    }
+  });
+}
+
+function renderPartList(catalog, filter) {
+  const q = filter.trim().toLowerCase();
+  const current = new Set(swappableRefs().map((r) => r.file.toLowerCase()));
+  partListEl.innerHTML = '';
+  // Tanpa kata kunci, yang ditawarkan adalah part yang SUDAH dipakai di lembar kerja ini.
+  // Itu daftar pendek dan hampir selalu yang dimaui (menyeragamkan satu keping dengan
+  // tetangganya), sementara mencari di 6267 entri butuh kata kunci untuk jadi berguna.
+  let rows;
+  if (!q) {
+    const used = new Map();
+    (doc ? refsOf(findFile(doc, editFileName) || doc.files[0]) : []).forEach((ref) => {
+      if (isSubfileRef(doc, ref.file)) return;
+      used.set(ref.file, (used.get(ref.file) || 0) + 1);
+    });
+    const byId = new Map(catalog.map((p) => [p.id.toLowerCase(), p]));
+    rows = [...used.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([file, n]) => {
+        const hit = byId.get(file.toLowerCase());
+        // Sudah terpakai di model ini, jadi sudah pasti bisa dimuat - tandanya tidak perlu.
+        return { id: file, desc: hit ? hit.desc : file, dim: `${n}× dipakai`, local: true };
+      });
+    partNoteEl.textContent = rows.length
+      ? `${rows.length} part yang dipakai di lembar kerja ini. Ketik untuk mencari di seluruh katalog.`
+      : 'Ketik untuk mencari part.';
+  } else {
+    const all = catalog.filter((p) => p.hay.includes(q));
+    rows = all.slice(0, PART_RESULT_LIMIT);
+    partNoteEl.textContent = all.length > rows.length
+      ? `${rows.length} dari ${all.length} hasil ditampilkan — persempit kata kuncinya.`
+      : `${all.length} hasil.`;
+  }
+  if (!rows.length) {
+    partNoteEl.textContent = 'Tidak ada part yang cocok.';
+    return;
+  }
+  rows.forEach((row) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    if (current.has(row.id.toLowerCase())) btn.classList.add('current');
+    const pid = document.createElement('span'); pid.className = 'pid'; pid.textContent = row.id;
+    const desc = document.createElement('span'); desc.className = 'pdesc'; desc.textContent = row.desc;
+    const dim = document.createElement('span'); dim.className = 'pdim';
+    dim.textContent = row.local ? row.dim : [row.dim, 'perlu unduh'].filter(Boolean).join(' · ');
+    if (!row.local) btn.title = 'Part ini tidak ada di salinan lokal — diambil dari internet saat dipakai.';
+    btn.append(pid, desc, dim);
+    btn.addEventListener('click', () => { closePartPicker(); swapPartOnSelection(row.id); });
+    partListEl.appendChild(btn);
+  });
+}
+
+function openPartPicker() {
+  const refs = swappableRefs();
+  const skipped = selection.size - refs.length;
+  if (!refs.length) {
+    setStatusText(selection.size
+      ? 'Yang terpilih adalah grup/submodel — lepaskan grupnya dulu sebelum menukar piece.'
+      : 'Pilih piece dulu.');
+    return;
+  }
+  partTitleEl.textContent = `Ganti Piece — ${refs.length} piece terpilih`
+    + (skipped ? ` (${skipped} grup dilewati)` : '');
+  partSearchEl.value = '';
+  partListEl.innerHTML = '';
+  partNoteEl.textContent = 'Memuat katalog part...';
+  partPickerEl.style.display = 'grid';
+  partSearchEl.focus();
+  loadPartCatalog().then((catalog) => {
+    if (!partPickerOpen()) return; // pengguna sudah menutupnya sebelum katalog datang
+    renderPartList(catalog, partSearchEl.value);
+  }).catch(() => {
+    partNoteEl.textContent = 'Katalog part tidak bisa dimuat (data/partsCatalog.json).';
+  });
+}
+function closePartPicker() { partPickerEl.style.display = 'none'; }
+const partPickerOpen = () => partPickerEl.style.display !== 'none';
+
+partSearchEl.addEventListener('input', () => {
+  loadPartCatalog().then((catalog) => {
+    if (partPickerOpen()) renderPartList(catalog, partSearchEl.value);
+  }).catch(() => {});
+});
+document.getElementById('partClose').addEventListener('click', closePartPicker);
+partPickerEl.addEventListener('click', (e) => { if (e.target === partPickerEl) closePartPicker(); });
+
 // --- Geser: gizmo X/Y/Z dengan snap kisi LDraw ---
 //
 // Snap-nya BEDA per sumbu, dan itu bukan pilihan gaya: kisi LEGO memang tidak seragam —
@@ -1548,7 +1716,7 @@ const focusButtons = [document.getElementById('navFocus'), document.getElementBy
 const selectionOnlyItems = [
   'miSelectSameColour', 'miColour', 'miMoveGizmo', 'miDelete', 'miDuplicate', 'miCopy',
   'miRotateX', 'miRotateY', 'miRotateZ',
-  'actColour', 'actDelete', 'actDuplicate',
+  'actColour', 'actDelete', 'actDuplicate', 'miSwapPart', 'actSwapPart',
 ].map((id) => document.getElementById(id));
 function syncSelectionDependentUI() {
   const hasModel = !!model && instances.size > 0;
@@ -1627,6 +1795,8 @@ document.getElementById('miDuplicate').addEventListener('click', duplicateSelect
 document.getElementById('miColour').addEventListener('click', openPalette);
 document.getElementById('miMoveGizmo').addEventListener('click', () => setMoveMode(!moveModeOn));
 document.getElementById('actColour').addEventListener('click', openPalette);
+document.getElementById('miSwapPart').addEventListener('click', openPartPicker);
+document.getElementById('actSwapPart').addEventListener('click', openPartPicker);
 document.getElementById('actDelete').addEventListener('click', deleteSelection);
 document.getElementById('actDuplicate').addEventListener('click', duplicateSelection);
 document.getElementById('miCopy').addEventListener('click', copySelection);
@@ -1661,7 +1831,11 @@ gridMenuItemEl.addEventListener('click', toggleGrid);
 
 window.addEventListener('keydown', (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || '');
-  if (typing) return;
+  // Esc tetap lewat kalau salah satu dialog sedang terbuka. Keduanya memfokuskan kotak
+  // carinya sendiri saat dibuka, jadi tanpa pengecualian ini Esc TIDAK PERNAH menutupnya —
+  // penjaga `typing` di atas menelan tombolnya lebih dulu. Sengaja disempitkan ke dua
+  // dialog itu supaya Esc di kotak isian lain tidak ikut menghapus pilihan.
+  if (typing && !(e.key === 'Escape' && (paletteOpen() || partPickerOpen()))) return;
   if (e.code === 'Space') {
     e.preventDefault(); // kalau tidak, spasi menekan tombol yang sedang fokus
     setPanOverride(true);
@@ -1672,6 +1846,7 @@ window.addEventListener('keydown', (e) => {
     // lalu menu, baru pilihan. Kalau semuanya dilepas bersamaan, menutup palet akan ikut
     // menghapus pilihan yang baru saja mau diwarnai.
     if (paletteOpen()) { closePalette(); return; }
+    if (partPickerOpen()) { closePartPicker(); return; }
     const menuOpen = menus.some((m) => m.classList.contains('open'));
     closeMenus();
     if (menuOpen) return;

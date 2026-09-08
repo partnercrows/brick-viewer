@@ -166,6 +166,31 @@
     #paletteGrid button.current { outline: 2px solid var(--ink); outline-offset: 1px; }
     #paletteEmpty { color: var(--ink-dim); padding: 8px 2px; }
 
+    /* Pemilih piece. Memakai kerangka #palette (kartu, kepala, kotak cari) supaya kedua
+       dialog "ganti sesuatu pada pilihan" terasa satu keluarga; yang berbeda hanya
+       hasilnya: daftar baris teks, bukan petak warna, karena yang membedakan satu part
+       dari yang lain adalah namanya dan ukurannya. */
+    #partPicker { position: absolute; inset: 0; z-index: 22;
+      display: grid; place-items: center; padding: 24px; background: rgba(20, 24, 30, 0.42); }
+    #partPicker .card {
+      background: #fff; border: 1px solid var(--bar-border); border-radius: 14px;
+      padding: 16px 18px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
+      width: min(620px, 94vw); max-height: 78vh; display: flex; flex-direction: column; gap: 10px;
+    }
+    #partSearch { font: inherit; padding: 8px 10px; border: 1px solid var(--bar-border); border-radius: 8px; }
+    #partList { overflow: auto; display: flex; flex-direction: column; gap: 4px; padding: 2px; }
+    #partList button {
+      appearance: none; cursor: pointer; text-align: left; font: inherit;
+      background: #fff; border: 1px solid var(--bar-border); border-radius: 8px;
+      padding: 7px 10px; display: flex; align-items: baseline; gap: 8px;
+    }
+    #partList button:hover { border-color: var(--accent); background: rgba(47, 125, 216, 0.08); }
+    #partList button.current { border-color: var(--ink); background: rgba(0, 0, 0, 0.04); }
+    #partList .pid { font-family: ui-monospace, Consolas, monospace; font-size: 12px; color: var(--ink-dim); min-width: 74px; }
+    #partList .pdesc { flex: 1; }
+    #partList .pdim { font-size: 12px; color: var(--ink-dim); white-space: nowrap; }
+    #partNote { color: var(--ink-dim); font-size: 12px; padding: 2px; }
+
     /* Empty-state prompt, shown until a model is loaded. */
     #emptyState {
       position: absolute; inset: 0; z-index: 8;
@@ -280,7 +305,7 @@
         <button class="menuBtn" type="button">Piece</button>
         <div class="menuList">
           <button class="menuItem" type="button" id="miColour">Ganti Warna</button>
-          <button class="menuItem" type="button" disabled data-phase="3">Ganti Piece</button>
+          <button class="menuItem" type="button" id="miSwapPart">Ganti Piece</button>
           <button class="menuItem" type="button" id="miMoveGizmo">Geser<kbd>M</kbd></button>
           <button class="menuItem" type="button" id="miRotateY">Putar 90° (tegak)<kbd>R</kbd></button>
           <button class="menuItem" type="button" id="miRotateX">Putar 90° (sumbu X)<kbd>Shift+R</kbd></button>
@@ -342,6 +367,18 @@
         </div>
       </div>
 
+      <div id="partPicker" style="display:none;">
+        <div class="card">
+          <div class="paletteHead">
+            <h2 id="partTitle">Ganti Piece</h2>
+            <button class="close" type="button" id="partClose" title="Tutup (Esc)">×</button>
+          </div>
+          <input id="partSearch" type="text" placeholder="Cari nama part atau nomornya, mis. &quot;plate 1 x 4&quot; atau 3710..." autocomplete="off" />
+          <div id="partNote"></div>
+          <div id="partList"></div>
+        </div>
+      </div>
+
       <div id="emptyState">
         <div class="card">
           <h2>Buka file MPD atau LDR</h2>
@@ -367,7 +404,7 @@
       <span id="hint">Drag kiri = orbit · Roda = zoom · Klik tengah / Spasi+drag = geser</span>
       <div id="statusActions">
         <button class="actBtn" type="button" id="actColour">Ganti Warna</button>
-        <button class="actBtn" type="button" disabled data-phase="3">Ganti Piece</button>
+        <button class="actBtn" type="button" id="actSwapPart">Ganti Piece</button>
         <button class="actBtn" type="button" id="actDuplicate">Duplikat</button>
         <button class="actBtn" type="button" id="actDelete">Hapus</button>
       </div>

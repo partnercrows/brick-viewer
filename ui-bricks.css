@@ -170,7 +170,7 @@ button.btn-secondary:focus-visible,
 }
 #actDelete:not(:disabled):hover { box-shadow: 0 calc(var(--brick-lift) + 1px) 0 var(--brick-red-lip); }
 #actDelete:not(:disabled):active { box-shadow: 0 1px 0 var(--brick-red-lip); }
-#actColour:not(:disabled), #actDuplicate:not(:disabled) {
+#actColour:not(:disabled), #actDuplicate:not(:disabled), #actSwapPart:not(:disabled) {
   background-color: var(--brick-blue);
   color: #fff;
   box-shadow: 0 var(--brick-lift) 0 var(--brick-blue-lip);
@@ -282,6 +282,7 @@ button:disabled,
 .navBtn:disabled,
 #newTabBtn:disabled,
 #actDelete:disabled,
+#actSwapPart:disabled,
 #actColour:disabled,
 #actDuplicate:disabled {
   background-image: none;
