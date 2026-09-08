@@ -342,6 +342,7 @@ const followZoomEl = document.getElementById('followZoom');
 const followSmoothnessEl = document.getElementById('followSmoothness');
 const revealEnabledEl = document.getElementById('revealEnabled');
 const showcaseBtn = document.getElementById('showcasePreset');
+const heroPresetBtn = document.getElementById('heroPreset');
 const buildStyleEl = document.getElementById('buildStyle');
 const instantSnapFlipEl = document.getElementById('instantSnapFlip');
 const instantSnapFlipRowEl = document.getElementById('instantSnapFlipRow');
@@ -970,7 +971,7 @@ function frameCameraToBox(box) {
 // is what prompted this, is not a framing fault at all — the shot is framed to the FINISHED
 // model so it does not jump as parts arrive, and halfway through a build there is only half a
 // model to see.
-function frameCameraToBoxAroundAnchor(box, anchor) {
+function frameCameraToBoxAroundAnchor(box, anchor, dirOverride = null, fill = 1) {
   let maxDist = 0.001;
   const corner = new THREE.Vector3();
   BOX_CORNER_OFFSETS.forEach(([fx, fy, fz]) => {
@@ -982,9 +983,12 @@ function frameCameraToBoxAroundAnchor(box, anchor) {
   const vFov = THREE.MathUtils.degToRad(camera.fov);
   const hFov = 2 * Math.atan(Math.tan(vFov / 2) * camera.aspect);
   const minHalfFov = Math.min(vFov, hFov) / 2;
-  const dist = maxDist / Math.sin(minHalfFov) * 1.05 + maxDist * 0.1;
+  // A `fill` below 1 tightens the frame. The hero template uses it: the neat layout's
+  // bounding box is a wide disc, so its bounding-sphere radius is far larger than the
+  // height actually occupied, and a portrait shot ends up empty above and below.
+  const dist = (maxDist / Math.sin(minHalfFov) * 1.05 + maxDist * 0.1) * fill;
 
-  const dir = new THREE.Vector3(1, 0.7, 1).normalize();
+  const dir = (dirOverride || new THREE.Vector3(1, 0.7, 1)).clone().normalize();
   camera.position.copy(anchor).addScaledVector(dir, dist);
   camera.near = Math.max(0.01, dist / 100);
   camera.far = Math.max(dist * 20, SKY_RADIUS * 1.2);
@@ -6658,6 +6662,63 @@ function applyShowcaseSettings() {
 }
 
 showcaseBtn.addEventListener('click', applyShowcaseSettings);
+
+// --- Template kamera "Hero" ---
+//
+// Satu tombol untuk tampilan produk: potret 9:16, latar studio ungu jenuh, dan kamera
+// diam pada sudut tiga-perempat yang sedikit di atas garis mata. Bedanya dengan "Setelan
+// showcase" adalah tujuannya: showcase menata ANIMASI (gaya rakit, kecepatan, reveal),
+// sedangkan ini menata BIDIKAN — rasio, latar, dan sudut kamera.
+//
+// Sudutnya lebih rendah dan lebih menghadap depan daripada bidikan default (1, 0.7, 1):
+// pada sudut default sebuah kendaraan terbaca dari atas, dan wajah depannya — bagian yang
+// membuatnya dikenali — hampir hilang.
+const HERO_CAMERA_DIR = new THREE.Vector3(0.85, 0.48, 1).normalize();
+const HERO_GRADIENT = { center: '#7b4dfa', edge: '#4520a8' };
+
+function applyHeroPreset() {
+  recordAspectEl.value = '9:16';
+  applyAspectPreset('9:16');
+
+  gradientColorCenterEl.value = HERO_GRADIENT.center;
+  gradientColorEdgeEl.value = HERO_GRADIENT.edge;
+  backgroundPatternEl.value = 'gradient';
+  updateBackgroundPattern();
+  syncGradientPresetActive();
+
+  // Susunan rapi (melingkar), bukan grid. Terukur pada bidikan percobaan: grid melebar
+  // mendatar, dan supaya seluruhnya masuk bingkai POTRET kamera harus mundur jauh sampai
+  // subjeknya tinggal sepersekian tinggi layar. Cincin lebih padat di denah, jadi pada
+  // rasio tinggi ia mengisi bingkai jauh lebih baik.
+  scatterLayoutEl.value = 'neat';
+  // Kamera diam. Bidikan hero kehilangan maksudnya kalau kameranya ikut mengejar part.
+  cameraFollowEl.checked = false;
+  cameraFollowTouchedByUser = true;
+  autoRotateEl.checked = false;
+
+  [scatterLayoutEl, cameraFollowEl, autoRotateEl].forEach((el) => {
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+
+  if (model) {
+    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    // Dibingkai ke SELURUH isi layar termasuk part yang tersebar, bukan ke kotak model
+    // jadi seperti "Setelan showcase". Alasannya berbeda: showcase menyiapkan video, dan
+    // di sana part yang masuk dari luar bingkai justru diinginkan. Template ini menyiapkan
+    // BIDIKAN diam - terukur pada bidikan pertama, membingkai ke model jadi membuat part
+    // yang tersebar terpotong separuh di semua sisi.
+    const heroBox = new THREE.Box3().setFromObject(model);
+    if (!heroBox.isEmpty()) {
+      frameCameraToBoxAroundAnchor(heroBox, heroBox.getCenter(new THREE.Vector3()), HERO_CAMERA_DIR, 0.72);
+    }
+    setStatus('Template kamera Hero dipakai: potret 9:16, studio ungu, kamera diam.', 'ready');
+  } else {
+    setStatus('Template kamera Hero dipakai. Muat model untuk melihat bidikannya.', 'ready');
+  }
+}
+heroPresetBtn.addEventListener('click', applyHeroPreset);
+
 
 restartBtn.addEventListener('click', () => {
   if (!model) return;
