@@ -1807,12 +1807,79 @@ function renderPartList(catalog, filter) {
     dim.textContent = row.local ? row.dim : [row.dim, 'perlu unduh'].filter(Boolean).join(' · ');
     if (!row.local) btn.title = 'Part ini tidak ada di salinan lokal — diambil dari internet saat dipakai.';
     btn.append(pid, desc, dim);
-    btn.addEventListener('click', () => { closePartPicker(); swapPartOnSelection(row.id); });
+    btn.addEventListener('click', () => {
+      closePartPicker();
+      if (partPickerMode === 'add') addPartToDocument(row.id);
+      else swapPartOnSelection(row.id);
+    });
     partListEl.appendChild(btn);
   });
 }
 
-function openPartPicker() {
+// --- Tambah Piece ---
+//
+// Menyisipkan baris tipe-1 baru ke berkas yang sedang disunting. Dialog pemilih part yang
+// sama dipakai ulang, hanya modenya berbeda - satu daftar, satu kotak cari, satu katalog.
+//
+// Keping baru muncul di TITIK YANG SEDANG DILIHAT kamera, bukan di titik nol dokumen: pada
+// model besar titik nol bisa jauh di luar layar, dan keping yang lahir di tempat yang tidak
+// terlihat sama saja dengan tidak muncul. Setelah disisipkan ia langsung terpilih dan gizmo
+// geser dinyalakan, jadi langkah berikutnya - memindahkannya ke tempatnya - sudah siap tanpa
+// perlu dicari sendiri.
+let partPickerMode = 'swap';
+
+/** Warna yang paling banyak dipakai di berkas ini; jatuh ke merah kalau berkasnya kosong. */
+function dominantColour() {
+  const file = doc && (findFile(doc, editFileName) || doc.files[0]);
+  if (!file) return 4;
+  const tally = new Map();
+  refsOf(file).forEach((r) => { if (r.colour !== 16) tally.set(r.colour, (tally.get(r.colour) || 0) + 1); });
+  let best = 4; let n = 0;
+  tally.forEach((count, colour) => { if (count > n) { n = count; best = colour; } });
+  return best;
+}
+
+/** Titik bidik kamera dalam koordinat LDraw, dibulatkan ke kisi. */
+function viewCentreLdraw() {
+  const t = controls.target;
+  // Model diputar 180 derajat pada sumbu X (LDraw Y ke bawah), jadi y dan z berlawanan
+  // tanda terhadap dunia - konvensi yang sama dengan worldDeltaToLdraw.
+  return {
+    x: snapTo(t.x, SNAP_HORIZONTAL_LDU),
+    y: snapTo(-t.y, SNAP_VERTICAL_LDU),
+    z: snapTo(-t.z, SNAP_HORIZONTAL_LDU),
+  };
+}
+
+function addPartToDocument(fileName) {
+  if (!doc) return Promise.resolve();
+  const file = findFile(doc, editFileName) || doc.files[0];
+  if (!file) return Promise.resolve();
+  const colour = dominantColour();
+  const pos = viewCentreLdraw();
+  let created = null;
+  return commit(`Tambah ${fileName}`, () => {
+    created = addRef(doc, file, { colour, pos, mat: [1, 0, 0, 0, 1, 0, 0, 0, 1], file: fileName });
+  }).then(() => {
+    if (!created) return;
+    setSelection([created.id]);
+    if (instances.has(created.id)) {
+      setMoveMode(true);
+      setStatusText(`${fileName} ditambahkan — seret gizmo untuk menempatkannya, atau tekan M untuk mematikan gizmo.`);
+    } else {
+      setStatusText(`${fileName} ditambahkan ke dokumen, tapi geometrinya gagal dimuat.`);
+    }
+  });
+}
+
+function openPartPicker(mode = 'swap') {
+  partPickerMode = mode;
+  if (mode === 'add') {
+    if (!doc) { setStatusText('Buka atau buat lembar kerja dulu.'); return; }
+    partTitleEl.textContent = 'Tambah Piece';
+    openPartPickerShell();
+    return;
+  }
   const refs = swappableRefs();
   const skipped = selection.size - refs.length;
   if (!refs.length) {
@@ -1823,6 +1890,10 @@ function openPartPicker() {
   }
   partTitleEl.textContent = `Ganti Piece — ${refs.length} piece terpilih`
     + (skipped ? ` (${skipped} grup dilewati)` : '');
+  openPartPickerShell();
+}
+
+function openPartPickerShell() {
   partSearchEl.value = '';
   partListEl.innerHTML = '';
   partNoteEl.textContent = 'Memuat katalog part...';
@@ -2052,8 +2123,9 @@ document.getElementById('miDuplicate').addEventListener('click', duplicateSelect
 document.getElementById('miColour').addEventListener('click', openPalette);
 document.getElementById('miMoveGizmo').addEventListener('click', () => setMoveMode(!moveModeOn));
 document.getElementById('actColour').addEventListener('click', openPalette);
-document.getElementById('miSwapPart').addEventListener('click', openPartPicker);
-document.getElementById('actSwapPart').addEventListener('click', openPartPicker);
+document.getElementById('miSwapPart').addEventListener('click', () => openPartPicker('swap'));
+document.getElementById('miAddPart').addEventListener('click', () => openPartPicker('add'));
+document.getElementById('actSwapPart').addEventListener('click', () => openPartPicker('swap'));
 document.getElementById('actDelete').addEventListener('click', deleteSelection);
 document.getElementById('actDuplicate').addEventListener('click', duplicateSelection);
 document.getElementById('miCopy').addEventListener('click', copySelection);
