@@ -64,15 +64,37 @@ def log(msg):
 
 
 def scan_builtin_models_for_part_ids():
+    """Every model the app can open, not just the flat models/ directory.
+
+    The original scan was `os.listdir(MODELS_DIR)`: top level only, and models/ only. That
+    left the sample library out entirely, and it is where the large official sets live.
+    Measured consequence, in the editor opening samples/10298-1 vespa.mpd: 62 parts had to
+    come from the CDN one request at a time, roughly 30 seconds of waiting on a model whose
+    every other part was already on disk. Anything the app can open is scanned now, so the
+    local library covers it.
+
+    Excluded: directories git already ignores (bulk downloads and render output), which are
+    not part of the shipped library.
+    """
     ids = set()
-    files = [f for f in os.listdir(MODELS_DIR) if f.lower().endswith(('.mpd', '.ldr'))]
-    for f in files:
-        with open(os.path.join(MODELS_DIR, f), 'r', encoding='utf-8', errors='ignore') as fh:
-            for line in fh:
-                m = PART_LINE_RE.match(line.strip())
-                if m:
-                    ids.add(normalize_ref(m.group(1).lower()))
-    log(f'Scanned {len(files)} built-in models, found {len(ids)} distinct referenced part IDs.')
+    scanned = 0
+    roots = [MODELS_DIR, os.path.join(REPO_ROOT, 'samples')]
+    skip = {'ldrawunf', 'result', '.catalog-cache'}
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d.lower() not in skip]
+            for f in filenames:
+                if not f.lower().endswith(('.mpd', '.ldr')):
+                    continue
+                scanned += 1
+                with open(os.path.join(dirpath, f), 'r', encoding='utf-8', errors='ignore') as fh:
+                    for line in fh:
+                        m = PART_LINE_RE.match(line.strip())
+                        if m:
+                            ids.add(normalize_ref(m.group(1).lower()))
+    log(f'Scanned {scanned} models under models/ and samples/, found {len(ids)} distinct referenced part IDs.')
     return ids
 
 
