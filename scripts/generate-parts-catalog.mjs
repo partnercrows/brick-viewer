@@ -14,7 +14,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -177,7 +177,7 @@ const CATEGORY_RULES = [
   ['brick', /^brick\b/i],
 ];
 
-function classifyCategory(description) {
+export function classifyCategory(description) {
   for (const [category, re] of CATEGORY_RULES) {
     if (re.test(description)) return category;
   }
@@ -187,7 +187,7 @@ function classifyCategory(description) {
 // --- Stage 5/6: dimension + height extraction ---
 const HEIGHT_BY_CATEGORY = { brick: 24, plate: 8, tile: 8, slope: 24 };
 
-function extractDims(description, category) {
+export function extractDims(description, category) {
   const m3 = description.match(/(\d+)\s*x\s*(\d+)\s*x\s*(\d+)\b/i);
   const m2 = description.match(/(\d+)\s*x\s*(\d+)\b/i);
   let studsX = null;
@@ -259,7 +259,14 @@ async function main() {
   log(`Written to: ${OUTPUT_PATH}`);
 }
 
-main().catch((err) => {
-  console.error('FATAL:', err);
-  process.exitCode = 1;
-});
+// Hanya dijalankan kalau berkas ini yang dipanggil langsung. Sejak classifyCategory dan
+// extractDims diekspor, skrip lain mengimpornya sebagai satu-satunya sumber aturan kategori
+// - tanpa penjaga ini, mengimpornya akan ikut menjalankan crawl jaringan sepanjang itu.
+const invokedDirectly = process.argv[1]
+  && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+if (invokedDirectly) {
+  main().catch((err) => {
+    console.error('FATAL:', err);
+    process.exitCode = 1;
+  });
+}
