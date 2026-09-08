@@ -65,11 +65,6 @@
     .menuItem:disabled kbd { color: var(--disabled); }
     .menuSep { height: 1px; margin: 5px 6px; background: var(--bar-border); }
     #headerRight { margin-left: auto; display: flex; align-items: center; gap: 8px; }
-    .linkBtn {
-      text-decoration: none; color: var(--accent); font-weight: 550;
-      padding: 6px 10px; border-radius: 6px; border: 1px solid rgba(47, 125, 216, 0.4);
-    }
-    .linkBtn:hover { background: rgba(47, 125, 216, 0.1); }
 
     /* --- Workspace tab strip --- */
     #tabstrip {
@@ -165,21 +160,6 @@
     #paletteGrid button:hover { outline: 2px solid var(--accent); outline-offset: 1px; }
     #paletteGrid button.current { outline: 2px solid var(--ink); outline-offset: 1px; }
     #paletteEmpty { color: var(--ink-dim); padding: 8px 2px; }
-
-    /* Indikator pemuatan. Di atas segalanya (z lebih tinggi dari palet) karena selama ia
-       tampil memang tidak ada yang bisa dikerjakan. */
-    #loadingOverlay {
-      position: absolute; inset: 0; z-index: 30;
-      display: grid; place-items: center; background: rgba(246, 248, 250, 0.82);
-    }
-    #loadingOverlay .card {
-      background: #fff; border: 1px solid var(--bar-border); border-radius: 14px;
-      padding: 18px 22px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
-      width: min(420px, 90vw); display: flex; flex-direction: column; gap: 10px;
-    }
-    #loadingText { font-weight: 700; }
-    #loadingTrack { height: 8px; border-radius: 999px; background: #e3e7ec; overflow: hidden; }
-    #loadingBar { height: 100%; width: 0%; background: var(--accent); transition: width 120ms linear; }
 
     /* Pemilih piece. Memakai kerangka #palette (kartu, kepala, kotak cari) supaya kedua
        dialog "ganti sesuatu pada pilihan" terasa satu keluarga; yang berbeda hanya

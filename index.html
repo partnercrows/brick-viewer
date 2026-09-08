@@ -193,7 +193,17 @@
   <link rel="stylesheet" href="./ui-bricks.css" />
 </head>
 <body>
-  <div id="viewer"><div id="canvasFrame"></div></div>
+  <div id="viewer">
+    <div id="canvasFrame"></div>
+    <!-- Gayanya ada di ui-bricks.css, satu definisi dipakai bersama editor.html. -->
+    <div id="loadingOverlay" style="display:none;">
+      <div class="card">
+        <div id="loadingText">Memuat…</div>
+        <div id="loadingTrack"><div id="loadingBar"></div></div>
+        <div class="hint">Model LEGO besar berisi ribuan keping — bagian ini yang paling lama.</div>
+      </div>
+    </div>
+  </div>
 
   <div id="modelChooser" class="overlay" style="display:none;">
     <div class="chooserCard">
@@ -214,13 +224,17 @@
   <div id="panel">
     <div class="panelHeader">
       <div class="headerTitle">
-        <h1>Brick Viewer</h1>
+        <h1>EIL Bricks <small>Perakit</small></h1>
         <!-- Which model is loaded, right under the title so it is visible from any tab
              rather than only while the import bar is up. -->
         <div id="loadedModelName" class="hint" title="">Belum ada model dimuat</div>
         <!-- Editor MPD berdiri sebagai halaman sendiri (editor.html) supaya kamera dan
-             kontrolnya bisa ditala untuk mengedit tanpa mengubah apa pun di alur rakit/rekam. -->
-        <a id="editorLink" class="hint" href="./editor.html" title="Buka editor MPD (ganti warna, geser, gabung model)">Editor MPD &rarr;</a>
+             kontrolnya bisa ditala untuk mengedit tanpa mengubah apa pun di alur rakit/rekam.
+             Tombolnya memakai gaya yang sama dengan tombol "Buka Perakit" di editor: dua
+             halaman ini satu aplikasi, dan jalan pulang harus semudah jalan pergi. Barisnya
+             sendiri, bukan di sebelah judul: panel ini hanya 272px dan menaruh keduanya
+             sebaris membuat wordmark terbelah dan nama model terpotong. -->
+        <a id="editorLink" class="linkBtn" href="./editor.html" title="Buka editor MPD (ganti warna, geser, gabung model)">Buka Editor</a>
       </div>
       <input id="panelTransparency" type="range" min="0.1" max="0.95" step="0.05" value="0.72" title="Transparansi panel" />
       <button id="collapseToggle" title="Ciutkan panel">&minus;</button>

@@ -261,6 +261,83 @@ button.btn-secondary:focus-visible,
 #collapseToggle { border-radius: 8px; font-weight: 700; box-shadow: none; }
 #collapseToggle:active { transform: none; }
 
+
+/* --- Tautan antar halaman: perakit <-> editor ---
+ *
+ * Keduanya memakai satu gaya supaya perpindahannya terbaca sebagai satu aplikasi, bukan
+ * dua halaman terpisah. Sebelumnya editor punya tombol sungguhan sementara perakit hanya
+ * punya teks kecil abu-abu di bawah judul, jadi jalan pulangnya jauh lebih sulit
+ * ditemukan daripada jalan perginya. */
+.linkBtn {
+  display: inline-flex; align-items: center; gap: 6px;
+  text-decoration: none; color: var(--brick-blue, #0d69ab); font-weight: 650;
+  font-size: 12px; line-height: 1;
+  padding: 7px 12px; border-radius: 9px;
+  background: #ffffff; border: 1px solid rgba(13, 105, 171, 0.35);
+  box-shadow: 0 3px 0 #c7d2de;
+  transition: transform 90ms ease, box-shadow 90ms ease, background 120ms ease;
+}
+.linkBtn:hover { background: #f3f8fd; box-shadow: 0 4px 0 #c7d2de; transform: translateY(-1px); }
+.linkBtn:active { box-shadow: 0 1px 0 #c7d2de; transform: translateY(2px); }
+
+/* --- Indikator pemuatan, dipakai bersama kedua halaman ---
+ *
+ * Memuat model besar makan puluhan detik. Tanpa ini layar hanya diam dan tidak ada tanda
+ * apakah aplikasinya bekerja, menunggu jaringan, atau sudah mati. */
+#loadingOverlay {
+  position: absolute; inset: 0; z-index: 30;
+  display: grid; place-items: center;
+  background: rgba(246, 248, 250, 0.82);
+}
+#loadingOverlay .card {
+  background: #fff; border: 1px solid #d6dce4; border-radius: 14px;
+  padding: 18px 22px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
+  width: min(420px, 90vw); display: flex; flex-direction: column; gap: 10px;
+  color: #16202c;
+}
+#loadingText { font-weight: 700; }
+#loadingTrack { height: 8px; border-radius: 999px; background: #e3e7ec; overflow: hidden; }
+#loadingBar { height: 100%; width: 0%; background: var(--brick-blue, #0d69ab); transition: width 120ms linear; }
+#loadingOverlay .hint { color: #6b7684; font-size: 12px; }
+
+
+/* --- Kepala panel Perakit, disamakan dengan editor ---
+ *
+ * Editor punya wordmark "EIL Bricks" dengan label peran di sebelahnya; perakit dulu hanya
+ * menulis "Brick Viewer". Nama dan bentuk yang berbeda membuat dua halaman yang sebenarnya
+ * satu produk terasa seperti dua aplikasi terpisah. */
+.panelHeader { align-items: flex-start; gap: 8px; }
+.panelHeader h1 { font-size: 14px; font-weight: 700; letter-spacing: 0.2px; white-space: nowrap; }
+.panelHeader h1 small { font-weight: 400; color: #6b7684; margin-left: 6px; font-size: 12px; }
+/* Barisnya sendiri di bawah nama model: panel selebar 272px tidak muat menampung
+   wordmark, nama set, tombol, penggeser transparansi dan tombol ciutkan dalam satu baris. */
+#editorLink { margin-top: 8px; }
+
+/* --- Bilah tab: satu papan bersegmen, bukan delapan teks abu-abu ---
+ *
+ * Delapan tab kecil tanpa latar terbaca sebagai daftar kata, dan yang aktif satu-satunya
+ * penanda. Diberi alas cekung supaya kelompoknya terbaca sebagai satu kontrol, dan tab
+ * tidak aktif diberi permukaan sendiri supaya jelas bisa ditekan. */
+.tabBar {
+  gap: 3px; padding: 4px; margin-bottom: 10px;
+  border-bottom: 0; border-radius: 11px;
+  background: rgba(22, 32, 44, 0.07);
+  box-shadow: inset 0 2px 0 rgba(22, 32, 44, 0.06);
+}
+.tabBtn {
+  padding: 7px 6px; font-size: 11px; border-radius: 7px;
+  background: rgba(255, 255, 255, 0.55); color: #4a5563;
+  border: 1px solid rgba(22, 32, 44, 0.06);
+  box-shadow: 0 1px 0 rgba(22, 32, 44, 0.10);
+  transition: transform 80ms ease, box-shadow 80ms ease, background 120ms ease;
+}
+.tabBtn:hover { background: #ffffff; color: #16202c; }
+.tabBtn.active {
+  background: var(--brick-blue, #0d69ab); color: #fff;
+  border-color: transparent; box-shadow: 0 2px 0 var(--brick-blue-lip, #094a78);
+}
+.tabBtn.active:hover { background: var(--brick-blue, #0d69ab); color: #fff; }
+
 /* --- Keadaan nonaktif: sengaja paling akhir ---
  *
  * Ditaruh di bawah semua varian warna supaya urutan yang memutuskan, bukan aritmetika
