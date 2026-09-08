@@ -1754,7 +1754,15 @@ function computeCircleLayout(parts, center, clearRadius) {
   const n = parts.length;
   // radius scales with sqrt(n) (circle packing), not n, so it stays close around the
   // model instead of growing into a huge thin ring that pushes parts out of frame
-  const radius = Math.max(modelMaxDim * 0.55 + Math.sqrt(n) * modelMaxDim * 0.18, clearRadius + modelMaxDim * 0.1);
+  // Dirapatkan dari 0.55 + sqrt(n)*0.18. Pada model dengan banyak keping suku sqrt itu
+  // mendorong cincin jauh keluar bingkai, dan yang terlihat tinggal model kecil di tengah
+  // lapangan kosong. clearRadius tetap lantai bawahnya.
+  const tight = THREE.MathUtils.clamp((n - 30) / 120, 0, 1);
+  const radius = Math.max(
+    modelMaxDim * THREE.MathUtils.lerp(0.55, 0.42, tight)
+      + Math.sqrt(n) * modelMaxDim * THREE.MathUtils.lerp(0.18, 0.11, tight),
+    clearRadius + modelMaxDim * 0.1
+  );
   const baseY = ground.position.y;
   return parts.map((part, i) => {
     const angle = (i / n) * Math.PI * 2;
@@ -1773,30 +1781,79 @@ function computeCircleLayout(parts, center, clearRadius) {
 function computeNeatRingLayout(parts, center, clearRadius) {
   const n = parts.length;
   const baseY = ground.position.y;
-  const targetArcSpacing = modelMaxDim * 0.22;
-  // Wider margin than the other layouts' — this ring hugs closer to the model by
-  // design, so its innermost ring needs a bigger buffer past clearRadius to actually
-  // clear the model's footprint instead of grazing it (was 0.1, too tight: parts
-  // flying in from here could still clip the model itself before ever reaching
-  // another part).
-  const baseRadius = clearRadius + modelMaxDim * 0.3;
-  const ringStep = modelMaxDim * 0.16;
+  // Rapat. Nilai sebelumnya (arc 0.22, base +0.30, step 0.16) menaruh cincin terluar jauh
+  // di luar bingkai pada model dengan banyak keping, sehingga separuh tumpukan tidak
+  // terlihat sampai kamera mundur. clearRadius tetap dihormati - itu batas yang menjaga
+  // keping tidak menembus model sendiri saat terbang masuk, dan pernah terbukti perlu.
+  // Perapatan mengikuti JUMLAH keping, bukan diberlakukan rata. Terukur: dengan nilai
+  // rapat dipakai untuk semua, Iron Man/neat membaik (build -41, penetrasi -37) tapi
+  // Turtle memburuk tajam (penetrasi +24, kedalaman +45,9). Turtle hanya 17 keping -
+  // cincinnya sudah kecil, dan merapatkannya lagi hanya membuat keping menyerempet
+  // tumpukan. Keluhan "tumpukan keluar bingkai" memang milik model berkeping banyak,
+  // jadi di bawah 30 keping jaraknya persis seperti sebelumnya dan baru merapat penuh
+  // di 150 keping ke atas.
+  const tight = THREE.MathUtils.clamp((n - 30) / 120, 0, 1);
+  const lerp = (loose, close) => THREE.MathUtils.lerp(loose, close, tight);
+  const targetArcSpacing = modelMaxDim * lerp(0.22, 0.16);
+  const baseRadius = clearRadius + modelMaxDim * lerp(0.30, 0.18);
+  const ringStep = modelMaxDim * lerp(0.16, 0.12);
 
-  const positions = [];
+  // Tiap keping menunggu SEARAH tempat pasangnya, dan sejauh yang sepadan dengan itu.
+  //
+  // Sebelumnya slot dibagikan menurut urutan keping di dalam berkas, yang tidak ada
+  // hubungannya dengan tempat keping itu akan dipasang: keping untuk sisi kiri model bisa
+  // menunggu di sisi kanan dan menyeberang melintasi seluruh rakitan. Sekarang cincinnya
+  // ditentukan seberapa jauh keping itu dari pusat model, dan sudutnya mengikuti arah
+  // tempat pasangnya - jadi cincin dalam berisi isi perut model, cincin luar berisi kulit
+  // luarnya, dan tiap keping bergerak nyaris lurus ke tempatnya.
+  const worldPos = new THREE.Vector3();
+  const meta = parts.map((part, i) => {
+    getRestWorldPosition(part, worldPos);
+    const dx = worldPos.x - center.x;
+    const dz = worldPos.z - center.z;
+    return { i, angle: Math.atan2(dz, dx), dist: Math.hypot(dx, dz) };
+  });
+
+  // Bentuk cincinnya dulu: berapa slot muat di masing-masing, dari dalam ke luar.
+  const rings = [];
+  let placed = 0;
   let ringIndex = 0;
-  while (positions.length < n) {
+  while (placed < n) {
     const radius = baseRadius + ringIndex * ringStep;
-    const circumference = 2 * Math.PI * radius;
-    const countThisRing = Math.max(1, Math.min(n - positions.length, Math.floor(circumference / targetArcSpacing)));
-    for (let i = 0; i < countThisRing; i++) {
-      const angle = (i / countThisRing) * Math.PI * 2;
-      positions.push(new THREE.Vector3(center.x + Math.cos(angle) * radius, baseY, center.z + Math.sin(angle) * radius));
-    }
+    const count = Math.max(1, Math.min(n - placed, Math.floor((2 * Math.PI * radius) / targetArcSpacing)));
+    rings.push({ radius, count });
+    placed += count;
     ringIndex++;
   }
 
+  // Penataan slot menurut tempat pasang hanya untuk tumpukan besar, ambang yang sama
+  // dengan perapatan. Terukur: dipakai untuk semua, Turtle (17 keping) memburuk +18 event
+  // penetrasi dengan kedalaman +26 LDU sementara jaraknya sama sekali tidak berubah - pada
+  // tumpukan sekecil itu urutan berkas apa adanya justru menghasilkan jalur yang lebih
+  // bersih, dan tidak ada yang perlu diperbaiki karena tidak ada yang keluar bingkai.
+  const byDist = tight > 0
+    ? [...meta].sort((a, b) => a.dist - b.dist)
+    : [...meta];
+  const out = new Array(n);
+  let cursor = 0;
+  for (const ring of rings) {
+    const group = byDist.slice(cursor, cursor + ring.count);
+    cursor += ring.count;
+    // Di dalam satu cincin, urut menurut sudut - dua keping bersebelahan di model juga
+    // bersebelahan saat menunggu, dan tidak ada yang perlu menyeberangi cincin.
+    if (tight > 0) group.sort((a, b) => a.angle - b.angle);
+    group.forEach((m, k) => {
+      const angle = (tight > 0 ? group[0].angle : 0) + (k / group.length) * Math.PI * 2;
+      out[m.i] = new THREE.Vector3(
+        center.x + Math.cos(angle) * ring.radius,
+        baseY,
+        center.z + Math.sin(angle) * ring.radius
+      );
+    });
+  }
+
   return parts.map((part, i) => ({
-    pos: positions[i],
+    pos: out[i],
     quat: (part.userData.restQuaternion || part.quaternion).clone(),
   }));
 }
@@ -5060,6 +5117,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
     e.part.quaternion.copy(e.fromQuat);
+    updatePartShadow(e);
     // Visibility and scale are touched by instant snap AND by any individual piece the
     // exact-geometry search fell back on (see exactVerifyCandidate) — both are reset for
     // every style: switching away from instant snap, or re-preparing after a fix that
@@ -5192,6 +5250,7 @@ function stopAssembly() {
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
     e.part.quaternion.copy(e.fromQuat);
+    updatePartShadow(e);
     e.part.visible = !(hideForInstant || e.instantFallback);
     e.part.scale.copy(e.restScale);
     e.landed = false;
@@ -8352,7 +8411,7 @@ window.__debugPathFidelity = function (samples = 24) {
     }
   });
   assemblyPhase = prevPhase;
-  explodeParts.forEach((e) => { e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat); });
+  explodeParts.forEach((e) => { e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat);  updatePartShadow(e); });
   if (model) model.updateMatrixWorld(true);
 
   if (!errors.length) return { samples: 0 };
@@ -9046,7 +9105,7 @@ window.__debugAudit = async function (opts = {}) {
     .map((p) => ({ name: p.name, swingDeg: p.runInSwingDeg }));
 
   // restore the scattered/prepared pose the audit disturbed
-  entries.forEach((e) => { e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat); });
+  entries.forEach((e) => { e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat);  updatePartShadow(e); });
   model.updateMatrixWorld(true);
 
   return {
@@ -9157,6 +9216,45 @@ function auditTrianglePenetration(meshesA, meshesB, matrixScratch, planeScratch)
   return { pairs, depth: deepest };
 }
 
+// --- Bayangan hanya untuk keping yang sudah dekat tempatnya ---
+//
+// Pada gaya rakit "hujan" setiap keping menunggu jauh di atas titik pasangnya, dan
+// arah cahaya miring (LIGHT_DIR sekitar 200/300/200), jadi bayangannya jatuh ke
+// lantai TERGESER jauh dari tempat kepingnya akan mendarat. Hasilnya lantai penuh
+// bercak gelap yang tidak berhubungan dengan apa pun yang terlihat - dan bercak itu
+// sudah ada sejak sebelum animasinya dimulai, bukan hanya selama terbang.
+//
+// Keping berhenti menyumbang bayangan selama masih tinggi, dan mulai menyumbang lagi
+// begitu turun mendekati tempatnya - jadi bayangan muncul tepat saat ia bermakna,
+// yaitu ketika keping benar-benar sedang dipasang.
+//
+// Ambangnya relatif terhadap ukuran model, bukan LDU tetap: pada model kecil 0,35 x
+// ukuran model masih beberapa keping tingginya, pada model besar ia ikut membesar.
+// Tata letak selain hujan meletakkan keping DI LANTAI, lebih rendah dari posisi
+// akhirnya, jadi selisih tingginya negatif dan bayangannya menyala seperti biasa -
+// tidak ada yang berubah untuk mereka.
+const AIRBORNE_SHADOW_HEIGHT_FACTOR = 0.35;
+
+function setPartCastShadow(e, on) {
+  // Hanya ditulis saat BERUBAH. Menelusuri mesh tiap keping tiap frame pada model
+  // seribu keping adalah kerja sia-sia yang besar, dan tiap penulisan menandai peta
+  // bayangan perlu dihitung ulang.
+  if (e.shadowOn === on) return;
+  e.shadowOn = on;
+  e.part.traverse((n) => { if (n.isMesh) n.castShadow = on; });
+}
+
+function updatePartShadow(e) {
+  // Tandanya TERBALIK, dan ini bukan salah ketik. Keping hidup di dalam grup model yang
+  // diputar 180 derajat pada sumbu X (LDraw memakai Y ke bawah), jadi di ruang tempat
+  // position/toPos hidup, "lebih tinggi di dunia" berarti y LEBIH KECIL. Terukur pada
+  // gaya hujan: fromPos.y - toPos.y keluar -353 sampai -241 untuk keping yang jelas-jelas
+  // menggantung di atas titik pasangnya. Versi pertama memakai selisih apa adanya dan
+  // karena itu tidak pernah mematikan satu bayangan pun.
+  const above = e.toPos.y - e.part.position.y;
+  setPartCastShadow(e, above <= modelMaxDim * AIRBORNE_SHADOW_HEIGHT_FACTOR);
+}
+
 function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
   const activeBuildPreset = BUILD_STYLE_PRESETS[buildStyleEl.value];
@@ -9180,6 +9278,14 @@ function stepSimulation(dt, isRecordingStep) {
         e.landTime = explodeState.elapsed;
         playSnapSound();
       }
+      // Sudah mendarat berarti sudah di tempatnya: selalu menyumbang bayangan, tanpa
+      // dinilai ulang. Penilaian di bawah memakai posisi frame SEBELUMNYA, jadi keping yang
+      // melewati ambang tepat di frame terakhir tidak pernah dinilai ulang - loop berhenti
+      // jalan setelahnya, dan kepingnya selesai tanpa bayangan. Terukur: 1 dari 48. Percobaan
+      // pertama menambahkan penyalaan paksa di dalam blok pendaratan di atas dan justru
+      // membuatnya 2 dari 48, karena baris ini menimpanya kembali pada frame yang sama.
+      if (e.landed) setPartCastShadow(e, true);
+      else updatePartShadow(e);
       // Instant snap: absent, then present and finished. No interpolation of any kind, so the
       // position and orientation are exactly the assembled ones from the first frame the part
       // is visible — nothing to overlap, nothing to pass through, nothing to reorient.
