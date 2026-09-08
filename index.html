@@ -243,13 +243,36 @@
     <div class="panelBody">
       <div class="tabBar">
         <button class="tabBtn active" data-tab="model">Model</button>
-        <button class="tabBtn" data-tab="rakit">Rakit</button>
-        <button class="tabBtn" data-tab="warna">Warna</button>
-        <button class="tabBtn" data-tab="watermark">Watermark</button>
         <button class="tabBtn" data-tab="tampilan">Tampilan</button>
-        <button class="tabBtn" data-tab="suara">Suara</button>
+        <button class="tabBtn" data-tab="animasi">Animasi</button>
         <button class="tabBtn" data-tab="rekam">Rekam</button>
-        <button class="tabBtn" data-tab="ai">AI</button>
+      </div>
+
+      <!-- Aksi rakit hidup DI LUAR tab, jadi selalu terlihat. Sebelumnya ia ada di
+           dalam tab "Rakit": menala latar di Tampilan lalu menekan "Mulai rakit"
+           berarti pindah tab, tiap kali, sepanjang penyetelan. -->
+      <div id="quickActions">
+        <div class="btn-row">
+          <button id="playPauseAssembly" class="btn-primary">Mulai rakit</button>
+        </div>
+        <div class="btn-row">
+        <button id="showcasePreset" class="btn-secondary" title="Setelan showcase: animasi yang enak ditonton dalam satu klik">Showcase</button>
+        <button id="heroPreset" class="btn-secondary">Kamera Hero</button>
+        </div>
+        <div class="btn-row">
+          <button id="prepareAll" class="btn-secondary">Siapkan semua</button>
+          <button id="prepareSelected" class="btn-secondary" title="Siapkan hanya bagian yang dipilih">Siapkan pilihan</button>
+        </div>
+        <div class="btn-row">
+          <button id="restartAssembly" class="btn-secondary" title="Ulangi perakitan dari awal">Ulangi</button>
+          <button id="stopAssembly" class="btn-secondary">Berhenti</button>
+        </div>
+        <div id="selectionCount">0 bagian dipilih</div>
+
+        <div class="btn-row">
+          <button id="clearSelection" class="btn-secondary" title="Bersihkan pilihan">Batal pilih</button>
+          <button id="resetView" class="btn-secondary">Reset kamera</button>
+        </div>
       </div>
 
       <div class="tabPanel" data-tabpanel="model">
@@ -263,115 +286,9 @@
         <label class="row"><input id="importAssembled" type="checkbox" /> Muat langsung dalam keadaan jadi</label>
         <div class="hint">Model muncul utuh, bukan sebagai tumpukan part. Untuk melihat-lihat, memotret, mode gerak, atau merekam tanpa menunggu perakitan. Tombol "Mulai rakit" tetap berfungsi &mdash; menekannya akan menceraikan lalu merakitnya seperti biasa.</div>
         <div class="hint">Kumpulan model set LEGO resmi dari LDraw parts library (103 model) — ketik untuk cari, tinggal pilih tanpa perlu unggah file sendiri.</div>
-      </div>
-
-      <div class="tabPanel" data-tabpanel="rakit" hidden>
-        <!-- Actions first: this is what the tab is for, and it used to sit below fifteen
-             settings so the primary button could not be reached without scrolling past all
-             of them. Settings follow, grouped and collapsible. -->
-        <div class="btn-row">
-          <button id="playPauseAssembly" class="btn-primary">Mulai rakit</button>
-        </div>
-        <button id="showcasePreset" class="btn-secondary">Setelan showcase</button>
-        <button id="heroPreset" class="btn-secondary">Kamera Hero (studio ungu)</button>
-        <div class="hint">Satu klik untuk animasi yang enak ditonton: Step by Step, susunan rapi, kamera lebar dengan putar otomatis lambat, dan reveal di akhir. <b>Kamera ikuti part sengaja dimatikan</b> &mdash; dirender berdampingan, mengikuti part memberi close-up brick gelap tanpa konteks, sementara bidikan lebar memperlihatkan bentuknya tumbuh sehingga penonton bisa menebak.</div>
-        <div class="btn-row">
-          <button id="prepareAll" class="btn-secondary">Siapkan semua</button>
-          <button id="prepareSelected" class="btn-secondary">Siapkan yang dipilih</button>
-        </div>
-        <div class="btn-row">
-          <button id="restartAssembly" class="btn-secondary">Ulangi dari awal</button>
-          <button id="stopAssembly" class="btn-secondary">Berhenti</button>
-        </div>
-        <div id="selectionCount">0 bagian dipilih</div>
-        <div class="hint">Tip: tekan "Mulai rakit" dulu untuk pratinjau — apa yang terlihat di layar persis sama dengan yang akan terekam</div>
-
-        <details class="group" open>
-          <summary>Animasi</summary>
+        <details class="group">
+          <summary>Warna</summary>
           <div class="groupBody">
-        <div class="field-row">
-          <span>Gaya rakit</span>
-          <select id="buildStyle" style="width:auto;">
-            <option value="smooth" selected>Smooth Build</option>
-            <option value="fast">Fast Build</option>
-            <option value="cinematic">Cinematic Build</option>
-            <option value="stepbystep">Step by Step</option>
-            <option value="rain">Hujan (jatuh dari atas)</option>
-            <option value="instant">Instant Snap (muncul di tempat)</option>
-          </select>
-        </div>
-        <label class="row" id="instantSnapFlipRow" style="display:none;">Efek putar sebelum terpasang <input id="instantSnapFlip" type="checkbox" /></label>
-        <div class="hint" id="instantSnapFlipHint" style="display:none;">Part muncul dalam keadaan terbalik 180&deg; lalu berputar cepat ke posisi akhirnya, dibarengi efek "klik" yang sudah ada &mdash; bukan sekadar muncul diam di tempat.</div>
-        <div class="field-row">
-          <span>Susunan awal</span>
-          <select id="scatterLayout" style="width:auto;">
-            <option value="circle" selected>Melingkar</option>
-            <option value="grid">Baris rapi</option>
-            <option value="random">Acak</option>
-            <option value="neat">Rapi dekat model</option>
-          </select>
-        </div>
-        <div class="field-row">
-          <span>Arah rakit</span>
-          <select id="buildDirection" style="width:auto;">
-            <option value="auto" selected>Otomatis (belakang dulu)</option>
-            <option value="front">Depan dulu</option>
-            <option value="left">Kiri dulu</option>
-            <option value="right">Kanan dulu</option>
-          </select>
-        </div>
-        <div class="hint">Bagian bawah tetap dipasang lebih dulu apa pun pilihannya. Part berikutnya juga selalu diprioritaskan yang terdekat dari part yang baru saja terpasang, supaya model tidak melompat antar sisi yang jauh &mdash; karena itu, pengaruh "Arah rakit" biasanya hanya terlihat jelas pada part PERTAMA yang dipasang dan saat rakitan mulai membangun bagian baru yang masih terpisah dari yang sudah ada, bukan pada keseluruhan urutan.</div>
-        <div class="field-row">
-          <span>Gaya terbang</span>
-          <select id="flightStyle" style="width:auto;">
-            <option value="normal" selected>Normal</option>
-            <option value="spin">Berputar</option>
-            <option value="float">Melayang</option>
-          </select>
-        </div>
-        <label class="row">Kecepatan rakit/keping <input id="pieceSpeed" type="range" min="0.2" max="1.5" step="0.05" value="0.6" /></label>
-        <label class="row">Durasi target otomatis <input id="autoTargetDuration" type="checkbox" /></label>
-        <div class="field-row">
-          <span>Target durasi (detik)</span>
-          <input id="targetDurationSeconds" type="number" min="5" max="600" step="1" value="30" style="width:70px;" />
-        </div>
-        <div class="hint" id="targetDurationReadout">Aktifkan untuk model besar supaya videonya pas di durasi target — kecepatan per-keping dihitung otomatis dan menggantikan slider di atas selama aktif</div>
-          </div>
-        </details>
-
-        <details class="group" open>
-          <summary>Kamera</summary>
-          <div class="groupBody">
-        <label class="row" id="autoRotateRow">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
-        <label class="row" id="rotateSpeedRow">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
-        <div class="hint" id="autoRotateHint">Meja putar berhenti selama Cinematic Camera sedang mengikuti part dan selama reveal multi-sudut — dua gerakan kamera sekaligus membuat pusing. Berlaku saat model diam, atau saat merakit tanpa Cinematic Camera.</div>
-        <label class="row">Kamera ikuti part yang dipasang (Cinematic Camera) <input id="cameraFollow" type="checkbox" checked /></label>
-        <div class="field-row">
-          <span>Gerakan kamera follow</span>
-          <select id="cameraFollowMode" style="width:auto;">
-            <option value="soft" selected>Lembut (disarankan)</option>
-            <option value="orbit">Ikuti penuh (sinematik)</option>
-          </select>
-        </div>
-        <div class="hint">Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing.</div>
-        <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="1.2" /></label>
-        <div class="field-row">
-          <span>Respons kamera</span>
-          <span class="hint">Pelan</span>
-          <input id="followSmoothness" type="range" min="0.3" max="1.5" step="0.1" value="0.5" style="flex:1; margin:0 6px;" />
-          <span class="hint">Cepat</span>
-        </div>
-        <label class="row">Reveal multi-sudut setelah selesai <input id="revealEnabled" type="checkbox" checked /></label>
-          </div>
-        </details>
-
-        <div class="btn-row">
-          <button id="clearSelection" class="btn-secondary">Bersihkan pilihan</button>
-          <button id="resetView" class="btn-secondary">Reset kamera</button>
-        </div>
-      </div>
-
-      <div class="tabPanel" data-tabpanel="warna" hidden>
         <div class="field-row">
           <span>Tema warna</span>
           <select id="colorTheme" style="width:auto;">
@@ -389,9 +306,97 @@
         <div class="hint">Tema tetap mempertahankan variasi terang/gelap part asli, cuma warnanya yang bergeser</div>
         <select id="colorSelect" disabled></select>
         <div class="hint">Warna langsung diterapkan begitu dipilih. Tanpa seleksi = berlaku ke semua part</div>
+          </div>
+        </details>
+        <details class="group">
+          <summary>Buat model dengan AI</summary>
+          <div class="groupBody">
+        <div class="field-row">
+          <span>API Key</span>
+          <input id="aiApiKeyInput" type="password" placeholder="Masukkan API key Gemini..." style="flex:1;" autocomplete="off" />
+          <button id="aiApiKeyToggle" class="btn-secondary" type="button" title="Tampilkan/sembunyikan API key">👁</button>
+        </div>
+        <div class="hint">Disimpan di perangkat ini saja (localStorage), belum di secure storage OS.</div>
+        <button id="aiTestConnectionBtn" class="btn-secondary" type="button">Tes Koneksi AI</button>
+        <div id="aiConnectionStatus" class="hint">Belum diuji.</div>
+
+        <div class="field-row">
+          <span>Model AI</span>
+          <select id="aiModelSelect" style="flex:1;">
+            <option value="gemini-flash-latest" selected>gemini-flash-latest</option>
+          </select>
+          <button id="aiReloadModelsBtn" class="btn-secondary" type="button" title="Muat ulang daftar model">↻</button>
+        </div>
+
+        <textarea id="aiPrompt" rows="3" placeholder="Contoh: buatkan meja sederhana"></textarea>
+        <button id="aiGenerateBtn" class="btn-primary" type="button">Generate</button>
+        <div id="aiGenerateStatus" class="hint">-</div>
+        <button id="aiExportBtn" class="btn-secondary" type="button" style="display:none;">Ekspor .ldr</button>
+        <div class="hint">Model yang dihasilkan AI akan tampil sebagai pratinjau seperti impor file biasa — konfirmasi untuk memakainya.</div>
+          </div>
+        </details>
       </div>
 
-      <div class="tabPanel" data-tabpanel="watermark" hidden>
+      <div class="tabPanel" data-tabpanel="tampilan" hidden>
+        <details class="group" open>
+          <summary>Material &amp; cahaya</summary>
+          <div class="groupBody">
+        <div class="field-row">
+          <span>Glossy</span>
+          <input id="materialRoughness" type="range" min="0" max="1" step="0.05" value="0.3" style="flex:1; margin: 0 6px;" />
+          <span>Doff</span>
+        </div>
+        <div class="field-row">
+          <span>Redup</span>
+          <input id="exposure" type="range" min="0.3" max="1.8" step="0.05" value="0.85" style="flex:1; margin: 0 6px;" />
+          <span>Terang</span>
+        </div>
+        <label class="row">Tampilkan garis tepi <input id="showEdges" type="checkbox" /></label>
+        <div class="hint" id="showEdgesHint">Garis tepi digambar sebagai objek terpisah dari setiap brick: pada model besar ini menaikkan draw call hampir tiga kali lipat (Vespa 1057 part: 1064 → 3150).</div>
+          </div>
+        </details>
+        <details class="group" open>
+          <summary>Latar &amp; lantai</summary>
+          <div class="groupBody">
+        <div class="field-row">
+          <span>Pattern lantai</span>
+          <select id="backgroundPattern" style="width:auto;">
+            <option value="none" selected>Studio polos</option>
+            <option value="grass">Rumput</option>
+            <option value="lego">Blok LEGO</option>
+            <option value="wood">Papan kayu</option>
+            <option value="sand">Pasir</option>
+            <option value="checker">Kotak-kotak</option>
+            <option value="gradient">Gradasi</option>
+          </select>
+        </div>
+        <label class="row" id="backgroundColorRow">Warna latar <input id="backgroundColorPicker" type="color" value="#c1d4d7" /></label>
+        <div class="hint">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
+        <div id="gradientColorsRow" style="display:none;">
+          <div class="gradientPresetRow" id="gradientPresetRow">
+            <button type="button" class="gradientPresetBtn" data-center="#f8f0ff" data-edge="#8a5cf0" title="Ungu Cerah" style="background: radial-gradient(circle at 35% 30%, #f8f0ff 0%, #8a5cf0 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#fff6e0" data-edge="#ff9548" title="Jingga Cerah" style="background: radial-gradient(circle at 35% 30%, #fff6e0 0%, #ff9548 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#eaf8ff" data-edge="#3fa3f0" title="Biru Langit" style="background: radial-gradient(circle at 35% 30%, #eaf8ff 0%, #3fa3f0 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#eafff4" data-edge="#3ecf94" title="Hijau Segar" style="background: radial-gradient(circle at 35% 30%, #eafff4 0%, #3ecf94 100%);"></button>
+            <button type="button" class="gradientPresetBtn" data-center="#fff0f7" data-edge="#f0629f" title="Merah Muda" style="background: radial-gradient(circle at 35% 30%, #fff0f7 0%, #f0629f 100%);"></button>
+            <!-- Ungu jenuh, bukan ungu pucat seperti empat swatch di atas: ini latar studio
+                 yang dipakai template kamera Hero, tempat balok terang berdiri kontras. -->
+            <button type="button" class="gradientPresetBtn" data-center="#a894f7" data-edge="#3a1794" title="Ungu Studio" style="background: radial-gradient(circle at 35% 30%, #a894f7 0%, #3a1794 100%);"></button>
+          </div>
+          <label class="row">Warna tengah (terang) <input id="gradientColorCenter" type="color" value="#f8f0ff" /></label>
+          <label class="row">Warna pinggir (gelap) <input id="gradientColorEdge" type="color" value="#8a5cf0" /></label>
+        </div>
+          </div>
+        </details>
+        <details class="group" open>
+          <summary>Kamera</summary>
+          <div class="groupBody">
+        <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
+          </div>
+        </details>
+        <details class="group">
+          <summary>Watermark</summary>
+          <div class="groupBody">
         <div class="field-row">
           <span>Jenis</span>
           <select id="watermarkType" style="width:auto;">
@@ -455,68 +460,98 @@
           </div>
         </details>
         <button id="clearWatermark" class="btn-secondary">Hapus watermark</button>
+          </div>
+        </details>
       </div>
 
-      <div class="tabPanel" data-tabpanel="tampilan" hidden>
-        <details class="group" open>
-          <summary>Material &amp; cahaya</summary>
+      <div class="tabPanel" data-tabpanel="animasi" hidden>
+        <details class="group">
+          <summary>Tentang preset &amp; pratinjau</summary>
           <div class="groupBody">
-        <div class="field-row">
-          <span>Glossy</span>
-          <input id="materialRoughness" type="range" min="0" max="1" step="0.05" value="0.3" style="flex:1; margin: 0 6px;" />
-          <span>Doff</span>
-        </div>
-        <div class="field-row">
-          <span>Redup</span>
-          <input id="exposure" type="range" min="0.3" max="1.8" step="0.05" value="0.85" style="flex:1; margin: 0 6px;" />
-          <span>Terang</span>
-        </div>
-        <label class="row">Tampilkan garis tepi <input id="showEdges" type="checkbox" /></label>
-        <div class="hint" id="showEdgesHint">Garis tepi digambar sebagai objek terpisah dari setiap brick: pada model besar ini menaikkan draw call hampir tiga kali lipat (Vespa 1057 part: 1064 → 3150).</div>
+        <div class="hint">Satu klik untuk animasi yang enak ditonton: Step by Step, susunan rapi, kamera lebar dengan putar otomatis lambat, dan reveal di akhir. <b>Kamera ikuti part sengaja dimatikan</b> &mdash; dirender berdampingan, mengikuti part memberi close-up brick gelap tanpa konteks, sementara bidikan lebar memperlihatkan bentuknya tumbuh sehingga penonton bisa menebak.</div>
+        <div class="hint">Tip: tekan "Mulai rakit" dulu untuk pratinjau — apa yang terlihat di layar persis sama dengan yang akan terekam</div>
           </div>
         </details>
         <details class="group" open>
-          <summary>Latar &amp; lantai</summary>
+          <summary>Animasi</summary>
           <div class="groupBody">
         <div class="field-row">
-          <span>Pattern lantai</span>
-          <select id="backgroundPattern" style="width:auto;">
-            <option value="none" selected>Studio polos</option>
-            <option value="grass">Rumput</option>
-            <option value="lego">Blok LEGO</option>
-            <option value="wood">Papan kayu</option>
-            <option value="sand">Pasir</option>
-            <option value="checker">Kotak-kotak</option>
-            <option value="gradient">Gradasi</option>
+          <span>Gaya rakit</span>
+          <select id="buildStyle" style="width:auto;">
+            <option value="smooth" selected>Smooth Build</option>
+            <option value="fast">Fast Build</option>
+            <option value="cinematic">Cinematic Build</option>
+            <option value="stepbystep">Step by Step</option>
+            <option value="rain">Hujan (jatuh dari atas)</option>
+            <option value="instant">Instant Snap (muncul di tempat)</option>
           </select>
         </div>
-        <label class="row" id="backgroundColorRow">Warna latar <input id="backgroundColorPicker" type="color" value="#c1d4d7" /></label>
-        <div class="hint">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
-        <div id="gradientColorsRow" style="display:none;">
-          <div class="gradientPresetRow" id="gradientPresetRow">
-            <button type="button" class="gradientPresetBtn" data-center="#f8f0ff" data-edge="#8a5cf0" title="Ungu Cerah" style="background: radial-gradient(circle at 35% 30%, #f8f0ff 0%, #8a5cf0 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#fff6e0" data-edge="#ff9548" title="Jingga Cerah" style="background: radial-gradient(circle at 35% 30%, #fff6e0 0%, #ff9548 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#eaf8ff" data-edge="#3fa3f0" title="Biru Langit" style="background: radial-gradient(circle at 35% 30%, #eaf8ff 0%, #3fa3f0 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#eafff4" data-edge="#3ecf94" title="Hijau Segar" style="background: radial-gradient(circle at 35% 30%, #eafff4 0%, #3ecf94 100%);"></button>
-            <button type="button" class="gradientPresetBtn" data-center="#fff0f7" data-edge="#f0629f" title="Merah Muda" style="background: radial-gradient(circle at 35% 30%, #fff0f7 0%, #f0629f 100%);"></button>
-            <!-- Ungu jenuh, bukan ungu pucat seperti empat swatch di atas: ini latar studio
-                 yang dipakai template kamera Hero, tempat balok terang berdiri kontras. -->
-            <button type="button" class="gradientPresetBtn" data-center="#a894f7" data-edge="#3a1794" title="Ungu Studio" style="background: radial-gradient(circle at 35% 30%, #a894f7 0%, #3a1794 100%);"></button>
-          </div>
-          <label class="row">Warna tengah (terang) <input id="gradientColorCenter" type="color" value="#f8f0ff" /></label>
-          <label class="row">Warna pinggir (gelap) <input id="gradientColorEdge" type="color" value="#8a5cf0" /></label>
+        <label class="row" id="instantSnapFlipRow" style="display:none;">Efek putar sebelum terpasang <input id="instantSnapFlip" type="checkbox" /></label>
+        <div class="hint" id="instantSnapFlipHint" style="display:none;">Part muncul dalam keadaan terbalik 180&deg; lalu berputar cepat ke posisi akhirnya, dibarengi efek "klik" yang sudah ada &mdash; bukan sekadar muncul diam di tempat.</div>
+        <div class="field-row">
+          <span>Susunan awal</span>
+          <select id="scatterLayout" style="width:auto;">
+            <option value="circle" selected>Melingkar</option>
+            <option value="grid">Baris rapi</option>
+            <option value="random">Acak</option>
+            <option value="neat">Rapi dekat model</option>
+          </select>
         </div>
+        <div class="field-row">
+          <span>Arah rakit</span>
+          <select id="buildDirection" style="width:auto;">
+            <option value="auto" selected>Otomatis (belakang dulu)</option>
+            <option value="front">Depan dulu</option>
+            <option value="left">Kiri dulu</option>
+            <option value="right">Kanan dulu</option>
+          </select>
+        </div>
+        <div class="hint">Bagian bawah tetap dipasang lebih dulu apa pun pilihannya. Part berikutnya juga selalu diprioritaskan yang terdekat dari part yang baru saja terpasang, supaya model tidak melompat antar sisi yang jauh &mdash; karena itu, pengaruh "Arah rakit" biasanya hanya terlihat jelas pada part PERTAMA yang dipasang dan saat rakitan mulai membangun bagian baru yang masih terpisah dari yang sudah ada, bukan pada keseluruhan urutan.</div>
+        <div class="field-row">
+          <span>Gaya terbang</span>
+          <select id="flightStyle" style="width:auto;">
+            <option value="normal" selected>Normal</option>
+            <option value="spin">Berputar</option>
+            <option value="float">Melayang</option>
+          </select>
+        </div>
+        <label class="row">Kecepatan rakit/keping <input id="pieceSpeed" type="range" min="0.2" max="1.5" step="0.05" value="0.6" /></label>
+        <label class="row">Durasi target otomatis <input id="autoTargetDuration" type="checkbox" /></label>
+        <div class="field-row">
+          <span>Target durasi (detik)</span>
+          <input id="targetDurationSeconds" type="number" min="5" max="600" step="1" value="30" style="width:70px;" />
+        </div>
+        <div class="hint" id="targetDurationReadout">Aktifkan untuk model besar supaya videonya pas di durasi target — kecepatan per-keping dihitung otomatis dan menggantikan slider di atas selama aktif</div>
           </div>
         </details>
         <details class="group" open>
           <summary>Kamera</summary>
           <div class="groupBody">
-        <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
+        <label class="row" id="autoRotateRow">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
+        <label class="row" id="rotateSpeedRow">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
+        <div class="hint" id="autoRotateHint">Meja putar berhenti selama Cinematic Camera sedang mengikuti part dan selama reveal multi-sudut — dua gerakan kamera sekaligus membuat pusing. Berlaku saat model diam, atau saat merakit tanpa Cinematic Camera.</div>
+        <label class="row">Kamera ikuti part yang dipasang (Cinematic Camera) <input id="cameraFollow" type="checkbox" checked /></label>
+        <div class="field-row">
+          <span>Gerakan kamera follow</span>
+          <select id="cameraFollowMode" style="width:auto;">
+            <option value="soft" selected>Lembut (disarankan)</option>
+            <option value="orbit">Ikuti penuh (sinematik)</option>
+          </select>
+        </div>
+        <div class="hint">Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing.</div>
+        <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="1.2" /></label>
+        <div class="field-row">
+          <span>Respons kamera</span>
+          <span class="hint">Pelan</span>
+          <input id="followSmoothness" type="range" min="0.3" max="1.5" step="0.1" value="0.5" style="flex:1; margin:0 6px;" />
+          <span class="hint">Cepat</span>
+        </div>
+        <label class="row">Reveal multi-sudut setelah selesai <input id="revealEnabled" type="checkbox" checked /></label>
           </div>
         </details>
-      </div>
-
-      <div class="tabPanel" data-tabpanel="suara" hidden>
+        <details class="group">
+          <summary>Suara</summary>
+          <div class="groupBody">
         <label class="row">Efek suara rakit <input id="soundEnabled" type="checkbox" checked /></label>
         <div class="field-row">
           <span>Suara per-keping</span>
@@ -552,6 +587,8 @@
         <input id="musicUpload" type="file" accept="audio/*" style="display:none" />
         <button id="musicUploadBtn" class="btn-secondary">Unggah musik (mp3)...</button>
         <div class="hint">Musik otomatis diulang mengikuti durasi rakit dan ikut masuk ke hasil rekaman. Unggahan hanya tersimpan selama sesi ini.</div>
+          </div>
+        </details>
       </div>
 
       <div class="tabPanel" data-tabpanel="rekam" hidden>
@@ -606,32 +643,6 @@
         <button id="exportPngBtn" class="btn-secondary">Unduh PNG</button>
         <div class="hint">Digambar 2x lipat lalu dikecilkan, jadi tepinya bersih tanpa membengkakkan berkas: HD sekitar 80 KB, 4K sekitar 600 KB. Latar transparan untuk ditempel ke desain lain &mdash; ukurannya tidak lebih kecil, malah sedikit lebih besar di HD.</div>
       </div>
-
-      <div class="tabPanel" data-tabpanel="ai" hidden>
-        <div class="field-row">
-          <span>API Key</span>
-          <input id="aiApiKeyInput" type="password" placeholder="Masukkan API key Gemini..." style="flex:1;" autocomplete="off" />
-          <button id="aiApiKeyToggle" class="btn-secondary" type="button" title="Tampilkan/sembunyikan API key">👁</button>
-        </div>
-        <div class="hint">Disimpan di perangkat ini saja (localStorage), belum di secure storage OS.</div>
-        <button id="aiTestConnectionBtn" class="btn-secondary" type="button">Tes Koneksi AI</button>
-        <div id="aiConnectionStatus" class="hint">Belum diuji.</div>
-
-        <div class="field-row">
-          <span>Model AI</span>
-          <select id="aiModelSelect" style="flex:1;">
-            <option value="gemini-flash-latest" selected>gemini-flash-latest</option>
-          </select>
-          <button id="aiReloadModelsBtn" class="btn-secondary" type="button" title="Muat ulang daftar model">↻</button>
-        </div>
-
-        <textarea id="aiPrompt" rows="3" placeholder="Contoh: buatkan meja sederhana"></textarea>
-        <button id="aiGenerateBtn" class="btn-primary" type="button">Generate</button>
-        <div id="aiGenerateStatus" class="hint">-</div>
-        <button id="aiExportBtn" class="btn-secondary" type="button" style="display:none;">Ekspor .ldr</button>
-        <div class="hint">Model yang dihasilkan AI akan tampil sebagai pratinjau seperti impor file biasa — konfirmasi untuk memakainya.</div>
-      </div>
-
       <div id="statusPill">Menunggu file model...</div>
     </div>
   </div>

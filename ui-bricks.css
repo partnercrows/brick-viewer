@@ -338,6 +338,29 @@ button.btn-secondary:focus-visible,
 }
 .tabBtn.active:hover { background: var(--brick-blue, #0d69ab); color: #fff; }
 
+
+/* --- Bilah aksi tetap ---
+ *
+ * Tombol rakit dulu hidup di dalam tab "Rakit". Untuk satu iterasi shot seorang animator
+ * menyentuh latar (Tampilan), gaya rakit (Animasi) dan rasio (Rekam), lalu harus kembali
+ * ke Rakit hanya untuk menekan "Mulai rakit" - tiap kali. Sekarang aksinya di luar tab,
+ * jadi tab hanya berisi setelan dan tombolnya tidak pernah menghilang.
+ *
+ * Alas cekung memisahkannya dari isi tab: ini kontrol, bukan salah satu setelan. */
+#quickActions {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 10px; margin-bottom: 12px;
+  border-radius: 11px;
+  background: rgba(22, 32, 44, 0.06);
+  box-shadow: inset 0 2px 0 rgba(22, 32, 44, 0.05);
+}
+/* Rapat: empat baris tombol harus muat tanpa mendorong isi tab ke bawah lipatan.
+   Percobaan pertama menaruh dua paragraf penjelasan di sini juga dan bilahnya memakan
+   separuh layar - penjelasannya sekarang tinggal di tab Animasi. */
+#quickActions button { padding: 6px 8px; font-size: 12px; }
+#quickActions #playPauseAssembly { padding: 9px 10px; font-size: 13px; }
+#quickActions #selectionCount { margin: -2px 0 0; }
+
 /* --- Keadaan nonaktif: sengaja paling akhir ---
  *
  * Ditaruh di bawah semua varian warna supaya urutan yang memutuskan, bukan aritmetika
