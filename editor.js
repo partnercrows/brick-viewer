@@ -307,14 +307,65 @@ function updateZoomReadout() {
 // padahal library yang dipakai menaruhnya di `parts/s/`, lalu apa pun yang sudah ada
 // salinan lokalnya diarahkan ke sana supaya tidak bergantung pada CDN.
 const loadingManager = new THREE.LoadingManager();
+
+// Sub-berkas milik dokumen disajikan sebagai blob, bukan dibiarkan lolos ke jaringan.
+//
+// Ini memperbaiki bug yang terukur: MPD LEGO asli menamai submodelnya dengan awalan gaya
+// subpart, mis. `0 FILE s\10298 - 3660bs01.dat`, dan rujukannya persis sama. LDrawLoader
+// tetap membuang awalan `s\` lalu MENCARI BERKAS ITU KE INTERNET. Untuk Vespa 10298
+// hasilnya 260 permintaan 404 dari 295 — 30 detik menunggu berkas yang sejak awal sudah
+// ada di dokumen — dan ref teratasnya ikut gagal sehingga TIDAK ADA yang tampil sama
+// sekali. Mencocokkan nama di sini membuat sub-berkas dokumen berperilaku seperti berkas
+// library, apa pun ejaan yang dipakai loader.
+//
+// Nama dokumen sengaja menang atas part library dengan nama sama: itu memang arti
+// definisi inline di MPD.
+const normaliseSubfileKey = (name) => String(name).replace(/\\/g, '/').replace(/^(?:parts\/|p\/|s\/)+/i, '').toLowerCase();
+function docSubfileBlobs() {
+  if (!doc) return null;
+  if (doc.__subfileBlobs) return doc.__subfileBlobs;
+  const map = new Map();
+  doc.files.forEach((file) => {
+    if (!file.name) return;
+    const text = file.items
+      .map((item) => (item.kind === 'ref' && (item.dirty || item.raw === undefined) ? refToLine(item) : item.raw))
+      .join('\n');
+    const url = URL.createObjectURL(new Blob([`${text}\n`], { type: 'text/plain' }));
+    map.set(normaliseSubfileKey(file.name), url);
+  });
+  doc.__subfileBlobs = map;
+  return map;
+}
+function releaseSubfileBlobs(target) {
+  if (target && target.__subfileBlobs) {
+    target.__subfileBlobs.forEach((url) => URL.revokeObjectURL(url));
+    target.__subfileBlobs = null;
+  }
+}
+
 loadingManager.setURLModifier((url) => {
   const match = url.match(/(\/complete\/ldraw\/parts\/)([^/]*s\d+\.dat)(?=\?|$)/i);
   const cdnUrl = (!match || match[1].endsWith('/parts/s/')) ? url : url.replace(match[1], `${match[1]}s/`);
   const relMatch = cdnUrl.match(/\/complete\/ldraw\/(.+?)(?:\?|$)/i);
   const relPath = relMatch && relMatch[1];
   if (!relPath) return cdnUrl;
+  const blobs = docSubfileBlobs();
+  const own = blobs && blobs.get(normaliseSubfileKey(decodeURIComponent(relPath)));
+  if (own) return own;
   const localHit = resolveLocalLdrawPath(relPath);
-  return localHit ? `ldraw-library/${localHit}` : cdnUrl;
+  if (localHit) return `ldraw-library/${localHit}`;
+  // Jalur untuk CDN juga harus dirapikan, bukan hanya jalur untuk pencarian lokal.
+  // LDrawLoader menebak lokasi sebuah berkas dengan MENUMPUK awalan: `parts/p/48/x.dat`,
+  // `parts/parts/s/x.dat`. Tebakan seperti itu 404 di mana pun, jadi loader tidak pernah
+  // sampai ke tebakan berikutnya yang benar. Terukur pada Vespa 10298: 59 permintaan 404
+  // yang seluruhnya primitif, dan karena satu primitif yang tidak terselesaikan membuat
+  // parse tidak pernah selesai, SELURUH model gagal tampil. Yang dibuang hanya tumpukan
+  // awalannya — awalan terakhir dipertahankan karena itulah yang bermakna.
+  const canonical = relPath.replace(/^((?:(?:parts|p)\/)+)/i, (run) => {
+    const segs = run.replace(/\/$/, '').split('/');
+    return `${segs[segs.length - 1]}/`;
+  });
+  return canonical === relPath ? cdnUrl : cdnUrl.replace(relPath, canonical);
 });
 
 // --- Keadaan dokumen ---
@@ -332,10 +383,34 @@ let modelName = '';
 let modelText = '';          // teks asli, untuk pembanding "sudah berubah atau belum"
 let doc = null;
 let editFileName = '';       // sub-berkas mana yang sedang diedit
-let instances = new Map(); // id ref -> Object3D
+let instances = new Map(); // jalur instance -> Object3D (lihat instantiateTree)
 let nodeToRef = new Map(); // Object3D (akar instance) -> ref
+// Keping sesungguhnya, tanpa menghitung grup perantara. instances.size sekarang memuat
+// keduanya, jadi ia bukan lagi angka yang berarti bagi pengguna.
+let leafCount = 0;
+let lastBuildTiming = null;
 
 function setStatusText(text) { selInfoEl.textContent = text; }
+
+// --- Indikator pemuatan ---
+//
+// Membuka model besar memakan puluhan detik dan sebelumnya layar hanya diam: tidak ada
+// tanda apakah aplikasinya bekerja, menunggu jaringan, atau sudah mati.
+const loadingEl = document.getElementById('loadingOverlay');
+const loadingTextEl = document.getElementById('loadingText');
+const loadingBarEl = document.getElementById('loadingBar');
+function showLoading(text) {
+  if (!loadingEl) return;
+  loadingTextEl.textContent = text;
+  loadingBarEl.style.width = '0%';
+  loadingEl.style.display = 'grid';
+}
+function hideLoading() { if (loadingEl) loadingEl.style.display = 'none'; }
+function reportLoadProgress(done, total) {
+  if (!loadingEl || loadingEl.style.display === 'none' || !total) return;
+  loadingBarEl.style.width = `${Math.round((done / total) * 100)}%`;
+  loadingTextEl.textContent = `Menyiapkan geometri part — ${done} dari ${total}`;
+}
 
 // --- Pemuatan geometri part ---
 //
@@ -414,7 +489,12 @@ async function getPartTemplate(file, colour) {
   const key = templateKey(file, colour);
   if (templateCache.has(key)) return templateCache.get(key);
   const loader = await ensureLoader();
-  const text = `0 FILE __eil_inst.ldr\n1 ${colour} 0 0 0 1 0 0 0 1 0 0 0 1 ${file}\n0 NOFILE\n${docSubfileContext()}`;
+  // TANPA melampirkan seluruh dokumen sebagai konteks. Dulu setiap template membawa salinan
+  // teks dokumen supaya submodel bisa diselesaikan; sejak sub-berkas dokumen disajikan
+  // sebagai blob lewat URL modifier, loader menemukannya sendiri. Melampirkannya sekarang
+  // justru kuadratik: dengan ratusan template per model, Vespa 10298 naik dari 28 ke 119
+  // detik hanya karena dokumen yang sama diurai ulang di setiap template.
+  const text = `0 FILE __eil_inst.ldr\n1 ${colour} 0 0 0 1 0 0 0 1 0 0 0 1 ${file}\n0 NOFILE\n`;
   // Batas waktu, dan ini bukan kehati-hatian teoretis. Kalau satu sub-berkas tidak bisa
   // diambil (part yang hanya ada di CDN sementara jaringan mati), LDrawLoader mengulang
   // permintaannya dan callback selesai/gagalnya TIDAK PERNAH dipanggil. Terukur: menukar
@@ -425,7 +505,7 @@ async function getPartTemplate(file, colour) {
   // saat mesinnya sibuk — batasnya ikut memangkas pengambilan yang sebenarnya sehat. Batas
   // ini hanya untuk memutus penantian yang tidak akan pernah berakhir, jadi ia harus jauh
   // di atas pengambilan terlambat yang wajar, bukan sedekat mungkin dengannya.
-  const TEMPLATE_TIMEOUT_MS = 30000;
+  const TEMPLATE_TIMEOUT_MS = 60000;
   let timedOut = false;
   const node = await new Promise((resolve) => {
     const timer = setTimeout(() => { timedOut = true; resolve(null); }, TEMPLATE_TIMEOUT_MS);
@@ -458,14 +538,77 @@ function resolveColour(refColour, inherited) {
  * dipecah lagi di pemanggil — versi pertama memakai kunci gabungan "berkas<pemisah>warna"
  * dengan pemisah yang ternyata tertulis sebagai byte NUL, tak terlihat di editor mana pun.
  */
-function collectTemplateNeeds(file, inherited, out = new Map()) {
-  if (!file) return out;
+// Sedalam apa pun penelusuran boleh turun. MPD LEGO asli sampai kedalaman 5; batas ini
+// hanya penjaga terhadap rujukan melingkar yang lolos dari `stack`.
+const MAX_NEST_DEPTH = 16;
+
+/**
+ * Kombinasi (part library, warna) yang perlu diurai. Submodel dokumen TIDAK diminta ke
+ * LDrawLoader sebagai satu kesatuan — ia ditelusuri di sini dan dibangun sendiri, supaya
+ * setiap baris di setiap kedalaman punya node sendiri yang bisa dipilih.
+ *
+ * Memo per (berkas, warna) itu wajib, bukan optimasi: Vespa 10298 menghasilkan 5560 node
+ * instance dari 86 submodel, satu di antaranya dipakai 40 kali. Tanpa memo, penelusuran
+ * kebutuhan mengulang cabang yang sama sebanyak itu juga.
+ */
+function collectTemplateNeeds(file, inherited, out = new Map(), seen = new Set(), depth = 0) {
+  if (!file || depth > MAX_NEST_DEPTH) return out;
   refsOf(file).forEach((ref) => {
     const colour = resolveColour(ref.colour, inherited);
-    out.set(templateKey(ref.file, colour), { file: ref.file, colour });
+    const key = templateKey(ref.file, colour);
+    if (isSubfileRef(doc, ref.file)) {
+      if (seen.has(key)) return;
+      seen.add(key);
+      // Poligon mentah milik submodel itu sendiri ikut diurai sebagai satu template.
+      if (hasInlineGeometry(findFile(doc, ref.file))) out.set(inlineKey(ref.file, colour), { file: ref.file, colour, inline: true });
+      collectTemplateNeeds(findFile(doc, ref.file), colour, out, seen, depth + 1);
+      return;
+    }
+    out.set(key, { file: ref.file, colour });
   });
   return out;
 }
+
+const inlineKey = (file, colour) => `${templateKey(file, colour)}inline`;
+const hasInlineGeometry = (file) => !!file && file.items.some((item) => item.kind === 'raw' && /^\s*[2-5]\s/.test(item.raw));
+
+/**
+ * Semua template part diurai dalam SATU panggilan, bukan satu panggilan per template.
+ *
+ * Terukur pada Vespa 10298 dengan 611 template: 611 panggilan parse terpisah memakan 102
+ * detik, sementara satu parse yang membangun jumlah geometri yang sama selesai dalam 28.
+ * Berkasnya tidak diambil ulang (721 fetch lokal pada kedua cara) - yang mahal adalah
+ * ongkos tetap menyiapkan satu parse, dikalikan 611.
+ *
+ * Pemetaannya berdasarkan URUTAN, dan urutan adalah asumsi yang PERNAH salah di proyek ini:
+ * mencocokkan anak hasil LDrawLoader ke baris dokumen benar di dua model, lalu Iron Man
+ * memberi 4 anak untuk 5 baris. Karena itu jumlahnya diperiksa; kalau tidak sama persis,
+ * seluruh hasil batch dibuang dan jalur satu-per-satu yang dipakai. Cepat kalau bisa, benar
+ * selalu.
+ */
+async function preloadTemplatesBatched(needs) {
+  const parts = needs.filter((n) => !n.inline && !templateCache.has(templateKey(n.file, n.colour)));
+  if (parts.length < 2) return false;
+  const loader = await ensureLoader();
+  const body = parts.map((n) => `1 ${n.colour} 0 0 0 1 0 0 0 1 0 0 0 1 ${n.file}`).join('\n');
+  const text = `0 FILE __eil_batch.ldr\n${body}\n0 NOFILE\n`;
+  const group = await new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 180000);
+    loader.parse(text, (g) => { clearTimeout(timer); resolve(g); }, undefined,
+      () => { clearTimeout(timer); resolve(null); });
+  });
+  if (!group || group.children.length !== parts.length) return false;
+  const children = [...group.children];
+  parts.forEach((need, i) => {
+    const node = children[i];
+    node.parent = null;
+    node.matrixAutoUpdate = true;
+    node.matrix.identity();
+    templateCache.set(templateKey(need.file, need.colour), node);
+  });
+  return true;
+}
+
 
 function refMatrix(ref) {
   const [a, b, c, d, e, f, g, h, i] = ref.mat;
@@ -487,10 +630,13 @@ function refMatrix(ref) {
  * quaternion+skala, dan karena dokumenlah sumber kebenaran, node tidak pernah perlu
  * diedit langsung — cukup ditulis ulang dari dokumen setiap kali dokumen berubah.
  */
-function applyRefTransform(node, ref) {
+function applyRefTransform(node, ref, { updateWorld = true } = {}) {
   node.matrixAutoUpdate = false;
   node.matrix.copy(refMatrix(ref));
-  node.updateMatrixWorld(true);
+  // Saat membangun pohon, JANGAN perbarui matriks dunia per node: updateMatrixWorld(true)
+  // menelusuri seluruh subpohon, dan dipanggil di tiap tingkat sarang biayanya berlipat
+  // sedalam sarangnya. Sekali di akhir, pada akar model, hasilnya sama.
+  if (updateWorld) node.updateMatrixWorld(true);
 }
 
 /**
@@ -500,17 +646,58 @@ function applyRefTransform(node, ref) {
  * dibutuhkan "impor sebagai grup sementara" nanti. Isi submodel tidak bisa dipilih
  * satu-satu di fase ini; itu batas yang disengaja, bukan kelalaian.
  */
-function instantiate(ref, inherited) {
+/**
+ * Satu node per baris tipe-1, di SETIAP kedalaman — bukan hanya di berkas yang sedang
+ * disunting.
+ *
+ * Sebelumnya satu submodel diminta ke LDrawLoader sebagai satu kesatuan, jadi seluruh
+ * Vespa 10298 adalah satu objek: bilah status menulis "1 piece" dan tidak ada satu keping
+ * pun yang bisa diklik. Menelusuri dokumen sendiri membuat rodanya, orangnya, dan setiap
+ * bata di dalamnya jadi node tersendiri.
+ *
+ * Kuncinya JALUR instance (`12/45/78`), bukan id baris. Sebuah submodel boleh dipakai
+ * berkali-kali — 41 dari 86 submodel Vespa begitu, satu di antaranya 40 kali — jadi satu
+ * baris dokumen bisa muncul sebagai puluhan keping di layar. Untuk ref di berkas teratas
+ * jalurnya sengaja tetap berupa id baris apa adanya, supaya kode lama yang memakai id
+ * tetap benar.
+ */
+function instantiateTree(ref, inherited, pathPrefix, depth, stack, stats) {
   const colour = resolveColour(ref.colour, inherited);
-  const template = templateCache.get(templateKey(ref.file, colour));
-  if (!template) return null; // gagal dimuat — dihitung dan dilaporkan di status, bukan didiamkan
-  const node = template.clone();
+  const pathKey = pathPrefix === null ? ref.id : `${pathPrefix}/${ref.id}`;
+  const submodel = isSubfileRef(doc, ref.file);
+  let node;
+  if (submodel) {
+    const guard = templateKey(ref.file, colour);
+    if (depth > MAX_NEST_DEPTH || stack.has(guard)) return null; // rujukan melingkar
+    stack.add(guard);
+    node = new THREE.Group();
+    refsOf(findFile(doc, ref.file)).forEach((child) => {
+      const childNode = instantiateTree(child, colour, pathKey, depth + 1, stack, stats);
+      if (childNode) node.add(childNode);
+      else { stats.missing += 1; stats.missingFiles.add(child.file); }
+    });
+    const inline = templateCache.get(inlineKey(ref.file, colour));
+    if (inline) node.add(prepareLeaf(inline.clone()));
+    stack.delete(guard);
+  } else {
+    const template = templateCache.get(templateKey(ref.file, colour));
+    if (!template) return null; // gagal dimuat — dihitung dan dilaporkan di status
+    node = prepareLeaf(template.clone());
+    stats.leaves += 1;
+  }
   node.userData.refId = ref.id;
-  node.userData.isSubmodel = isSubfileRef(doc, ref.file);
-  node.traverse((n) => {
-    if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; }
-  });
-  applyRefTransform(node, ref);
+  node.userData.pathKey = pathKey;
+  node.userData.isSubmodel = submodel;
+  applyRefTransform(node, ref, { updateWorld: false });
+  instances.set(pathKey, node);
+  nodeToRef.set(node, ref);
+  return node;
+}
+
+// Bayangan diatur sekali di daun. Melakukannya lewat traverse di setiap tingkat berarti
+// mesh yang sama disentuh ulang sedalam sarangnya.
+function prepareLeaf(node) {
+  node.traverse((n) => { if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; } });
   return node;
 }
 
@@ -519,16 +706,22 @@ function instantiate(ref, inherited) {
  * hanya referensi part. Itu bukan keping yang bisa dipilih — tidak ada baris tipe-1 yang
  * mewakilinya — tapi harus tetap tampil, kalau tidak model terlihat kehilangan bagian.
  */
-async function buildInlineGeometry(file) {
-  const rawGeom = file.items.filter((item) => item.kind === 'raw' && /^\s*[2-5]\s/.test(item.raw));
+async function buildInlineGeometry(file, inherited = 16) {
+  const rawGeom = file ? file.items.filter((item) => item.kind === 'raw' && /^\s*[2-5]\s/.test(item.raw)) : [];
   if (!rawGeom.length) return null;
   const loader = await ensureLoader();
-  const text = `0 FILE __eil_inline.ldr\n${rawGeom.map((i) => i.raw).join('\n')}\n0 NOFILE\n${docSubfileContext()}`;
+  // Dibungkus satu referensi berwarna `inherited`: poligon mentah di submodel LDraw lazim
+  // berkode 16 ("ikut warna induk"), jadi mengurainya tanpa induk membuat separuh model
+  // keluar dengan warna bawaan.
+  const text = `0 FILE __eil_inline.ldr\n1 ${inherited} 0 0 0 1 0 0 0 1 0 0 0 1 __eil_inline_body.ldr\n0 NOFILE\n`
+    + `0 FILE __eil_inline_body.ldr\n${rawGeom.map((i) => i.raw).join('\n')}\n0 NOFILE\n`;
   return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), 30000);
     loader.parse(text, (group) => {
+      clearTimeout(timer);
       group.traverse((n) => { if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; } });
       resolve(group);
-    }, undefined, () => resolve(null));
+    }, undefined, () => { clearTimeout(timer); resolve(null); });
   });
 }
 
@@ -552,29 +745,51 @@ async function buildScene() {
 
   // Muat semua template yang dibutuhkan secara paralel (dibatasi) dulu, supaya instansiasi
   // di bawah bisa sinkron dan urutannya persis urutan baris dokumen.
+  const tCollect = performance.now();
   const needs = [...collectTemplateNeeds(file, 16).values()];
+  const tNeeds = performance.now();
   const CONCURRENCY = 8; // sama seperti connectors.js: lebih dari ini menyumbat pool koneksi
   let cursor = 0;
+  let done = 0;
+  reportLoadProgress(0, needs.length);
+  await preloadTemplatesBatched(needs);
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, needs.length) }, async () => {
     while (cursor < needs.length) {
       const need = needs[cursor++];
-      await getPartTemplate(need.file, need.colour);
+      if (need.inline) {
+        const key = inlineKey(need.file, need.colour);
+        if (!templateCache.has(key)) templateCache.set(key, await buildInlineGeometry(findFile(doc, need.file), need.colour));
+      } else {
+        await getPartTemplate(need.file, need.colour);
+      }
+      done += 1;
+      reportLoadProgress(done, needs.length);
     }
   }));
 
-  let missing = 0;
-  const missingFiles = new Set();
+  const tTemplates = performance.now();
+  const stats = { missing: 0, leaves: 0, missingFiles: new Set() };
   refs.forEach((ref) => {
-    const node = instantiate(ref, 16);
-    if (!node) { missing++; missingFiles.add(ref.file); return; }
+    const node = instantiateTree(ref, 16, null, 0, new Set(), stats);
+    if (!node) { stats.missing += 1; stats.missingFiles.add(ref.file); return; }
     model.add(node);
-    instances.set(ref.id, node);
-    nodeToRef.set(node, ref);
   });
-  if (missing) console.warn('EIL editor: part gagal dimuat:', [...missingFiles]);
+  const missing = stats.missing;
+  leafCount = stats.leaves;
+  if (missing) console.warn('EIL editor: part gagal dimuat:', [...stats.missingFiles]);
 
   const inline = await buildInlineGeometry(file);
   if (inline) model.add(inline);
+  const tBuild = performance.now();
+  // Sekali, di akar: setiap node di bawahnya ikut terhitung.
+  model.updateMatrixWorld(true);
+  lastBuildTiming = {
+    needs: needs.length,
+    kumpulkan: Math.round(tNeeds - tCollect),
+    template: Math.round(tTemplates - tNeeds),
+    bangun: Math.round(tBuild - tTemplates),
+    matriks: Math.round(performance.now() - tBuild),
+  };
 
   const box = new THREE.Box3().setFromObject(model);
   if (!box.isEmpty()) {
@@ -584,7 +799,7 @@ async function buildScene() {
     rebuildGrid(modelSpan);
   }
   renderer.shadowMap.needsUpdate = true;
-  return { placed: instances.size, missing, box };
+  return { placed: leafCount, missing, box };
 }
 
 function disposeTree(root, { keepShared = false } = {}) {
@@ -628,6 +843,8 @@ function loadText(text, label, opts = {}) {
 
 async function loadTextNow(text, label, opts = {}) {
   setStatusText(`Memuat ${label}...`);
+  showLoading(`Membaca ${label}`);
+  try {
 
   // Berkas yang dibuka masuk ke lembar kerja BARU, kecuali lembar kerja aktif masih kosong
   // dan belum disentuh — membiarkan tab kosong menggantung di sebelah tab yang baru dibuka
@@ -660,6 +877,7 @@ async function loadTextNow(text, label, opts = {}) {
   syncHistoryUI();
   updateSelectionInfo(result.missing);
   return model;
+  } finally { hideLoading(); }
 }
 
 async function openFile(file) {
@@ -742,7 +960,7 @@ function colourLabel(code) {
 }
 
 function updateSelectionInfo(missing = 0) {
-  const total = instances.size;
+  const total = leafCount;
   const missingNote = missing ? ` · ${missing} part gagal dimuat` : '';
   if (!selection.size) {
     setStatusText(`${modelName || 'Belum ada model'}${total ? ` — ${total} piece` : ''}${missingNote}`);
@@ -776,7 +994,11 @@ function toggleSelection(id) {
   syncSelectionDependentUI();
 }
 
-function selectAll() { setSelection([...instances.keys()]); }
+// Hanya keping sungguhan. Kalau grup perantara ikut terpilih, satu operasi akan mengenai
+// keping yang sama dua kali: sekali lewat grupnya, sekali lewat dirinya sendiri.
+function selectAll() {
+  setSelection([...instances.entries()].filter(([, n]) => !n.userData.isSubmodel).map(([k]) => k));
+}
 function clearSelection() { setSelection([]); }
 
 /** Semua keping dengan kode warna LDraw yang sama dengan yang sedang dipilih. */
@@ -847,7 +1069,15 @@ renderer.domElement.addEventListener('pointerup', (e) => {
     clearSelection();
     return;
   }
-  const id = node.userData.refId;
+  // Klik memilih keping TERDALAM di bawah kursor - itu yang dimaksud "pilih bannya saja".
+  // Alt+klik naik satu tingkat, jadi grup yang membungkusnya (misalnya satu minifig utuh)
+  // bisa dipilih tanpa ikut membawa seluruh model.
+  let id = node.userData.pathKey;
+  if (e.altKey) {
+    const parent = String(id).includes('/') ? String(id).slice(0, String(id).lastIndexOf('/')) : null;
+    const parentKey = parent !== null && !instances.has(parent) && instances.has(Number(parent)) ? Number(parent) : parent;
+    if (parentKey !== null && instances.has(parentKey)) id = parentKey;
+  }
   if (e.ctrlKey || e.metaKey || e.shiftKey) toggleSelection(id);
   else setSelection([id]);
 });
@@ -1297,7 +1527,7 @@ function commit(label, mutate) {
     history.past.push({ label, snapshot: before });
     if (history.past.length > HISTORY_LIMIT) history.past.shift();
     history.future.length = 0;
-    subfileContextCache = null; // dokumen berubah: konteks & template ikut kedaluwarsa
+    subfileContextCache = null; releaseSubfileBlobs(doc); // dokumen berubah: konteks & template ikut kedaluwarsa
     templateCache.clear();
     await applyDocumentChange();
   });
@@ -1309,7 +1539,7 @@ function undo() {
     const entry = history.past.pop();
     history.future.push({ label: entry.label, snapshot: snapshotDocument(doc) });
     restoreDocument(doc, entry.snapshot);
-    subfileContextCache = null;
+    subfileContextCache = null; releaseSubfileBlobs(doc);
     templateCache.clear();
     await applyDocumentChange();
     setStatusText(`Diurungkan: ${entry.label}`);
@@ -1322,7 +1552,7 @@ function redo() {
     const entry = history.future.pop();
     history.past.push({ label: entry.label, snapshot: snapshotDocument(doc) });
     restoreDocument(doc, entry.snapshot);
-    subfileContextCache = null;
+    subfileContextCache = null; releaseSubfileBlobs(doc);
     templateCache.clear();
     await applyDocumentChange();
     setStatusText(`Diulangi: ${entry.label}`);
@@ -1353,9 +1583,15 @@ function updateDirtyMarker() {
 }
 
 // --- Operasi pada keping terpilih ---
-const selectedRefsInOrder = () => [...selection]
-  .map((id) => nodeToRef.get(instances.get(id)))
-  .filter(Boolean);
+// Dedup per BARIS dokumen. Submodel yang dipakai berkali-kali memunculkan satu baris
+// sebagai beberapa keping; tanpa ini "geser 20 LDU" pada dua salinan menggeser barisnya
+// 40 LDU.
+const selectedRefsInOrder = () => {
+  const seen = new Set();
+  return [...selection]
+    .map((id) => nodeToRef.get(instances.get(id)))
+    .filter((ref) => ref && !seen.has(ref.id) && seen.add(ref.id));
+};
 
 function deleteSelection() {
   const refs = selectedRefsInOrder();
@@ -1938,7 +2174,10 @@ window.__editor = {
   get modelName() { return modelName; },
   get doc() { return doc; },
   get editFileName() { return editFileName; },
-  get instanceCount() { return instances.size; },
+  get instanceCount() { return leafCount; },
+  get nodeCount() { return instances.size; },
+  instanceKeys: () => [...instances.keys()],
+  get buildTiming() { return lastBuildTiming; },
   get selection() { return [...selection]; },
   get selectedRefs() {
     return [...selection].map((id) => {

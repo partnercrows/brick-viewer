@@ -166,6 +166,21 @@
     #paletteGrid button.current { outline: 2px solid var(--ink); outline-offset: 1px; }
     #paletteEmpty { color: var(--ink-dim); padding: 8px 2px; }
 
+    /* Indikator pemuatan. Di atas segalanya (z lebih tinggi dari palet) karena selama ia
+       tampil memang tidak ada yang bisa dikerjakan. */
+    #loadingOverlay {
+      position: absolute; inset: 0; z-index: 30;
+      display: grid; place-items: center; background: rgba(246, 248, 250, 0.82);
+    }
+    #loadingOverlay .card {
+      background: #fff; border: 1px solid var(--bar-border); border-radius: 14px;
+      padding: 18px 22px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.18);
+      width: min(420px, 90vw); display: flex; flex-direction: column; gap: 10px;
+    }
+    #loadingText { font-weight: 700; }
+    #loadingTrack { height: 8px; border-radius: 999px; background: #e3e7ec; overflow: hidden; }
+    #loadingBar { height: 100%; width: 0%; background: var(--accent); transition: width 120ms linear; }
+
     /* Pemilih piece. Memakai kerangka #palette (kartu, kepala, kotak cari) supaya kedua
        dialog "ganti sesuatu pada pilihan" terasa satu keluarga; yang berbeda hanya
        hasilnya: daftar baris teks, bukan petak warna, karena yang membedakan satu part
@@ -364,6 +379,14 @@
           </div>
           <input id="paletteSearch" type="text" placeholder="Cari nama atau kode warna..." autocomplete="off" />
           <div id="paletteGrid"></div>
+        </div>
+      </div>
+
+      <div id="loadingOverlay" style="display:none;">
+        <div class="card">
+          <div id="loadingText">Memuat…</div>
+          <div id="loadingTrack"><div id="loadingBar"></div></div>
+          <div class="hint">Model LEGO besar berisi ribuan keping — bagian ini yang paling lama.</div>
         </div>
       </div>
 
