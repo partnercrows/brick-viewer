@@ -1852,12 +1852,29 @@ function viewCentreLdraw() {
   };
 }
 
+/**
+ * Titik kosong terdekat dari `start`, melangkah satu stud ke samping.
+ *
+ * Tanpa ini setiap keping baru mendarat di titik bidik kamera yang sama persis, jadi
+ * menambah tiga bata berturut-turut menumpuk ketiganya di satu tempat dan hanya yang
+ * terakhir terlihat. Melangkah di sumbu X karena itu arah "berikutnya" yang paling
+ * terbaca saat berjajar di lantai.
+ */
+function freeSpotNear(file, start) {
+  const taken = new Set(refsOf(file).map((r) => `${r.pos.x}|${r.pos.y}|${r.pos.z}`));
+  for (let step = 0; step < 64; step += 1) {
+    const x = start.x + step * SNAP_HORIZONTAL_LDU;
+    if (!taken.has(`${x}|${start.y}|${start.z}`)) return { x, y: start.y, z: start.z };
+  }
+  return start;
+}
+
 function addPartToDocument(fileName) {
   if (!doc) return Promise.resolve();
   const file = findFile(doc, editFileName) || doc.files[0];
   if (!file) return Promise.resolve();
   const colour = dominantColour();
-  const pos = viewCentreLdraw();
+  const pos = freeSpotNear(file, viewCentreLdraw());
   let created = null;
   return commit(`Tambah ${fileName}`, () => {
     created = addRef(doc, file, { colour, pos, mat: [1, 0, 0, 0, 1, 0, 0, 0, 1], file: fileName });
@@ -2268,7 +2285,12 @@ function renderDockList(catalog, filter) {
       ? `${rows.length} part dari lembar kerja ini`
       : 'Lembar kerja ini masih kosong — pilih kategori lain, atau ketik untuk mencari.';
   } else {
-    const pool = cat === 'all' || cat === 'used' ? catalog : catalog.filter((p) => (p.category || 'other') === cat);
+    // Mengetik mencari di SELURUH katalog; pemilih kategori hanya mengatur daftar saat
+    // kotak carinya kosong. Sebaliknya adalah jebakan: mengetik "3020.dat" sementara
+    // kategori masih di Bata memberi nol hasil, padahal partnya ada - ia Plate. Filter yang
+    // tidak terlihat menyembunyikan apa yang jelas-jelas diminta pengguna.
+    const browsing = cat !== 'all' && cat !== 'used';
+    const pool = q || !browsing ? catalog : catalog.filter((p) => (p.category || 'other') === cat);
     const hits = q ? pool.filter((p) => p.hay.includes(q)) : pool;
     // Yang ada salinan lokalnya didahulukan: part itu muncul seketika dan tetap bekerja
     // tanpa internet, sementara sisanya harus diunduh saat dipakai.
@@ -2276,9 +2298,10 @@ function renderDockList(catalog, filter) {
     rows = sorted.slice(0, DOCK_RESULT_LIMIT).map((p) => ({
       id: p.id, desc: p.desc, note: p.local ? '' : 'unduh', local: p.local,
     }));
+    const cakupan = q ? ' (semua kategori)' : '';
     dockNoteEl.textContent = hits.length > rows.length
-      ? `${rows.length} dari ${hits.length} part — persempit dengan kata kunci`
-      : `${hits.length} part`;
+      ? `${rows.length} dari ${hits.length} part${cakupan} — persempit dengan kata kunci`
+      : `${hits.length} part${cakupan}`;
   }
 
   if (!rows.length) { dockNoteEl.textContent = 'Tidak ada part yang cocok.'; return; }
@@ -2310,6 +2333,7 @@ dockSearchEl.addEventListener('input', () => {
   loadPartCatalog().then((catalog) => { if (dockOpen()) renderDockList(catalog, dockSearchEl.value); }).catch(() => {});
 });
 document.getElementById('dockClose').addEventListener('click', () => setDockOpen(false));
+document.getElementById('emptyBuildBtn').addEventListener('click', () => setDockOpen(true));
 
 // --- Bantuan & pintasan ---
 //

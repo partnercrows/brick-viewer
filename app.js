@@ -8,7 +8,7 @@ import { computeAABB, detectOverlaps, detectFloating, findRestingSurfaceY, xzOve
 import {
   KIND, kindsMate, isAxialKind, deriveSocketField, getConnectorProfile,
   ensureConnectorProfiles, primeFromParts, partFileName, connectorStats,
-  resolveLocalLdrawPath, setDocumentSubfileNames,
+  resolveLocalLdrawPath, setDocumentSubfileNames, localLdrawManifestReady,
 } from './connectors.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
@@ -310,8 +310,19 @@ function selectCandidateParts(promptText, { limit = 200, hardCap = 300 } = {}) {
     if (p.dimsConfident && p.heightConfident) score += 1;
     if (score > 0) scored.push({ p, score });
   }
+  // Part yang punya salinan lokal didahulukan, bukan sekadar diberi nilai tambah.
+  //
+  // Alasannya bukan kecepatan: part yang tidak dibundel diambil dari CDN saat dipakai, dan
+  // kalau gagal keping itu hilang dari model yang baru saja dibuatkan AI. Dari 4.684 part
+  // yang lolos saringan dimensi hanya 686 yang lokal - tanpa pemisahan ini 85% saran AI
+  // adalah part yang belum tentu muncul. Kolam non-lokal tetap dipakai untuk menambal kalau
+  // yang lokal terlalu sedikit, karena permintaan yang tidak umum lebih baik dijawab dengan
+  // part yang mungkin perlu diunduh daripada tidak dijawab sama sekali.
   scored.sort((a, b) => b.score - a.score);
-  let candidates = scored.slice(0, limit).map((s) => s.p);
+  const isBundled = (p) => !!resolveLocalLdrawPath(`parts/${p.id}`);
+  const localFirst = scored.filter((s) => isBundled(s.p));
+  const remote = scored.filter((s) => !isBundled(s.p));
+  let candidates = [...localFirst, ...remote].slice(0, limit).map((s) => s.p);
   if (candidates.length === 0) candidates = getAIDefaultStarterSet();
 
   const seen = new Set();
@@ -6281,6 +6292,10 @@ async function generateModelFromPrompt(promptText) {
   try {
     aiGenerateStatusEl.textContent = 'Mencari part yang relevan...';
     await partsCatalogReady;
+    // Daftar berkas lokal menentukan part mana yang didahulukan, jadi ia harus siap dulu -
+    // kalau belum, resolveLocalLdrawPath menjawab "tidak ada" untuk semuanya dan pemisahan
+    // lokal/CDN di selectCandidateParts jadi tidak berarti.
+    await localLdrawManifestReady;
     const candidateParts = selectCandidateParts(promptText);
     if (!candidateParts.length) {
       aiGenerateStatusEl.textContent = 'Tidak menemukan part yang cocok untuk permintaan ini.';
@@ -7634,6 +7649,7 @@ window.__debug = {
 
   get explodeState() { return explodeState; },
   get modelMaxDim() { return modelMaxDim; },
+  selectCandidateParts: (prompt) => selectCandidateParts(prompt),
   get scheduledViewDir() { return scheduledViewDir.clone(); },
   get followViewDir() { return followViewDir.clone(); },
   get perPartDuration() { return perPartDuration; },

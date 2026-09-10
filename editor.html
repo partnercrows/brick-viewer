@@ -259,6 +259,7 @@
       display: grid; place-items: center; text-align: center; padding: 24px;
       background: rgba(255, 255, 255, 0.55);
     }
+    .emptyActions { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
     #emptyState .card {
       background: #fff; border: 1px solid var(--bar-border); border-radius: 14px;
       padding: 26px 30px; box-shadow: 0 12px 34px rgba(0, 0, 0, 0.12); max-width: 420px;
@@ -519,9 +520,15 @@
 
       <div id="emptyState">
         <div class="card">
-          <h2>Buka file MPD atau LDR</h2>
-          <p>Seret file ke sini, atau pilih dari komputer. Lembar kerja kosong juga bisa langsung ditempeli piece dari lembar kerja lain dengan <b>Ctrl+V</b>.</p>
-          <button class="btnPrimary" type="button" id="emptyOpenBtn">Pilih File...</button>
+          <h2>Buka file, atau mulai dari nol</h2>
+          <p>Seret file MPD/LDR ke sini, pilih dari komputer, atau langsung susun model baru dari katalog part. Lembar kerja kosong juga bisa ditempeli piece dari lembar kerja lain dengan <b>Ctrl+V</b>.</p>
+          <div class="emptyActions">
+            <button class="btnPrimary" type="button" id="emptyOpenBtn">Pilih File...</button>
+            <!-- Merakit dari nol adalah setengah dari gunanya editor ini, tapi sebelumnya
+                 kartu pembuka hanya menawarkan membuka berkas - jadi jalan itu tidak terlihat
+                 sama sekali oleh orang yang belum punya berkas apa pun. -->
+            <button class="btnPrimary" type="button" id="emptyBuildBtn">Mulai Rakit Baru</button>
+          </div>
           <p class="hint" style="margin:10px 0 0;">Baru pertama kali? Tekan <b>F1</b> untuk daftar pintasan dan cara menggeser, memutar, menukar dan menambah piece.</p>
         </div>
       </div>
