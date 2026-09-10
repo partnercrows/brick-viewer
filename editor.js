@@ -709,6 +709,10 @@ function instantiateTree(ref, inherited, pathPrefix, depth, stack, stats) {
   node.userData.refId = ref.id;
   node.userData.pathKey = pathKey;
   node.userData.isSubmodel = submodel;
+  // Warna yang benar-benar terlihat, bukan kode mentah pada barisnya. Kode 16 berarti
+  // "ikut warna induk", jadi hanya nilai yang sudah diselesaikan ini yang bisa menjawab
+  // "keping mana lagi yang warnanya sama dengan ini".
+  node.userData.effColour = colour;
   applyRefTransform(node, ref, { updateWorld: false });
   instances.set(pathKey, node);
   nodeToRef.set(node, ref);
@@ -1023,19 +1027,31 @@ function selectAll() {
 function clearSelection() { setSelection([]); }
 
 /** Semua keping dengan kode warna LDraw yang sama dengan yang sedang dipilih. */
+/**
+ * Semua keping yang TERLIHAT sewarna dengan yang sedang dipilih.
+ *
+ * Dua hal yang dulu salah di sini. Pencocokannya memakai kode warna mentah, padahal kode 16
+ * berarti "ikut warna induk" - memilih satu keping di dalam submodel lalu mencari yang
+ * sama akan menyapu setiap keping berkode 16 di seluruh model, apa pun warna tampaknya.
+ * Dan ia ikut memilih node GRUP, sehingga satu perintah ganti warna bisa mengenai keping
+ * yang sama dua kali: sekali lewat grupnya, sekali lewat dirinya sendiri.
+ */
 function selectSameColour() {
   if (!selection.size) return;
   const wanted = new Set();
   selection.forEach((id) => {
-    const ref = nodeToRef.get(instances.get(id));
-    if (ref) wanted.add(ref.colour);
+    const node = instances.get(id);
+    if (node && node.userData.effColour !== undefined) wanted.add(node.userData.effColour);
   });
+  if (!wanted.size) return;
   const ids = [];
   instances.forEach((node, id) => {
-    const ref = nodeToRef.get(node);
-    if (ref && wanted.has(ref.colour)) ids.push(id);
+    if (node.userData.isSubmodel) return; // grup bukan keping
+    if (wanted.has(node.userData.effColour)) ids.push(id);
   });
   setSelection(ids);
+  const names = [...wanted].map((c) => colourLabel(c)).join(', ');
+  setStatusText(`${ids.length} piece berwarna ${names} dipilih`);
 }
 
 /** Node instance terluar yang memuat objek hasil raycast. */
@@ -2433,6 +2449,7 @@ window.addEventListener('keydown', (e) => {
     case 'Home': resetView(); break;
     case 'g': case 'G': toggleGrid(); break;
     case 'f': case 'F': focusSelection(); break;
+    case 'w': case 'W': selectSameColour(); break;
     case 'm': case 'M': setMoveMode(!moveModeOn); break;
     case 'r': case 'R':
       // Satu tombol, tiga sumbu lewat pengubah — memutar hampir selalu berarti "putar tegak",
@@ -2499,6 +2516,7 @@ window.__editor = {
   get instanceCount() { return leafCount; },
   get nodeCount() { return instances.size; },
   instanceKeys: () => [...instances.keys()],
+  instanceNode: (k) => instances.get(k),
   get buildTiming() { return lastBuildTiming; },
   get selection() { return [...selection]; },
   get selectedRefs() {
