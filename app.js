@@ -165,6 +165,17 @@ const AI_COLOR_TABLE = [
   { code: '191', name: 'Oranye terang' },
   { code: '226', name: 'Kuning terang' },
   { code: '320', name: 'Merah tua' },
+  // Ditambahkan setelah menghitung pemakaian warna di empat model nyata (Cafe Corner, Iron
+  // Man, gerobak, rumah sheriff). Reddish Brown dan Tan masing-masing warna ke-5 dan ke-6
+  // paling sering dipakai di sana - 246 dan 164 baris - dan keduanya TIDAK ada di daftar
+  // ini, sementara Lime dan Bright Light Yellow yang ada nyaris tidak muncul sama sekali.
+  // AI tidak bisa memilih warna yang tidak pernah ditawarkan kepadanya.
+  { code: '70', name: 'Coklat kemerahan' },
+  { code: '19', name: 'Krem (tan)' },
+  { code: '28', name: 'Krem tua' },
+  { code: '272', name: 'Biru tua' },
+  { code: '73', name: 'Biru medium' },
+  { code: '78', name: 'Kulit terang' },
 ];
 const AI_COLOR_CODE_SET = new Set(AI_COLOR_TABLE.map((c) => c.code));
 
@@ -6192,6 +6203,38 @@ function isLowConfidencePart(partId, catalogById) {
   return !meta || meta.dimsConfident === false || meta.heightConfident === false;
 }
 
+// Kisi LDraw, diukur bukan ditebak.
+//
+// Dihitung dari 2.401 baris tipe-1 di tiga model nyata: X dan Z jatuh pada kelipatan 10 LDU
+// sebanyak 88% (hanya 51% pada 20), dan Y pada kelipatan 8 sebanyak 75%. Sepuluh, bukan dua
+// puluh, karena part berlebar GENAP berpusat di antara dua stud - memaksa 20 justru
+// menggeser separuh katalog setengah stud dari tempatnya.
+const AI_GRID_XZ_LDU = 10;
+const AI_GRID_Y_LDU = 8;
+
+/**
+ * Menempelkan posisi rencana AI ke kisi.
+ *
+ * Model bahasa tidak punya alasan menaruh bata di x=17, tapi juga tidak punya yang
+ * mencegahnya - dan keping yang meleset beberapa LDU tidak akan pernah terkunci stud ke
+ * stud. Ini murni deterministik, jadi ia memperbaiki seluruh kelas kesalahan itu tanpa satu
+ * pun panggilan API tambahan.
+ */
+function snapPlanToGrid(plan) {
+  let moved = 0;
+  let worst = 0;
+  plan.parts.forEach((p) => {
+    const before = { x: p.position.x, y: p.position.y, z: p.position.z };
+    p.position.x = Math.round(before.x / AI_GRID_XZ_LDU) * AI_GRID_XZ_LDU;
+    p.position.z = Math.round(before.z / AI_GRID_XZ_LDU) * AI_GRID_XZ_LDU;
+    p.position.y = Math.round(before.y / AI_GRID_Y_LDU) * AI_GRID_Y_LDU;
+    const d = Math.max(Math.abs(p.position.x - before.x), Math.abs(p.position.y - before.y),
+      Math.abs(p.position.z - before.z));
+    if (d > 0.001) { moved += 1; worst = Math.max(worst, d); }
+  });
+  return { moved, worst };
+}
+
 function autoRepairPass(plan, catalogById) {
   let boxes = computePlanBoxes(plan, catalogById);
   const floatingIdx = detectFloating(boxes, 0, 4);
@@ -6240,6 +6283,13 @@ const AI_MAX_DETERMINISTIC_REPAIR_PASSES = 2;
 const AI_MAX_CORRECTIVE_API_ROUNDS = 1;
 
 async function validateAndRepairPlan(modelId, apiKey, promptText, plan, catalogById, candidateParts, colorIntent) {
+  // Dikunci ke kisi DULU: perbaikan melayang/tumpang tindih di bawah menghitung dari kotak
+  // pembatas, dan menghitungnya dari posisi yang meleset setengah stud hanya menghasilkan
+  // perbaikan yang ikut meleset.
+  const snapped = snapPlanToGrid(plan);
+  if (snapped.moved) {
+    console.info(`AI: ${snapped.moved} part dikunci ke kisi (pergeseran terbesar ${snapped.worst.toFixed(1)} LDU).`);
+  }
   let correctiveRoundsUsed = 0;
   for (let pass = 0; pass < AI_MAX_DETERMINISTIC_REPAIR_PASSES; pass++) {
     const { changed, unresolvedOverlaps } = autoRepairPass(plan, catalogById);
@@ -7650,6 +7700,8 @@ window.__debug = {
   get explodeState() { return explodeState; },
   get modelMaxDim() { return modelMaxDim; },
   selectCandidateParts: (prompt) => selectCandidateParts(prompt),
+  snapPlanToGrid: (plan) => snapPlanToGrid(plan),
+  get aiColorTable() { return AI_COLOR_TABLE; },
   get scheduledViewDir() { return scheduledViewDir.clone(); },
   get followViewDir() { return followViewDir.clone(); },
   get perPartDuration() { return perPartDuration; },
