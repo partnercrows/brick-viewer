@@ -261,12 +261,21 @@ function applySmoothedZoom() {
 
 // Spasi+drag = geser, seperti alat kanvas 2D pada umumnya. OrbitControls tidak punya
 // pemetaan berbasis pengubah, jadi tombol kiri ditukar sementara selama spasi ditahan.
+//
+// Mode Pilih Area (kotak seleksi gaya Paint, lihat idsInRect di bawah) juga menukar tombol
+// kiri: selama mode itu aktif, kiri LEPAS dari OrbitControls supaya tarikannya menjaring
+// keping alih-alih memutar kamera. Spasi tetap menang di atasnya — geser kamera harus
+// selalu bisa, apa pun mode seleksi yang aktif.
 let spaceHeld = false;
+let boxSelectOn = false;
+function applyLeftMouseBinding() {
+  controls.mouseButtons.LEFT = spaceHeld ? THREE.MOUSE.PAN : (boxSelectOn ? undefined : THREE.MOUSE.ROTATE);
+  renderer.domElement.style.cursor = spaceHeld ? 'grab' : (boxSelectOn ? 'crosshair' : '');
+}
 function setPanOverride(on) {
   if (spaceHeld === on) return;
   spaceHeld = on;
-  controls.mouseButtons.LEFT = on ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE;
-  renderer.domElement.style.cursor = on ? 'grab' : '';
+  applyLeftMouseBinding();
 }
 
 // Klik kanan dipakai untuk orbit, jadi menu konteks browser harus dicegah — kalau tidak,
@@ -1082,16 +1091,118 @@ function pickAt(clientX, clientY) {
 // khusus untuk seleksi): dengan begitu orbit tetap bisa dimulai dari mana saja, termasuk
 // dari atas model, dan memindahkan keping nanti dikerjakan lewat gizmo yang punya
 // pegangannya sendiri.
+//
+// Mode Pilih Area (tombol B, lihat setBoxSelectMode) adalah pengecualiannya: selama mode
+// itu aktif tarikan kiri menjaring keping lewat kotak seleksi gaya Paint, bukan mengorbit —
+// dipakai untuk menandai banyak keping sekaligus sebelum dihapus, diganti warna, atau
+// dipindahkan bersama.
 const CLICK_SLOP_PX = 6;
 let pointerDownAt = null;
+let boxDragFrom = null; // {x, y} klien, selama tarikan kotak seleksi berlangsung
+
+const boxSelectEl = document.createElement('div');
+boxSelectEl.id = 'boxSelect';
+Object.assign(boxSelectEl.style, {
+  position: 'fixed', border: '1px solid #2a7fff', background: 'rgba(42, 127, 255, 0.15)',
+  pointerEvents: 'none', display: 'none', zIndex: 30,
+});
+document.body.appendChild(boxSelectEl);
+
+const clampedRect = (x0, y0, x1, y1) => ({
+  minX: Math.min(x0, x1), maxX: Math.max(x0, x1), minY: Math.min(y0, y1), maxY: Math.max(y0, y1),
+});
+function showBoxOverlay(rect) {
+  boxSelectEl.style.display = 'block';
+  boxSelectEl.style.left = `${rect.minX}px`;
+  boxSelectEl.style.top = `${rect.minY}px`;
+  boxSelectEl.style.width = `${rect.maxX - rect.minX}px`;
+  boxSelectEl.style.height = `${rect.maxY - rect.minY}px`;
+}
+const hideBoxOverlay = () => { boxSelectEl.style.display = 'none'; };
+
+function setBoxSelectMode(on) {
+  if (boxSelectOn === on) return;
+  boxSelectOn = on;
+  if (boxSelectOn) setMoveMode(false); // gizmo geser dan kotak seleksi berebut tombol kiri
+  applyLeftMouseBinding();
+  const item = document.getElementById('miBoxSelect');
+  if (item) { item.textContent = boxSelectOn ? 'Selesai Pilih Area' : 'Pilih Area'; const k = document.createElement('kbd'); k.textContent = 'B'; item.appendChild(k); }
+  setStatusText(boxSelectOn
+    ? 'Mode Pilih Area: seret untuk menjaring beberapa keping sekaligus.'
+    : 'Mode Pilih Area dimatikan.');
+}
+
+/** Delapan sudut kotak batas node itu sendiri (bukan turunannya), dalam ruang dunia. */
+function worldCornersOf(node) {
+  const box = localBoundingBox(node);
+  if (box.isEmpty()) return null;
+  node.updateMatrixWorld(true);
+  return [
+    [box.min.x, box.min.y, box.min.z], [box.max.x, box.min.y, box.min.z],
+    [box.min.x, box.max.y, box.min.z], [box.max.x, box.max.y, box.min.z],
+    [box.min.x, box.min.y, box.max.z], [box.max.x, box.min.y, box.max.z],
+    [box.min.x, box.max.y, box.max.z], [box.max.x, box.max.y, box.max.z],
+  ].map(([x, y, z]) => new THREE.Vector3(x, y, z).applyMatrix4(node.matrixWorld));
+}
+
+/**
+ * Keping (bukan grup submodel) yang kotak layarnya bersinggungan dengan `rect` (koordinat
+ * klien) — granularitas yang sama dengan klik tunggal: satu keping fisik, bukan grup yang
+ * membungkusnya (lihat "grup bukan keping" di selectSameColour).
+ */
+function idsInRect(rect) {
+  const domRect = renderer.domElement.getBoundingClientRect();
+  const ids = [];
+  instances.forEach((node, id) => {
+    if (node.userData.isSubmodel) return;
+    const corners = worldCornersOf(node);
+    if (!corners) return;
+    let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+    corners.forEach((c) => {
+      const p = c.clone().project(camera);
+      const x = (p.x * 0.5 + 0.5) * domRect.width + domRect.left;
+      const y = (-p.y * 0.5 + 0.5) * domRect.height + domRect.top;
+      minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+      minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+    });
+    if (minX <= rect.maxX && maxX >= rect.minX && minY <= rect.maxY && maxY >= rect.minY) ids.push(id);
+  });
+  return ids;
+}
+
 renderer.domElement.addEventListener('pointerdown', (e) => {
   if (e.button !== 0) { pointerDownAt = null; return; }
   pointerDownAt = { x: e.clientX, y: e.clientY };
+  if (boxSelectOn) boxDragFrom = { x: e.clientX, y: e.clientY };
+});
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (!boxDragFrom) return;
+  showBoxOverlay(clampedRect(boxDragFrom.x, boxDragFrom.y, e.clientX, e.clientY));
 });
 renderer.domElement.addEventListener('pointerup', (e) => {
   if (e.button !== 0 || !pointerDownAt) return;
   const moved = Math.hypot(e.clientX - pointerDownAt.x, e.clientY - pointerDownAt.y);
   pointerDownAt = null;
+
+  if (boxDragFrom) {
+    const rect = clampedRect(boxDragFrom.x, boxDragFrom.y, e.clientX, e.clientY);
+    boxDragFrom = null;
+    hideBoxOverlay();
+    if (moved > CLICK_SLOP_PX) {
+      const ids = idsInRect(rect);
+      if (e.ctrlKey || e.metaKey || e.shiftKey) {
+        const next = new Set(selection);
+        ids.forEach((id) => next.add(id));
+        setSelection([...next]);
+      } else {
+        setSelection(ids);
+      }
+      setStatusText(ids.length ? `${ids.length} piece dijaring` : 'Tidak ada piece di area itu.');
+      return;
+    }
+    // Tarikan sekecil ini dianggap klik biasa, bukan kotak seleksi — lanjut ke jalur klik.
+  }
+
   if (moved > CLICK_SLOP_PX) return; // itu tarikan orbit, bukan klik
   const node = pickAt(e.clientX, e.clientY);
   if (!node) {
@@ -1543,6 +1654,10 @@ async function applyDocumentChange() {
   updateDirtyMarker();
   updateSelectionInfo(result.missing);
   syncHistoryUI();
+  // Kartu kosong harus ikut hilang begitu piece pertama ditambahkan ke lembar kerja yang
+  // baru dibuat — sebelumnya hanya disinkronkan saat memuat berkas, jadi "Mulai Rakit Baru"
+  // menambah piece yang tertutup kartu ini (transparan tapi tetap menangkap klik).
+  emptyStateEl.style.display = result.placed ? 'none' : 'grid';
   return result;
 }
 
@@ -2010,6 +2125,7 @@ function detachGizmo() {
 let moveModeOn = false;
 function setMoveMode(on) {
   moveModeOn = on && selection.size > 0;
+  if (moveModeOn) setBoxSelectMode(false); // gizmo geser dan kotak seleksi berebut tombol kiri
   const item = document.getElementById('miMoveGizmo');
   if (item) item.textContent = moveModeOn ? 'Selesai Geser' : 'Geser';
   if (item) { const k = document.createElement('kbd'); k.textContent = 'M'; item.appendChild(k); }
@@ -2365,6 +2481,7 @@ document.getElementById('miHelp').addEventListener('click', openHelp);
 document.getElementById('helpClose').addEventListener('click', closeHelp);
 helpPanelEl.addEventListener('click', (e) => { if (e.target === helpPanelEl) closeHelp(); });
 
+document.getElementById('miBoxSelect').addEventListener('click', () => setBoxSelectMode(!boxSelectOn));
 document.getElementById('miSwapPart').addEventListener('click', () => openPartPicker('swap'));
 document.getElementById('miAddPart').addEventListener('click', () => setDockOpen(!dockOpen()));
 document.getElementById('actSwapPart').addEventListener('click', () => openPartPicker('swap'));
@@ -2424,6 +2541,7 @@ window.addEventListener('keydown', (e) => {
     closeMenus();
     if (menuOpen) return;
     if (moveModeOn) { setMoveMode(false); return; }
+    if (boxSelectOn) { setBoxSelectMode(false); return; }
     clearSelection();
     return;
   }
@@ -2451,6 +2569,7 @@ window.addEventListener('keydown', (e) => {
     case 'f': case 'F': focusSelection(); break;
     case 'w': case 'W': selectSameColour(); break;
     case 'm': case 'M': setMoveMode(!moveModeOn); break;
+    case 'b': case 'B': setBoxSelectMode(!boxSelectOn); break;
     case 'r': case 'R':
       // Satu tombol, tiga sumbu lewat pengubah — memutar hampir selalu berarti "putar tegak",
       // jadi itu yang dapat tombol polosnya.
