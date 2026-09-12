@@ -282,6 +282,17 @@ function setPanOverride(on) {
 // setiap tarikan kanan diakhiri dengan menu yang muncul di tengah viewport.
 renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
 
+// Kotak cari di dock/palet/part-picker memegang fokus keyboard sampai diklik ke luar —
+// kalau tidak, pintasan satu-huruf (B, M, W, G, F, R, ...) sengaja diam supaya tidak
+// mengacak ketikan, TAPI itu berarti mengarahkan mouse ke viewport lalu langsung menekan B
+// untuk memilih area tidak berbuat apa-apa: huruf "b" malah masuk ke kotak cari, dan
+// tarikannya tetap orbit seperti biasa. Melepas fokus itu begitu kursor MASUK viewport
+// menutup celah itu tanpa mengubah aturan mengetik di kotak carinya sendiri.
+renderer.domElement.addEventListener('pointerenter', () => {
+  const active = document.activeElement;
+  if (active && /^(INPUT|TEXTAREA)$/.test(active.tagName)) active.blur();
+});
+
 // --- Framing ---
 //
 // Dipakai bersama oleh muat-model, Atur Ulang Tampilan, dan (Fase 2) Fokus ke Pilihan —
@@ -2568,8 +2579,8 @@ window.addEventListener('keydown', (e) => {
     case 'g': case 'G': toggleGrid(); break;
     case 'f': case 'F': focusSelection(); break;
     case 'w': case 'W': selectSameColour(); break;
-    case 'm': case 'M': setMoveMode(!moveModeOn); break;
-    case 'b': case 'B': setBoxSelectMode(!boxSelectOn); break;
+    case 'm': case 'M': if (!e.repeat) setMoveMode(!moveModeOn); break;
+    case 'b': case 'B': if (!e.repeat) setBoxSelectMode(!boxSelectOn); break;
     case 'r': case 'R':
       // Satu tombol, tiga sumbu lewat pengubah — memutar hampir selalu berarti "putar tegak",
       // jadi itu yang dapat tombol polosnya.
