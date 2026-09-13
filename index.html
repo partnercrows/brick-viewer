@@ -592,6 +592,9 @@
       </div>
 
       <div class="tabPanel" data-tabpanel="rekam" hidden>
+        <details class="group" open>
+          <summary>Rekam video</summary>
+          <div class="groupBody">
         <div class="field-row">
           <span>Rasio</span>
           <select id="recordAspect" style="width:auto;">
@@ -606,9 +609,11 @@
         <div class="hint">Dicentang: menekan "Mulai rakit" langsung merekam, dan menekan "Mulai rekam" saat model sudah jadi akan merakit ulang dari awal. Tidak dicentang: merekam model yang sudah jadi langsung merekam apa adanya &mdash; berguna untuk memutar kamera, mode gerak, atau sapuan reveal. Model yang masih terurai tetap mulai dirakit, apa pun setelannya.</div>
         <button id="recordToggle" class="btn-primary">Mulai rekam</button>
         <div id="recordIndicator"><span class="dot"></span><span id="recordTimer">00:00</span></div>
-
-        <hr style="border:none;border-top:1px solid rgba(0,0,0,0.12);margin:14px 0;" />
-
+          </div>
+        </details>
+        <details class="group">
+          <summary>Mode gerak (WASD)</summary>
+          <div class="groupBody">
         <label class="row"><input id="driveMode" type="checkbox" /> Mode gerak (WASD + Space)</label>
         <div class="field-row">
           <span>Arah depan</span>
@@ -624,9 +629,11 @@
         <label class="row"><input id="driveFly" type="checkbox" /> Tahan Space untuk terbang</label>
         <div class="hint">Tanpa ini Space adalah lompat sekali tekan. Dengan ini Space jadi dorongan naik selama ditahan, dan turun begitu dilepas. Roda berhenti digerakkan saat melayang &mdash; tidak ada lantai untuk digigit.</div>
         <div class="hint">Menjalankan model yang sudah jadi: <b>W/S</b> maju-mundur, <b>A/D</b> belok, <b>Space</b> lompat. Roda dikenali dari nomor part, dan berputar mengikuti jarak tempuh &mdash; bukan laju tetap &mdash; jadi tetap sinkron dengan lantai. Roda depan ikut membelok.</div>
-
-        <hr style="border:none;border-top:1px solid rgba(0,0,0,0.12);margin:14px 0;" />
-
+          </div>
+        </details>
+        <details class="group">
+          <summary>Ekspor gambar</summary>
+          <div class="groupBody">
         <div class="field-row">
           <span>Ukuran PNG</span>
           <select id="exportSize" style="width:auto;">
@@ -642,6 +649,8 @@
         <label class="row"><input id="exportTransparent" type="checkbox" /> Latar transparan</label>
         <button id="exportPngBtn" class="btn-secondary">Unduh PNG</button>
         <div class="hint">Digambar 2x lipat lalu dikecilkan, jadi tepinya bersih tanpa membengkakkan berkas: HD sekitar 80 KB, 4K sekitar 600 KB. Latar transparan untuk ditempel ke desain lain &mdash; ukurannya tidak lebih kecil, malah sedikit lebih besar di HD.</div>
+          </div>
+        </details>
       </div>
       <div id="statusPill">Menunggu file model...</div>
     </div>
