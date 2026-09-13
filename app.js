@@ -5840,6 +5840,13 @@ function commitPendingImport() {
   setLoadedModelLabel(fileLabel);
   selectedParts.clear();
   updateSelectionCount();
+  // A scope from "Siapkan pilihan" on the PREVIOUS model would otherwise survive the
+  // import: it holds direct Part-node references into that model's (about to be replaced)
+  // Object3D tree, and triggerConfiguredAssembly() would hand those stale nodes straight
+  // to prepareAssembly() for the newly-imported model - assembling almost nothing instead
+  // of the whole thing. A fresh import always means "the whole new model", not a leftover
+  // scope from whatever was loaded before it.
+  currentAssemblyScope = null;
   model = group;
 
   setEdgesVisible(group, showEdgesEl.checked);
@@ -6649,7 +6656,14 @@ function updateRecordTimer() {
 function triggerConfiguredAssembly() {
   if (!model) return;
   ensureAudioUnlocked();
-  prepareAssembly(model, selectedParts.size > 0 ? Array.from(selectedParts) : null, { reframeCamera: false });
+  // Scope by currentAssemblyScope (set only by an explicit "Siapkan semua/pilihan" click),
+  // NOT by selectedParts directly. selectedParts also tracks plain click-to-inspect
+  // highlighting (see the renderer pointerup handler) with no relation to assembly scope -
+  // reading it here meant that merely clicking a part to look at it, after the model had
+  // already finished assembling, silently limited the next "Mulai rekam" auto-rebuild to
+  // just that one leftover-highlighted part while the rest of the model sat there unbuilt,
+  // which read as the model "crashing" apart instead of doing a normal full rebuild.
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   playAssembly();
 }
 
