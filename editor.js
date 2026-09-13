@@ -887,6 +887,14 @@ function loadText(text, label, opts = {}) {
 }
 
 async function loadTextNow(text, label, opts = {}) {
+  // Aktivasi lembar kerja tujuan dikerjakan DI SINI, di dalam tugas yang sudah antre di
+  // mutationQueue — bukan oleh pemanggil sebelum memanggil loadText(). Aktivasi itu
+  // memindahkan doc/instances GLOBAL ke lembar kerja lain secara instan (lihat
+  // activateWorkspace); dilakukan di luar antrean, ia bisa menyusup DI TENGAH pemuatan
+  // sebelumnya yang belum selesai (masih menunggu template part), lalu tugas lama itu
+  // menulis hasilnya ke lembar kerja yang SALAH begitu ia lanjut jalan. Menjadikannya bagian
+  // dari tugas yang diantre menjamin ia baru jalan setelah tugas sebelumnya benar-benar tuntas.
+  if (opts.activate) activateWorkspace(opts.activate);
   setStatusText(`Memuat ${label}...`);
   showLoading(`Membaca ${label}`);
   try {
@@ -1274,6 +1282,18 @@ function captureActive() {
   });
 }
 
+/**
+ * Ganti tab dari LUAR sebuah tugas yang sudah diantre (klik tab, tutup tab, hook debug) —
+ * lewat mutationQueue supaya menunggu giliran, bukan menyusup di tengah pemuatan lain yang
+ * masih berjalan (lihat catatan di loadTextNow). Kode internal yang SUDAH berjalan sebagai
+ * bagian dari tugas yang diantre (mis. baris "activeIsBlank" di loadTextNow) tetap memanggil
+ * activateWorkspace() langsung — mengantre ulang di sana hanya akan menundanya ke giliran
+ * berikutnya, padahal ia harus berlaku SEKARANG, di tugas yang sedang jalan.
+ */
+function switchToWorkspace(ws) {
+  return enqueue(async () => activateWorkspace(ws));
+}
+
 function activateWorkspace(ws) {
   if (activeWs === ws) return;
   captureActive();
@@ -1347,12 +1367,19 @@ function createWorkspace({ label }) {
   return ws;
 }
 
-/** Lembar kerja kosong tetap punya dokumen, supaya Tempel bisa langsung bekerja. */
+/**
+ * Lembar kerja kosong tetap punya dokumen, supaya Tempel bisa langsung bekerja.
+ *
+ * Aktivasinya dilewatkan ke loadText() sebagai `activate` alih-alih dipanggil langsung di
+ * sini — kalau lembar kerja aktif SEBELUMNYA masih memuat sesuatu (mis. Buka Berkas yang
+ * modelnya besar dan belum tuntas), memindahkan doc/instances global ke lembar kerja baru
+ * di tengah jalan membuat pemuatan lama itu berakhir menimpa lembar kerja yang salah. Lihat
+ * catatan di loadTextNow().
+ */
 async function newWorkspace() {
   const ws = createWorkspace({});
-  activateWorkspace(ws);
   const name = `${ws.label}.ldr`;
-  await loadText(`0 FILE ${name}\n0 NOFILE\n`, ws.label, { file: name, intoActive: true, blank: true });
+  await loadText(`0 FILE ${name}\n0 NOFILE\n`, ws.label, { file: name, intoActive: true, blank: true, activate: ws });
   renderTabs();
   return ws;
 }
@@ -1372,7 +1399,7 @@ function closeWorkspace(ws) {
   if (activeWs === ws) {
     activeWs = null; // sudah dilepas dari scene; jangan dicoba disimpan lagi
     const next = workspaces[Math.min(idx, workspaces.length - 1)];
-    if (next) activateWorkspace(next);
+    if (next) switchToWorkspace(next);
     else newWorkspace();
   } else {
     renderTabs();
@@ -1407,7 +1434,7 @@ function renderTabs() {
     close.title = 'Tutup lembar kerja';
     close.addEventListener('click', (e) => { e.stopPropagation(); closeWorkspace(ws); });
     tab.appendChild(close);
-    tab.addEventListener('click', () => activateWorkspace(ws));
+    tab.addEventListener('click', () => switchToWorkspace(ws));
     wsTabsEl.appendChild(tab);
   });
 }
@@ -2682,7 +2709,7 @@ window.__editor = {
   },
   activateWorkspace: (id) => {
     const ws = workspaces.find((w) => w.id === id);
-    if (ws) activateWorkspace(ws);
+    if (ws) switchToWorkspace(ws);
     return !!ws;
   },
   get workspaces() {
