@@ -19,7 +19,7 @@ import { localLdrawManifestReady, resolveLocalLdrawPath } from './connectors.js'
 import {
   parseDocument, serializeDocument, refsOf, rootFileNames, findFile, isSubfileRef, refToLine,
   setRefColour, setRefFile, translateRef, removeRefs, addRef, snapshotDocument, restoreDocument,
-  mergeDocumentAsGroup, ungroupRef, rotateRefsAbout,
+  mergeDocumentAsGroup, ungroupRef, groupRefs, rotateRefsAbout,
 } from './mpd.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 
@@ -1520,6 +1520,35 @@ async function addModelToWorkspace(file) {
   setStatusText(`${file.name} ditambahkan sebagai grup — geser/putar, lalu Lepaskan Grup kalau sudah pas`);
 }
 
+/**
+ * Kebalikan dari Lepaskan Grup: bungkus piece yang sedang terpilih jadi satu submodel baru,
+ * supaya bisa digeser/diputar sebagai satu benda dan gampang dilepas lagi nanti. Dibatasi ke
+ * piece yang langsung berada di berkas yang sedang disunting (bukan yang sudah bersarang di
+ * grup lain) — itu cakupan "beberapa piece yang baru saja disusun di kanvas ini", dan
+ * menghindari perlu menghitung ulang transform lintas beberapa induk sekaligus.
+ */
+function groupSelection() {
+  const file = findFile(doc, editFileName) || doc.files[0];
+  if (!file) return Promise.resolve();
+  const here = refsOf(file);
+  const refs = selectedRefsInOrder().filter((ref) => here.includes(ref));
+  if (refs.length < 2) {
+    setStatusText(refs.length
+      ? 'Pilih minimal dua piece di lembar kerja ini untuk dijadikan grup.'
+      : 'Pilih piece dulu.');
+    return Promise.resolve();
+  }
+  let groupRef = null;
+  return commit(`Jadikan grup (${refs.length} piece)`, () => {
+    groupRef = groupRefs(doc, refs);
+  }).then(() => {
+    if (!groupRef) return;
+    setSelection([groupRef.id]);
+    setTemporaryGroup(groupRef.id);
+    setStatusText(`${refs.length} piece dijadikan satu grup — Lepaskan Grup untuk memisahkannya lagi.`);
+  });
+}
+
 function ungroupSelection() {
   const refs = selectedRefsInOrder().filter((ref) => isSubfileRef(doc, ref.file));
   if (!refs.length) return Promise.resolve();
@@ -2264,6 +2293,16 @@ function syncSelectionDependentUI() {
     ungroupBtn.disabled = groups === 0;
     ungroupBtn.title = groups ? `Lepaskan ${groups} grup menjadi keping masing-masing` : 'Pilih grup/submodel dulu';
   }
+  // Jadikan Grup butuh minimal dua piece, dan langsung di berkas yang sedang disunting —
+  // sama seperti pembatasan di groupSelection().
+  const groupBtn = document.getElementById('miGroup');
+  if (groupBtn) {
+    const file = doc ? (findFile(doc, editFileName) || doc.files[0]) : null;
+    const here = file ? refsOf(file) : [];
+    const count = doc ? selectedRefsInOrder().filter((r) => here.includes(r)).length : 0;
+    groupBtn.disabled = count < 2;
+    groupBtn.title = count >= 2 ? `Jadikan ${count} piece satu grup` : 'Pilih minimal dua piece di lembar kerja ini';
+  }
   // Gizmo tidak boleh tertinggal menggantung di tempat keping yang sudah tidak terpilih.
   if (!hasSelection) setMoveMode(false);
   else if (moveModeOn) attachGizmo();
@@ -2532,6 +2571,7 @@ document.getElementById('newTabBtn').addEventListener('click', newWorkspace);
 document.getElementById('miCloseWs').addEventListener('click', () => { if (activeWs) closeWorkspace(activeWs); });
 document.getElementById('miSave').addEventListener('click', () => saveActive());
 document.getElementById('miSaveAs').addEventListener('click', () => saveActive({ askName: true }));
+document.getElementById('miGroup').addEventListener('click', groupSelection);
 document.getElementById('miUngroup').addEventListener('click', ungroupSelection);
 document.getElementById('miRotateY').addEventListener('click', () => rotateSelection('y'));
 document.getElementById('miRotateX').addEventListener('click', () => rotateSelection('x'));
@@ -2594,6 +2634,7 @@ window.addEventListener('keydown', (e) => {
     else if (key === 'c') { e.preventDefault(); copySelection(); }
     else if (key === 'v') { e.preventDefault(); pasteClipboard(); }
     else if (key === 'g' && e.shiftKey) { e.preventDefault(); ungroupSelection(); }
+    else if (key === 'g') { e.preventDefault(); groupSelection(); }
     else if (key === 'n') { e.preventDefault(); newWorkspace(); }
     else if (key === 'w') { e.preventDefault(); if (activeWs) closeWorkspace(activeWs); }
     else if (key === 's') { e.preventDefault(); saveActive({ askName: e.shiftKey }); }

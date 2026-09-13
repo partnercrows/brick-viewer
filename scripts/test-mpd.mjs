@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import {
   parseDocument, serializeDocument, refsOf, rootFileNames, findFile,
   translateRef, setRefColour, removeRefs, addRef, snapshotDocument, restoreDocument,
-  mergeDocumentAsGroup, ungroupRef, composeRef, rotateRefsAbout,
+  mergeDocumentAsGroup, ungroupRef, groupRefs, composeRef, rotateRefsAbout,
 } from '../mpd.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -233,6 +233,73 @@ console.log('\ngabung dokumen sebagai grup');
   // Referensi grupnya sendiri harus lenyap dari model utama.
   if (!refsOf(target.files[0]).some((r) => r.id === groupRef.id)) ok('baris grup diganti, bukan ditambah');
   else fail('baris grup masih ada setelah dilepas');
+}
+
+// groupRefs() adalah kebalikan dari ungroupRef(): mengambil beberapa keping yang sudah
+// berdiri sendiri di satu berkas dan membungkusnya jadi satu submodel baru. Yang dijaga:
+// (a) posisi/orientasi/warna tiap anak TIDAK disentuh sama sekali; (b) berkas induk
+// berkurang tepat selisih baris yang dijadikan grup dikurangi satu (n keping -> 1 baris
+// grup); (c) group lalu ungroup harus kembali byte-identik secara posisi (bolak-balik aman).
+console.log('\njadikan grup dari seleksi');
+{
+  const doc = parseDocument([
+    '0 FILE utama.ldr',
+    '1 4 0 0 0 1 0 0 0 1 0 0 0 1 3001.dat',
+    '1 14 20 0 0 0 0 -1 0 1 0 1 0 0 3005.dat',
+    '1 2 0 0 30 1 0 0 0 1 0 0 0 1 3004.dat',
+    '0 NOFILE',
+  ].join('\n'));
+  const file = doc.files[0];
+  const refs = refsOf(file);
+  const before = refs.map((r) => ({ file: r.file, colour: r.colour, pos: { ...r.pos }, mat: [...r.mat] }));
+  const toGroup = [refs[0], refs[2]]; // sengaja tidak berurutan: baris tengah (refs[1]) ditinggal
+
+  const groupRef = groupRefs(doc, toGroup, { groupName: 'grup-tes.ldr' });
+  if (groupRef) ok(`2 piece dibungkus jadi 1 baris referensi ke "${groupRef.file}"`);
+  else fail('groupRefs mengembalikan null');
+
+  if (refsOf(file).length === 2) ok('berkas induk berkurang jadi 2 baris (1 sisa + 1 grup)');
+  else fail(`berkas induk punya ${refsOf(file).length} baris, harusnya 2`);
+
+  const untouched = refsOf(file).find((r) => r.id !== groupRef.id);
+  if (untouched && untouched.file === '3005.dat' && untouched.colour === 14) {
+    ok('piece yang tidak ikut dikelompokkan tetap di berkas induk, tidak berubah');
+  } else {
+    fail(`piece yang tersisa tidak sesuai: ${JSON.stringify(untouched)}`);
+  }
+
+  const sub = findFile(doc, groupRef.file);
+  const inside = refsOf(sub);
+  let drift = 0;
+  inside.forEach((child, i) => {
+    const e = before[i === 0 ? 0 : 2];
+    drift = Math.max(drift,
+      Math.abs(child.pos.x - e.pos.x), Math.abs(child.pos.y - e.pos.y), Math.abs(child.pos.z - e.pos.z),
+      ...child.mat.map((v, k) => Math.abs(v - e.mat[k])), child.colour === e.colour ? 0 : 1);
+  });
+  if (drift < 1e-9) ok('posisi, orientasi, dan warna anak persis sama di dalam grup baru');
+  else fail(`sesuatu berubah saat dikelompokkan, selisih maks ${drift}`);
+
+  const reparsed = parseDocument(serializeDocument(doc));
+  if (reparsed.files.length === doc.files.length) ok(`tulis-baca ulang mempertahankan ${doc.files.length} sub-berkas`);
+  else fail(`tulis-baca ulang: ${reparsed.files.length} vs ${doc.files.length} sub-berkas`);
+
+  // Bolak-balik: lepas lagi grup yang baru dibuat, harus kembali ke posisi semula persis.
+  const ids = ungroupRef(doc, groupRef);
+  const restored = refsOf(file).filter((r) => ids.includes(r.id));
+  let roundtripDrift = 0;
+  restored.forEach((r, i) => {
+    const e = before[i === 0 ? 0 : 2];
+    roundtripDrift = Math.max(roundtripDrift,
+      Math.abs(r.pos.x - e.pos.x), Math.abs(r.pos.y - e.pos.y), Math.abs(r.pos.z - e.pos.z));
+  });
+  if (roundtripDrift < 1e-9) ok('Jadikan Grup lalu Lepaskan Grup kembali ke posisi semula (bolak-balik aman)');
+  else fail(`posisi bergeser setelah bolak-balik grup, selisih maks ${roundtripDrift}`);
+
+  // Satu keping saja bukan "grup" — groupRefs harus menolaknya, bukan membuat grup isi 1.
+  const single = groupRefs(doc, [refsOf(file)[0]]);
+  if (single === null) ok('groupRefs menolak seleksi satu keping (bukan grup)');
+  else fail('groupRefs seharusnya menolak seleksi satu keping');
 }
 
 console.log('\nputar terhadap titik pusat');

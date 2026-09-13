@@ -381,6 +381,41 @@ export function ungroupRef(doc, ref) {
   return created.map((c) => c.id);
 }
 
+/**
+ * Kebalikan dari ungroupRef(): bungkus beberapa referensi yang sama-sama berada langsung di
+ * satu berkas menjadi satu submodel baru, lalu tambahkan satu referensi ke situ menggantikan
+ * posisi baris pertamanya. Pembungkusnya sendiri memakai transform identitas dan anak-anaknya
+ * pindah apa adanya (pos/mat/warna tidak disentuh), jadi tampilannya persis sama sebelum dan
+ * sesudah dikelompokkan — sama seperti ungroupRef menjamin tidak ada pergeseran saat dilepas.
+ */
+export function groupRefs(doc, refs, { groupName } = {}) {
+  if (refs.length < 2) return null;
+  const owner = doc.files.find((f) => f.items.includes(refs[0]));
+  if (!owner || !refs.every((r) => owner.items.includes(r))) return null;
+
+  const index = owner.items.indexOf(refs[0]);
+  const name = uniqueFileName(doc, groupName || 'Grup.ldr');
+  const moved = new Set(refs);
+  owner.items = owner.items.filter((item) => !moved.has(item));
+
+  doc.files.push({
+    name,
+    items: [{ kind: 'raw', raw: `0 FILE ${name}` }, ...refs, { kind: 'raw', raw: '0 NOFILE' }],
+  });
+
+  const groupRef = {
+    kind: 'ref',
+    id: doc.nextId++,
+    colour: 16, // ikut warna induk - tiap keping di dalamnya sudah punya warna sendiri
+    pos: { x: 0, y: 0, z: 0 },
+    mat: [1, 0, 0, 0, 1, 0, 0, 0, 1],
+    file: name,
+    dirty: true,
+  };
+  owner.items.splice(index, 0, groupRef);
+  return groupRef;
+}
+
 /** Salinan dalam untuk snapshot undo/redo — cukup dangkal per item, dalam pada pos/mat. */
 export function snapshotDocument(doc) {
   return {
