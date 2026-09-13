@@ -1557,14 +1557,10 @@ function groupSelection() {
     if (!groupRef) return;
     // Kalau grup barunya sendiri bersarang (dibuat dari piece yang sudah di dalam submodel
     // lain), kuncinya di `instances` BUKAN groupRef.id polos, melainkan gabungan jalur milik
-    // induknya (mis. "1/5") — lihat instantiateTree(). Mencarinya lewat nodeToRef, bukan
-    // menebak jalurnya, supaya benar di kedalaman berapa pun.
-    let key = groupRef.id;
-    for (const [k, node] of instances) {
-      if (nodeToRef.get(node) === groupRef) { key = k; break; }
-    }
-    setSelection([key]);
-    setTemporaryGroup(key);
+    // induknya (mis. "1/5") — lihat pathKeysForRefs().
+    const [key] = pathKeysForRefs([groupRef]);
+    setSelection(key === undefined ? [] : [key]);
+    setTemporaryGroup(key === undefined ? null : key);
     setStatusText(`${refs.length} piece dijadikan satu grup — Lepaskan Grup untuk memisahkannya lagi.`);
   });
 }
@@ -1572,15 +1568,22 @@ function groupSelection() {
 function ungroupSelection() {
   const refs = selectedRefsInOrder().filter((ref) => isSubfileRef(doc, ref.file));
   if (!refs.length) return Promise.resolve();
-  const created = [];
+  const createdIds = [];
   return commit(`Lepaskan grup (${refs.length})`, () => {
     refs.forEach((ref) => {
       const ids = ungroupRef(doc, ref);
-      if (ids) created.push(...ids);
+      if (ids) createdIds.push(...ids);
     });
   }).then(() => {
     setTemporaryGroup(null);
-    if (created.length) setSelection(created);
+    if (!createdIds.length) return;
+    // Grup yang dilepas bisa saja sendiri sudah bersarang (mis. submodel di dalam submodel
+    // lain), jadi anak-anak barunya juga bersarang — cari ref-nya lebih dulu (ungroupRef
+    // cuma mengembalikan id polos), baru selesaikan jalurnya lewat pathKeysForRefs().
+    const wanted = new Set(createdIds);
+    const createdRefs = [];
+    doc.files.forEach((f) => refsOf(f).forEach((r) => { if (wanted.has(r.id)) createdRefs.push(r); }));
+    setSelection(pathKeysForRefs(createdRefs));
   });
 }
 
@@ -1832,6 +1835,31 @@ const selectedRefsInOrder = () => {
     .filter((ref) => ref && !seen.has(ref.id) && seen.add(ref.id));
 };
 
+/**
+ * Berkas yang benar-benar MEMUAT `ref` sebagai baris langsung — bisa berkas utama, atau
+ * submodel manapun kalau ref-nya sudah bersarang. Operasi yang menyalin sebuah ref (Duplikat,
+ * Tempel dalam lembar kerja yang sama) harus menaruh salinannya di SINI, bukan selalu di
+ * berkas yang sedang disunting: `ref.pos`/`ref.mat` adalah koordinat LOKAL relatif ke induk
+ * TEMPAT ref itu berada, jadi menaruh nilai yang sama di berkas lain (mis. berkas utama)
+ * berarti ruang koordinatnya beda — hasilnya piece muncul di tempat yang salah sama sekali.
+ */
+function ownerFileOf(ref) {
+  return doc.files.find((f) => refsOf(f).includes(ref)) || null;
+}
+
+/**
+ * Kunci `instances` (lihat instantiateTree) untuk sekumpulan ref, apa pun kedalaman
+ * bersarangnya. Untuk ref di berkas utama kuncinya sama dengan ref.id, tapi untuk ref
+ * bersarang kuncinya jalur gabungan ("induk/id") — jadi tidak bisa ditebak dari id polos,
+ * harus dicari lewat nodeToRef setelah scene dibangun ulang.
+ */
+function pathKeysForRefs(refs) {
+  const wanted = new Set(refs);
+  const keys = [];
+  instances.forEach((node, key) => { if (wanted.has(nodeToRef.get(node))) keys.push(key); });
+  return keys;
+}
+
 function deleteSelection() {
   const refs = selectedRefsInOrder();
   if (!refs.length) return Promise.resolve();
@@ -1842,17 +1870,23 @@ function deleteSelection() {
 function duplicateSelection() {
   const refs = selectedRefsInOrder();
   if (!refs.length) return Promise.resolve();
-  const file = findFile(doc, editFileName) || doc.files[0];
   const created = [];
   return commit(`Duplikat ${refs.length} piece`, () => {
     refs.forEach((ref) => {
-      const clone = addRef(doc, file, ref);
+      // Duplikat harus mendarat di berkas yang SAMA dengan aslinya (lihat ownerFileOf) —
+      // bukan selalu berkas utama. Sebelumnya klon piece yang sudah bersarang di submodel
+      // ditaruh di berkas utama memakai posisi lokalnya apa adanya, jadi lepas dari transform
+      // induknya dan muncul di tempat yang sama sekali salah — persis keluhan "posisinya
+      // jadi tidak sama" saat menduplikat piece dari dalam grup/submodel.
+      const owner = ownerFileOf(ref);
+      if (!owner) return;
+      const clone = addRef(doc, owner, ref);
       // Digeser satu stud supaya salinannya terlihat, bukan tersembunyi persis di bawah
       // aslinya — kalau menumpuk, pengguna tidak tahu duplikatnya jadi atau tidak.
       clone.pos.x += STUD_LDU;
-      created.push(clone.id);
+      created.push(clone);
     });
-  }).then(() => setSelection(created));
+  }).then(() => setSelection(pathKeysForRefs(created)));
 }
 
 function applyColourToSelection(code) {
@@ -2790,6 +2824,7 @@ window.__editor = {
   get historyDepth() { return { past: history.past.length, future: history.future.length }; },
   get isDirty() { return doc ? serializeDocument(doc) !== modelText.replace(/\r\n?/g, '\n') : false; },
   get colourCount() { return colourTable.size; },
+  get gizmoPos() { return gizmoAttached ? gizmoProxy.position.toArray() : null; },
   // Untuk uji gizmo tanpa harus menggerakkan mouse di atas pegangan 3D-nya.
   simulateGizmoDrag: (worldDelta) => {
     if (!selection.size) return null;
