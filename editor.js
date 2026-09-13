@@ -1521,21 +1521,33 @@ async function addModelToWorkspace(file) {
 }
 
 /**
+ * Piece yang sedang terpilih dan BISA dijadikan grup sekarang: minimal dua, dan sama-sama
+ * berada LANGSUNG di satu berkas yang sama — berkas utama, ATAU submodel manapun yang sudah
+ * bersarang (mis. satu bagian gedung di model resmi yang hampir seluruhnya submodel).
+ * Batasnya "satu induk yang sama", bukan "harus di berkas utama": mencampur piece dari dua
+ * induk berbeda dalam satu grup baru berarti menghitung ulang transform lintas keduanya, dan
+ * itu bukan operasi yang jelas maknanya (grup yang mana yang jadi acuan?).
+ */
+function groupableRefs() {
+  const refs = selectedRefsInOrder();
+  if (!doc || refs.length < 2) return [];
+  const owner = doc.files.find((f) => refsOf(f).includes(refs[0]));
+  if (!owner) return [];
+  const here = refsOf(owner);
+  return refs.every((ref) => here.includes(ref)) ? refs : [];
+}
+
+/**
  * Kebalikan dari Lepaskan Grup: bungkus piece yang sedang terpilih jadi satu submodel baru,
- * supaya bisa digeser/diputar sebagai satu benda dan gampang dilepas lagi nanti. Dibatasi ke
- * piece yang langsung berada di berkas yang sedang disunting (bukan yang sudah bersarang di
- * grup lain) — itu cakupan "beberapa piece yang baru saja disusun di kanvas ini", dan
- * menghindari perlu menghitung ulang transform lintas beberapa induk sekaligus.
+ * supaya bisa digeser/diputar sebagai satu benda dan gampang dilepas lagi nanti.
  */
 function groupSelection() {
-  const file = findFile(doc, editFileName) || doc.files[0];
-  if (!file) return Promise.resolve();
-  const here = refsOf(file);
-  const refs = selectedRefsInOrder().filter((ref) => here.includes(ref));
-  if (refs.length < 2) {
-    setStatusText(refs.length
-      ? 'Pilih minimal dua piece di lembar kerja ini untuk dijadikan grup.'
-      : 'Pilih piece dulu.');
+  const refs = groupableRefs();
+  if (!refs.length) {
+    const selected = selectedRefsInOrder();
+    setStatusText(selected.length < 2
+      ? 'Pilih minimal dua piece untuk dijadikan grup.'
+      : 'Piece yang dipilih harus berada di grup/berkas yang sama untuk dijadikan satu grup.');
     return Promise.resolve();
   }
   let groupRef = null;
@@ -1543,8 +1555,16 @@ function groupSelection() {
     groupRef = groupRefs(doc, refs);
   }).then(() => {
     if (!groupRef) return;
-    setSelection([groupRef.id]);
-    setTemporaryGroup(groupRef.id);
+    // Kalau grup barunya sendiri bersarang (dibuat dari piece yang sudah di dalam submodel
+    // lain), kuncinya di `instances` BUKAN groupRef.id polos, melainkan gabungan jalur milik
+    // induknya (mis. "1/5") — lihat instantiateTree(). Mencarinya lewat nodeToRef, bukan
+    // menebak jalurnya, supaya benar di kedalaman berapa pun.
+    let key = groupRef.id;
+    for (const [k, node] of instances) {
+      if (nodeToRef.get(node) === groupRef) { key = k; break; }
+    }
+    setSelection([key]);
+    setTemporaryGroup(key);
     setStatusText(`${refs.length} piece dijadikan satu grup — Lepaskan Grup untuk memisahkannya lagi.`);
   });
 }
@@ -2293,15 +2313,13 @@ function syncSelectionDependentUI() {
     ungroupBtn.disabled = groups === 0;
     ungroupBtn.title = groups ? `Lepaskan ${groups} grup menjadi keping masing-masing` : 'Pilih grup/submodel dulu';
   }
-  // Jadikan Grup butuh minimal dua piece, dan langsung di berkas yang sedang disunting —
-  // sama seperti pembatasan di groupSelection().
+  // Jadikan Grup butuh minimal dua piece yang sama-sama langsung di satu induk yang sama —
+  // lihat groupableRefs().
   const groupBtn = document.getElementById('miGroup');
   if (groupBtn) {
-    const file = doc ? (findFile(doc, editFileName) || doc.files[0]) : null;
-    const here = file ? refsOf(file) : [];
-    const count = doc ? selectedRefsInOrder().filter((r) => here.includes(r)).length : 0;
+    const count = groupableRefs().length;
     groupBtn.disabled = count < 2;
-    groupBtn.title = count >= 2 ? `Jadikan ${count} piece satu grup` : 'Pilih minimal dua piece di lembar kerja ini';
+    groupBtn.title = count >= 2 ? `Jadikan ${count} piece satu grup` : 'Pilih minimal dua piece di grup/berkas yang sama';
   }
   // Gizmo tidak boleh tertinggal menggantung di tempat keping yang sudah tidak terpilih.
   if (!hasSelection) setMoveMode(false);
