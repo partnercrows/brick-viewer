@@ -480,7 +480,6 @@ const watermarkPlacementEl = document.getElementById('watermarkPlacement');
 const watermarkPlacementHintEl = document.getElementById('watermarkPlacementHint');
 const watermarkCustomRowEl = document.getElementById('watermarkCustomRow');
 const watermarkCustomXEl = document.getElementById('watermarkCustomX');
-const watermarkCustomYEl = document.getElementById('watermarkCustomY');
 const watermarkCustomZEl = document.getElementById('watermarkCustomZ');
 const watermarkLogoControlsEl = document.getElementById('watermarkLogoControls');
 const watermarkLogoInputEl = document.getElementById('watermarkLogoInput');
@@ -1491,9 +1490,14 @@ function updateWatermark() {
     // clearance to read as a separate object rather than crowding the model itself
     watermarkMesh.position.set(0, ground.position.y + height / 2 + modelMaxDim * 0.01, modelMaxDim * 1.0);
   } else if (watermarkPlacementEl.value === 'custom') {
+    // Rebah rata di lantai, sama seperti mode "Di lantai" — bedanya cuma posisi X/Z-nya
+    // ditentukan manual lewat dua slider, bukan otomatis mengikuti footprint model. Tidak
+    // ada kontrol tinggi: watermark ini memang dimaksudkan sebagai tanda di lantai, jadi
+    // "melayang" bukan hasil yang diinginkan pada mode ini.
+    watermarkMesh.rotation.x = -Math.PI / 2;
     watermarkMesh.position.set(
       parseFloat(watermarkCustomXEl.value) * modelMaxDim,
-      ground.position.y + parseFloat(watermarkCustomYEl.value) * modelMaxDim,
+      ground.position.y + Math.max(modelMaxDim * 0.002, 0.01),
       parseFloat(watermarkCustomZEl.value) * modelMaxDim
     );
   } else {
@@ -7196,7 +7200,6 @@ watermarkLogoInputEl.addEventListener('change', async (event) => {
   watermarkSizeEl,
   watermarkPlacementEl,
   watermarkCustomXEl,
-  watermarkCustomYEl,
   watermarkCustomZEl,
 ].forEach((el) => {
   el.addEventListener('input', updateWatermark);
@@ -9604,7 +9607,11 @@ function stepSimulation(dt, isRecordingStep) {
   // very different angles there, and a billboard chasing it every frame would make
   // the watermark spin/reorient distractingly along with the showcase instead of
   // just sitting still like a normal part of the scene
-  if (watermarkMesh && watermarkMesh.userData.placement !== 'floor' && !revealActive) {
+  //
+  // "custom" lies flat on the ground exactly like "floor" (see updateWatermark) - it must be
+  // excluded here too, or this billboard step overwrites that flat rotation every single
+  // frame with one that faces the camera instead, undoing it right after it's set.
+  if (watermarkMesh && watermarkMesh.userData.placement !== 'floor' && watermarkMesh.userData.placement !== 'custom' && !revealActive) {
     watermarkMesh.quaternion.copy(camera.quaternion);
   }
 }
