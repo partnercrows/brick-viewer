@@ -72,6 +72,16 @@ export async function readStudioIo(file) {
 
 /** Teks model dari berkas apa pun yang diterima aplikasi. */
 export async function readModelText(file) {
-  if (/\.io$/i.test(file.name)) return readStudioIo(file);
+  // Dikenali dari isinya ("PK\x03\x04"), bukan hanya ekstensi: .io yang namanya berubah
+  // (mis. diunduh sebagai ".io.zip" atau tanpa ekstensi) tetap terbaca, dan teks LDraw
+  // tidak pernah diawali tanda tangan zip.
+  const head = new Uint8Array(await file.slice(0, 4).arrayBuffer());
+  const isZip = head[0] === 0x50 && head[1] === 0x4b && head[2] === 0x03 && head[3] === 0x04;
+  if (isZip || /\.io$/i.test(file.name)) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('browser ini belum bisa membuka .io. Pakai Chrome/Edge/Firefox terbaru, atau ekspor ke LDraw (.mpd) dari BrickLink Studio.');
+    }
+    return readStudioIo(file);
+  }
   return file.text();
 }
