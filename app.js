@@ -19,7 +19,7 @@ import {
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 // Abu-abu netral, seperti meja foto produk: latar berwarna ikut mewarnai kesan plastiknya.
-const STUDIO_COLOR = 0xb8babd;
+const STUDIO_COLOR = 0x96989b;
 let sequentialOverlap = 0.15; // mutable — build-style presets tune this
 
 // Locally bundled part geometry (see scripts/bundle-common-parts.py) — every part our
@@ -10449,13 +10449,18 @@ const drawingBufferSize = new THREE.Vector2();
 let gtaoScale = 0;
 function ensureComposer() {
   if (composer) return;
-  composer = new EffectComposer(renderer);
+  // MSAA di target composer: tanpa ini jalur premium kehilangan antialias bawaan kanvas dan
+  // tepi gelap (ban, part hitam) bergerigi dengan pinggiran terang.
+  renderer.getDrawingBufferSize(drawingBufferSize);
+  composer = new EffectComposer(renderer, new THREE.WebGLRenderTarget(drawingBufferSize.x, drawingBufferSize.y, {
+    type: THREE.HalfFloatType, samples: 4,
+  }));
   composer.setPixelRatio(1);
   composer.addPass(new RenderPass(scene, camera));
   renderer.getDrawingBufferSize(drawingBufferSize);
   gtaoPass = new GTAOPass(scene, camera, drawingBufferSize.x, drawingBufferSize.y);
   gtaoPass.output = GTAOPass.OUTPUT.Default;
-  gtaoPass.blendIntensity = 1.0;
+  gtaoPass.blendIntensity = 1.35;
   // ?ao=1 di URL menampilkan buffer AO saja - untuk menala jari-jari dan kekuatannya.
   if (new URLSearchParams(location.search).get('ao') === '1') gtaoPass.output = GTAOPass.OUTPUT.Denoise;
   composer.addPass(gtaoPass);
@@ -10468,20 +10473,55 @@ function ensureComposer() {
     fragmentShader: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0); }',
   }));
   composer.addPass(new OutputPass());
+  // Penyelesaian foto produk, dalam ruang tampilan (setelah OutputPass): kontras kurva-S
+  // ringan supaya gelapnya dalam, dan vignette halus yang menggelapkan pinggir bingkai -
+  // latar studio yang tidak rata itulah yang membuat objek terasa "di depan kamera".
+  composer.addPass(new ShaderPass({
+    uniforms: { tDiffuse: { value: null } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: [
+      'uniform sampler2D tDiffuse; varying vec2 vUv;',
+      'void main() {',
+      '  vec3 c = texture2D(tDiffuse, vUv).rgb;',
+      '  c = mix(c, c * c * (3.0 - 2.0 * c), 0.35);',
+      '  float d = length((vUv - 0.5) * vec2(1.15, 1.0));',
+      '  c *= mix(1.0, 0.74, smoothstep(0.28, 0.85, d));',
+      '  gl_FragColor = vec4(c, 1.0);',
+      '}',
+    ].join('\n'),
+  }));
 }
 // Di composer, keping transparan di-blend dalam ruang LINEAR lalu baru di-tonemap; digambar
 // langsung, blending terjadi setelah konversi sRGB. Opasitas yang sama (LDraw: 50% untuk
 // Trans-Clear) jadi terlihat jauh lebih pekat - kaca dan lampu tampil putih susu. Opasitas
 // diturunkan selama render premium aktif supaya plastik bening tetap bening; nilai aslinya
 // disimpan per material dan dikembalikan saat premium dimatikan.
-const PREMIUM_OPACITY_FACTOR = 0.45;
+// Plastik bening yang terang (Trans-Clear) diturunkan lebih jauh dari yang berwarna: yang
+// putih menumpuk jadi susu paling cepat, yang merah/biru justru hilang warnanya kalau
+// diturunkan sebanyak itu.
+const PREMIUM_OPACITY_FACTOR_CLEAR = 0.3;
+const PREMIUM_OPACITY_FACTOR_TINTED = 0.55;
+// LDraw Black (#1B2A34) terbaca abu kebiruan di bawah cahaya studio; render produk (Studio,
+// foto LEGO) memperlihatkannya hampir hitam pekat. Hanya selama render premium.
+const LDRAW_BLACK_HEX = '1b2a34';
+const PREMIUM_BLACK = new THREE.Color('#0b1116');
+const _lum = new THREE.Color();
 function applyPremiumTransparency(root) {
   if (!root) return;
   const on = !!(premiumRenderEl && premiumRenderEl.checked);
+  if (shadowCatcherMat) shadowCatcherMat.opacity = on ? 0.5 : 0.35;
   const fix = (m) => {
-    if (!m || !m.transparent) return;
+    if (!m || !m.color) return;
+    if (m.userData.baseColor === undefined && m.color.getHexString() === LDRAW_BLACK_HEX) {
+      m.userData.baseColor = m.color.clone();
+    }
+    if (m.userData.baseColor) m.color.copy(on ? PREMIUM_BLACK : m.userData.baseColor);
+    if (!m.transparent) return;
     if (m.userData.baseOpacity === undefined) m.userData.baseOpacity = m.opacity;
-    m.opacity = on ? m.userData.baseOpacity * PREMIUM_OPACITY_FACTOR : m.userData.baseOpacity;
+    _lum.copy(m.color);
+    const bright = (_lum.r + _lum.g + _lum.b) / 3 > 0.6;
+    const factor = bright ? PREMIUM_OPACITY_FACTOR_CLEAR : PREMIUM_OPACITY_FACTOR_TINTED;
+    m.opacity = on ? m.userData.baseOpacity * factor : m.userData.baseOpacity;
   };
   root.traverse((node) => {
     if (!node.isMesh) return;
@@ -10510,7 +10550,7 @@ function renderScene() {
   if (gtaoScale !== modelMaxDim) {
     gtaoScale = modelMaxDim;
     gtaoPass.updateGtaoMaterial({ radius: Math.max(modelMaxDim * 0.12, 4), distanceExponent: 1.0, thickness: Math.max(modelMaxDim * 0.05, 2), scale: 2.2, samples: 16 });
-    gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 16 });
+    gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 10, rings: 3, samples: 16 });
   }
   composer.render();
 }
