@@ -8,6 +8,14 @@
        page pinch-zoom from fighting with the app's own in-canvas pinch-to-zoom. -->
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Brick Viewer</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <meta name="theme-color" content="#c91a09" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="EIL Bricks" />
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Poetsen+One&display=swap" rel="stylesheet" />
@@ -101,7 +109,7 @@
       border-radius: 4px; border: 1px solid #c7cfd8; cursor: pointer;
     }
 
-    select, input[type=file], input[type=text], input[type=password], textarea {
+    select, input[type=file], input[type=text], input[type=number], input[type=password], textarea {
       width: 100%; padding: 5px 6px; border-radius: 6px; border: 1px solid #c7cfd8;
       background: #fff; color: #1c2430; font-size: 12.5px;
     }
@@ -196,6 +204,62 @@
     .previewConfirmBar .btn-confirm:hover { background: #276bbd; }
     .previewConfirmBar .btn-cancel { background: #e8edf2; color: #1c2430; }
     .previewConfirmBar .btn-cancel:hover { background: #dbe1e7; }
+    /* --- Panel ringkas ---
+       Penjelasan panjang disembunyikan secara bawaan; tombol "?" di kepala panel
+       memunculkannya (body.show-help). Pengaturannya sendiri tetap di tempat yang sama. */
+    #panel input, #panel select, #panel textarea { box-sizing: border-box; max-width: 100%; }
+    .hint.explain { display: none !important; }
+    body.show-help .hint.explain { display: block !important; }
+    #helpToggle[aria-pressed="true"] { background: #2f7dd8; color: #fff; }
+    .iconBtn, .iconLink {
+      flex: 0 0 auto; font-size: 11.5px; font-weight: 700; padding: 4px 8px; border-radius: 6px;
+      background: rgba(0, 0, 0, 0.06); color: #1c2430; border: none; text-decoration: none; cursor: pointer;
+    }
+    .iconBtn:hover, .iconLink:hover { background: rgba(0, 0, 0, 0.12); }
+    .panelBody { gap: 10px; }
+    .tabPanel { gap: 8px; }
+    #quickActions { display: flex; flex-direction: column; gap: 6px; }
+    .mainActions button { padding: 9px 8px; }
+    .mainActions #playPauseAssembly { flex: 1.4; }
+    .iconRow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
+    .iconRow button { padding: 5px 2px; font-size: 11px; white-space: nowrap; }
+    .selectionRow { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: #5b6774; }
+    .selectionRow[hidden] { display: none; }
+    .selectionRow span { flex: 1; }
+    .selectionRow button { padding: 4px 8px; font-size: 11px; }
+    #drop { padding: 9px; }
+    .subhead { font-size: 11.5px; font-weight: 700; color: #5b6774; margin-top: 6px; }
+    /* Status selalu terlihat di dasar panel, tidak perlu digulir untuk membacanya. */
+    #statusPill { position: sticky; bottom: 0; align-self: stretch; justify-content: center; box-shadow: 0 -6px 12px rgba(255,255,255,0.6); }
+    /* --- HP: panel jadi lembar bawah (bottom sheet) ---
+       Di layar sempit panel 272px di pojok kiri atas menutupi separuh model. Di sini panel
+       menempel ke bawah selebar layar; saat diciutkan yang tersisa hanya judul dan tombol
+       utama (rakit, Reels, dan baris ikon), jadi merakit & merekam tetap satu ketukan. */
+    @media (max-width: 700px) {
+      #panel {
+        top: auto; left: 0; right: 0; bottom: 0; width: auto;
+        max-height: 58vh; border-radius: 16px 16px 0 0;
+        padding-bottom: env(safe-area-inset-bottom);
+      }
+      #panel.collapsed .panelBody { display: flex; }
+      #panel.collapsed .tabBar, #panel.collapsed .tabPanel, #panel.collapsed #selectionRow { display: none !important; }
+      .panelHeader { padding: 8px 12px; }
+      .panelBody { padding: 0 12px 10px; }
+      .iconRow { grid-template-columns: repeat(6, 1fr); }
+      .iconRow button { font-size: 17px; padding: 8px 0; }
+      .iconRow .lbl { display: none; }
+      button, select, input[type=text] { min-height: 36px; }
+      .mainActions button { min-height: 44px; font-size: 14px; }
+      .tabBtn { padding: 8px 4px; font-size: 12px; }
+      .previewConfirmBar { bottom: calc(58vh + 12px); flex-wrap: wrap; }
+    }
+
+    /* Hasil rekaman di HP: tombol Bagikan/Simpan (Web Share) - unduhan otomatis tidak
+       berjalan di iOS dan menyimpan ke galeri butuh lembar bagikan. */
+    #shareBar { position: fixed; left: 50%; top: 16px; transform: translateX(-50%); z-index: 40;
+      display: flex; gap: 8px; align-items: center; padding: 10px 12px; border-radius: 14px;
+      background: rgba(255,255,255,0.96); box-shadow: 0 10px 30px rgba(0,0,0,0.3); font-size: 13px; }
+    #shareBar[hidden] { display: none; }
   </style>
   <!-- Gaya tombol balok plastik, dipakai bersama dengan editor.html. Dimuat SETELAH
        <style> di atas supaya aturannya menang tanpa perlu !important. -->
@@ -230,26 +294,53 @@
     <button id="cancelImport" class="btn-cancel">Batal</button>
   </div>
 
+  <div id="shareBar" hidden>
+    <span>Video siap</span>
+    <button id="shareVideoBtn" class="btn-primary" type="button">Bagikan / Simpan</button>
+    <button id="shareVideoDownload" class="btn-secondary" type="button">Unduh</button>
+    <button id="shareVideoClose" class="btn-secondary" type="button">&times;</button>
+  </div>
+
   <div id="panel">
     <div class="panelHeader">
       <div class="headerTitle">
         <h1>EIL Bricks <small>Perakit</small></h1>
-        <!-- Which model is loaded, right under the title so it is visible from any tab
-             rather than only while the import bar is up. -->
+        <!-- Model yang dimuat, tepat di bawah judul supaya terlihat dari tab mana pun. -->
         <div id="loadedModelName" class="hint" title="">Belum ada model dimuat</div>
-        <!-- Editor MPD berdiri sebagai halaman sendiri (editor.html) supaya kamera dan
-             kontrolnya bisa ditala untuk mengedit tanpa mengubah apa pun di alur rakit/rekam.
-             Tombolnya memakai gaya yang sama dengan tombol "Buka Perakit" di editor: dua
-             halaman ini satu aplikasi, dan jalan pulang harus semudah jalan pergi. Barisnya
-             sendiri, bukan di sebelah judul: panel ini hanya 272px dan menaruh keduanya
-             sebaris membuat wordmark terbelah dan nama model terpotong. -->
-        <a id="editorLink" class="linkBtn" href="./editor.html" title="Buka editor MPD (ganti warna, geser, gabung model)">Buka Editor</a>
       </div>
-      <input id="panelTransparency" type="range" min="0.1" max="0.95" step="0.05" value="0.72" title="Transparansi panel" />
+      <!-- Editor MPD adalah halaman sendiri (editor.html); tautannya kecil di kepala panel
+           supaya tidak memakan satu baris penuh seperti sebelumnya. -->
+      <a id="editorLink" class="iconLink" href="./editor.html" title="Buka editor MPD (ganti warna, geser, gabung model)">Editor</a>
+      <button id="helpToggle" class="iconBtn" type="button" title="Tampilkan/sembunyikan penjelasan tiap pengaturan" aria-pressed="false">?</button>
       <button id="collapseToggle" title="Ciutkan panel">&minus;</button>
     </div>
 
     <div class="panelBody">
+      <!-- Aksi utama hidup DI LUAR tab, jadi selalu terlihat: rakit, rekam konten, dan
+           beberapa aksi kecil sebagai ikon satu baris. Penjelasan panjang disembunyikan
+           (tombol "?" di kepala panel memunculkannya) - itu yang membuat panel dulu
+           harus digulir jauh sebelum sampai ke pengaturan. -->
+      <div id="quickActions">
+        <div class="btn-row mainActions">
+          <button id="playPauseAssembly" class="btn-primary">Mulai rakit</button>
+          <button id="reelsRecord" class="btn-secondary" title="Potret 9:16, objek di tengah, lalu rekam sambil merakit. Tekan lagi untuk berhenti.">&#9679; Reels 9:16</button>
+        </div>
+        <div class="iconRow">
+          <button id="restartAssembly" class="btn-secondary" title="Ulangi perakitan dari awal">&#10227;<span class="lbl"> Ulangi</span></button>
+          <button id="stopAssembly" class="btn-secondary" title="Hentikan perakitan">&#9632;<span class="lbl"> Stop</span></button>
+          <button id="resetView" class="btn-secondary" title="Reset kamera">&#8962;<span class="lbl"> Kamera</span></button>
+          <button id="showcasePreset" class="btn-secondary" title="Setelan showcase: animasi yang enak ditonton dalam satu klik">&#10022;<span class="lbl"> Showcase</span></button>
+          <button id="heroPreset" class="btn-secondary" title="Template kamera Hero">&#9733;<span class="lbl"> Hero</span></button>
+          <button id="prepareAll" class="btn-secondary" title="Sebarkan semua part tanpa mulai merakit">&#8759;<span class="lbl"> Sebar</span></button>
+        </div>
+        <!-- Hanya muncul saat ada part yang dipilih (lihat skrip kecil di bawah). -->
+        <div id="selectionRow" class="selectionRow" hidden>
+          <span id="selectionCount">0 bagian dipilih</span>
+          <button id="prepareSelected" class="btn-secondary" title="Siapkan hanya bagian yang dipilih">Siapkan</button>
+          <button id="clearSelection" class="btn-secondary" title="Bersihkan pilihan">Batal</button>
+        </div>
+      </div>
+
       <div class="tabBar">
         <button class="tabBtn active" data-tab="model">Model</button>
         <button class="tabBtn" data-tab="tampilan">Tampilan</button>
@@ -257,52 +348,13 @@
         <button class="tabBtn" data-tab="rekam">Rekam</button>
       </div>
 
-      <!-- Aksi rakit hidup DI LUAR tab, jadi selalu terlihat. Sebelumnya ia ada di
-           dalam tab "Rakit": menala latar di Tampilan lalu menekan "Mulai rakit"
-           berarti pindah tab, tiap kali, sepanjang penyetelan. -->
-      <div id="quickActions">
-        <!-- Dua tombol utama saja. Sisanya dilipat di "Lainnya" supaya panel tidak terasa
-             ribet: yang dipakai tiap kali cuma rekam konten atau lihat pratinjau. -->
-        <button id="reelsRecord" class="btn-primary" title="Potret 9:16, objek di tengah, lalu rekam sambil merakit. Tekan lagi untuk berhenti.">Rekam Reels / TikTok (9:16)</button>
-        <div class="btn-row">
-          <button id="playPauseAssembly" class="btn-secondary">Mulai rakit</button>
-        </div>
-        <div id="selectionCount">0 bagian dipilih</div>
-        <details class="group">
-          <summary>Lainnya</summary>
-          <div class="groupBody">
-            <div class="btn-row">
-              <button id="showcasePreset" class="btn-secondary" title="Setelan showcase: animasi yang enak ditonton dalam satu klik">Showcase</button>
-              <button id="heroPreset" class="btn-secondary">Kamera Hero</button>
-            </div>
-            <div class="btn-row">
-              <button id="prepareAll" class="btn-secondary">Siapkan semua</button>
-              <button id="prepareSelected" class="btn-secondary" title="Siapkan hanya bagian yang dipilih">Siapkan pilihan</button>
-            </div>
-            <div class="btn-row">
-              <button id="restartAssembly" class="btn-secondary" title="Ulangi perakitan dari awal">Ulangi</button>
-              <button id="stopAssembly" class="btn-secondary">Berhenti</button>
-            </div>
-            <div class="btn-row">
-              <button id="clearSelection" class="btn-secondary" title="Bersihkan pilihan">Batal pilih</button>
-              <button id="resetView" class="btn-secondary">Reset kamera</button>
-            </div>
-          </div>
-        </details>
-      </div>
-
       <div class="tabPanel" data-tabpanel="model">
-        <div id="drop">Klik atau seret file .ldr / .mpd / .l3b / .io (BrickLink Studio) di sini</div>
+        <div id="drop">&#128194; Buka atau seret file <span class="hint">.ldr .mpd .io</span></div>
         <input id="fileInput" type="file" accept=".ldr,.mpd,.dat,.l3b,.io" style="display:none" />
-        <div class="field-row" style="margin-top:12px;">
-          <span>Model bawaan</span>
-          <input id="builtinModelSelect" type="text" list="builtinModelDatalist" placeholder="Ketik untuk cari..." autocomplete="off" style="flex:1;" />
-          <datalist id="builtinModelDatalist"></datalist>
-        </div>
-        <label class="row"><input id="importAssembled" type="checkbox" /> Muat langsung dalam keadaan jadi</label>
-        <div class="hint">Model muncul utuh, bukan sebagai tumpukan part. Untuk melihat-lihat, memotret, mode gerak, atau merekam tanpa menunggu perakitan. Tombol "Mulai rakit" tetap berfungsi &mdash; menekannya akan menceraikan lalu merakitnya seperti biasa.</div>
-        <div class="hint">Kumpulan model set LEGO resmi dari LDraw parts library (103 model) — ketik untuk cari, tinggal pilih tanpa perlu unggah file sendiri.</div>
-        <details class="group">
+        <input id="builtinModelSelect" type="text" list="builtinModelDatalist" placeholder="Cari model bawaan (103 set LEGO)..." autocomplete="off" />
+        <datalist id="builtinModelDatalist"></datalist>
+        <label class="row" title="Model muncul utuh, bukan sebagai tumpukan part. Tombol Mulai rakit tetap berfungsi."><input id="importAssembled" type="checkbox" /> Muat dalam keadaan jadi</label>
+        <details class="group" open>
           <summary>Warna</summary>
           <div class="groupBody">
         <div class="field-row">
@@ -319,9 +371,9 @@
           <span>Warna dasar tema</span>
           <input id="colorThemeCustom" type="color" value="#3b82f6" />
         </div>
-        <div class="hint">Tema tetap mempertahankan variasi terang/gelap part asli, cuma warnanya yang bergeser</div>
+        <div class="hint explain">Tema tetap mempertahankan variasi terang/gelap part asli, cuma warnanya yang bergeser</div>
         <select id="colorSelect" disabled></select>
-        <div class="hint">Warna langsung diterapkan begitu dipilih. Tanpa seleksi = berlaku ke semua part</div>
+        <div class="hint explain">Warna langsung diterapkan begitu dipilih. Tanpa seleksi = berlaku ke semua part</div>
           </div>
         </details>
         <details class="group">
@@ -332,7 +384,7 @@
           <input id="aiApiKeyInput" type="password" placeholder="Masukkan API key Gemini..." style="flex:1;" autocomplete="off" />
           <button id="aiApiKeyToggle" class="btn-secondary" type="button" title="Tampilkan/sembunyikan API key">👁</button>
         </div>
-        <div class="hint">Disimpan di perangkat ini saja (localStorage), belum di secure storage OS.</div>
+        <div class="hint explain">Disimpan di perangkat ini saja (localStorage), belum di secure storage OS.</div>
         <button id="aiTestConnectionBtn" class="btn-secondary" type="button">Tes Koneksi AI</button>
         <div id="aiConnectionStatus" class="hint">Belum diuji.</div>
 
@@ -348,7 +400,7 @@
         <button id="aiGenerateBtn" class="btn-primary" type="button">Generate</button>
         <div id="aiGenerateStatus" class="hint">-</div>
         <button id="aiExportBtn" class="btn-secondary" type="button" style="display:none;">Ekspor .ldr</button>
-        <div class="hint">Model yang dihasilkan AI akan tampil sebagai pratinjau seperti impor file biasa — konfirmasi untuk memakainya.</div>
+        <div class="hint explain">Model yang dihasilkan AI akan tampil sebagai pratinjau seperti impor file biasa — konfirmasi untuk memakainya.</div>
           </div>
         </details>
       </div>
@@ -368,12 +420,13 @@
           <span>Terang</span>
         </div>
         <label class="row">Tampilkan garis tepi <input id="showEdges" type="checkbox" /></label>
-        <div class="hint" id="showEdgesHint">Garis tepi digambar sebagai objek terpisah dari setiap brick: pada model besar ini menaikkan draw call hampir tiga kali lipat (Vespa 1057 part: 1064 → 3150).</div>
+        <div class="hint explain" id="showEdgesHint">Garis tepi digambar sebagai objek terpisah dari setiap brick: pada model besar ini menaikkan draw call hampir tiga kali lipat (Vespa 1057 part: 1064 → 3150).</div>
           </div>
         </details>
-        <details class="group" open>
-          <summary>Latar &amp; lantai</summary>
+        <details class="group">
+          <summary>Latar, lantai &amp; kamera</summary>
           <div class="groupBody">
+        <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
         <div class="field-row">
           <span>Pattern lantai</span>
           <select id="backgroundPattern" style="width:auto;">
@@ -387,7 +440,7 @@
           </select>
         </div>
         <label class="row" id="backgroundColorRow">Warna latar <input id="backgroundColorPicker" type="color" value="#c1d4d7" /></label>
-        <div class="hint">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
+        <div class="hint explain">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
         <div id="gradientColorsRow" style="display:none;">
           <div class="gradientPresetRow" id="gradientPresetRow">
             <button type="button" class="gradientPresetBtn" data-center="#f8f0ff" data-edge="#8a5cf0" title="Ungu Cerah" style="background: radial-gradient(circle at 35% 30%, #f8f0ff 0%, #8a5cf0 100%);"></button>
@@ -404,12 +457,7 @@
         </div>
           </div>
         </details>
-        <details class="group" open>
-          <summary>Kamera</summary>
-          <div class="groupBody">
-        <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
-          </div>
-        </details>
+        <label class="row">Transparansi panel <input id="panelTransparency" type="range" min="0.1" max="0.95" step="0.05" value="0.72" /></label>
         <details class="group">
           <summary>Watermark</summary>
           <div class="groupBody">
@@ -452,9 +500,9 @@
           <input id="watermarkLogoInput" type="file" accept="image/png,.png" style="display:none" />
           <button id="watermarkLogoUpload" class="btn-secondary">Unggah logo PNG...</button>
           <div id="watermarkLogoName" class="hint">Belum ada logo dipilih</div>
-          <div class="hint">Gunakan PNG transparan. Logo hanya disimpan selama sesi ini.</div>
+          <div class="hint explain">Gunakan PNG transparan. Logo hanya disimpan selama sesi ini.</div>
         </div>
-        <details class="group" open>
+        <details class="group">
           <summary>Penempatan</summary>
           <div class="groupBody">
         <label class="row">Ukuran <input id="watermarkSize" type="range" min="0.4" max="2" step="0.05" value="1" /></label>
@@ -469,7 +517,7 @@
         </div>
         <div id="watermarkPlacementHint" class="hint" hidden>Untuk logo PNG, watermark ditempatkan otomatis di lantai dekat model.</div>
         <div id="watermarkCustomRow" style="display:none;">
-          <div class="hint">Rebah rata di lantai, seperti mode "Di lantai" — geser posisinya lewat dua kontrol ini.</div>
+          <div class="hint explain">Rebah rata di lantai, seperti mode "Di lantai" — geser posisinya lewat dua kontrol ini.</div>
           <label class="row">Geser kiri/kanan <input id="watermarkCustomX" type="range" min="-1.5" max="1.5" step="0.05" value="0" /></label>
           <label class="row">Maju/mundur <input id="watermarkCustomZ" type="range" min="-1.5" max="1.5" step="0.05" value="0.6" /></label>
         </div>
@@ -481,13 +529,8 @@
       </div>
 
       <div class="tabPanel" data-tabpanel="animasi" hidden>
-        <details class="group">
-          <summary>Tentang preset &amp; pratinjau</summary>
-          <div class="groupBody">
-        <div class="hint">Satu klik untuk animasi yang enak ditonton: Step by Step, susunan rapi, kamera lebar dengan putar otomatis lambat, dan reveal di akhir. <b>Kamera ikuti part sengaja dimatikan</b> &mdash; dirender berdampingan, mengikuti part memberi close-up brick gelap tanpa konteks, sementara bidikan lebar memperlihatkan bentuknya tumbuh sehingga penonton bisa menebak.</div>
-        <div class="hint">Tip: tekan "Mulai rakit" dulu untuk pratinjau — apa yang terlihat di layar persis sama dengan yang akan terekam</div>
-          </div>
-        </details>
+        <div class="hint explain">Satu klik untuk animasi yang enak ditonton: Step by Step, susunan rapi, kamera lebar dengan putar otomatis lambat, dan reveal di akhir. <b>Kamera ikuti part sengaja dimatikan</b> &mdash; dirender berdampingan, mengikuti part memberi close-up brick gelap tanpa konteks, sementara bidikan lebar memperlihatkan bentuknya tumbuh sehingga penonton bisa menebak.</div>
+        <div class="hint explain">Tip: tekan "Mulai rakit" dulu untuk pratinjau — apa yang terlihat di layar persis sama dengan yang akan terekam</div>
         <details class="group" open>
           <summary>Animasi</summary>
           <div class="groupBody">
@@ -503,7 +546,7 @@
           </select>
         </div>
         <label class="row" id="instantSnapFlipRow" style="display:none;">Efek putar sebelum terpasang <input id="instantSnapFlip" type="checkbox" /></label>
-        <div class="hint" id="instantSnapFlipHint" style="display:none;">Part muncul dalam keadaan terbalik 180&deg; lalu berputar cepat ke posisi akhirnya, dibarengi efek "klik" yang sudah ada &mdash; bukan sekadar muncul diam di tempat.</div>
+        <div class="hint explain" id="instantSnapFlipHint" style="display:none;">Part muncul dalam keadaan terbalik 180&deg; lalu berputar cepat ke posisi akhirnya, dibarengi efek "klik" yang sudah ada &mdash; bukan sekadar muncul diam di tempat.</div>
         <div class="field-row">
           <span>Susunan awal</span>
           <select id="scatterLayout" style="width:auto;">
@@ -522,7 +565,7 @@
             <option value="right">Kanan dulu</option>
           </select>
         </div>
-        <div class="hint">Bagian bawah tetap dipasang lebih dulu apa pun pilihannya. Part berikutnya juga selalu diprioritaskan yang terdekat dari part yang baru saja terpasang, supaya model tidak melompat antar sisi yang jauh &mdash; karena itu, pengaruh "Arah rakit" biasanya hanya terlihat jelas pada part PERTAMA yang dipasang dan saat rakitan mulai membangun bagian baru yang masih terpisah dari yang sudah ada, bukan pada keseluruhan urutan.</div>
+        <div class="hint explain">Bagian bawah tetap dipasang lebih dulu apa pun pilihannya. Part berikutnya juga selalu diprioritaskan yang terdekat dari part yang baru saja terpasang, supaya model tidak melompat antar sisi yang jauh &mdash; karena itu, pengaruh "Arah rakit" biasanya hanya terlihat jelas pada part PERTAMA yang dipasang dan saat rakitan mulai membangun bagian baru yang masih terpisah dari yang sudah ada, bukan pada keseluruhan urutan.</div>
         <div class="field-row">
           <span>Gaya terbang</span>
           <select id="flightStyle" style="width:auto;">
@@ -540,12 +583,12 @@
         <div class="hint" id="targetDurationReadout">Aktifkan untuk model besar supaya videonya pas di durasi target — kecepatan per-keping dihitung otomatis dan menggantikan slider di atas selama aktif</div>
           </div>
         </details>
-        <details class="group" open>
+        <details class="group">
           <summary>Kamera</summary>
           <div class="groupBody">
         <label class="row" id="autoRotateRow">Putar otomatis <input id="autoRotate" type="checkbox" /></label>
         <label class="row" id="rotateSpeedRow">Kecepatan putar <input id="speed" type="range" min="0" max="3" step="0.05" value="0.6" /></label>
-        <div class="hint" id="autoRotateHint">Meja putar berhenti selama Cinematic Camera sedang mengikuti part dan selama reveal multi-sudut — dua gerakan kamera sekaligus membuat pusing. Berlaku saat model diam, atau saat merakit tanpa Cinematic Camera.</div>
+        <div class="hint explain" id="autoRotateHint">Meja putar berhenti selama Cinematic Camera sedang mengikuti part dan selama reveal multi-sudut — dua gerakan kamera sekaligus membuat pusing. Berlaku saat model diam, atau saat merakit tanpa Cinematic Camera.</div>
         <label class="row">Kamera ikuti part yang dipasang (Cinematic Camera) <input id="cameraFollow" type="checkbox" checked /></label>
         <div class="field-row">
           <span>Gerakan kamera follow</span>
@@ -554,7 +597,7 @@
             <option value="orbit">Ikuti penuh (sinematik)</option>
           </select>
         </div>
-        <div class="hint">Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing.</div>
+        <div class="hint explain">Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing.</div>
         <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="1.2" /></label>
         <div class="field-row">
           <span>Respons kamera</span>
@@ -590,9 +633,9 @@
         </div>
         <input id="soundUpload" type="file" accept="audio/*" style="display:none" />
         <button id="soundUploadBtn" class="btn-secondary">Unggah suara (mp3/wav)...</button>
-        <div class="hint">Suara yang diunggah cuma tersimpan selama sesi ini (hilang kalau halaman di-refresh), dan tersedia untuk kedua pilihan di atas</div>
+        <div class="hint explain">Suara yang diunggah cuma tersimpan selama sesi ini (hilang kalau halaman di-refresh), dan tersedia untuk kedua pilihan di atas</div>
 
-        <div class="hint" style="margin-top:14px;">Musik latar</div>
+        <div class="subhead">Musik latar</div>
         <div class="field-row">
           <span>Pilih musik</span>
           <select id="musicChoice" style="width:auto;">
@@ -602,7 +645,7 @@
         <label class="row">Volume musik <input id="musicVolume" type="range" min="0" max="1" step="0.05" value="0.5" /></label>
         <input id="musicUpload" type="file" accept="audio/*" style="display:none" />
         <button id="musicUploadBtn" class="btn-secondary">Unggah musik (mp3)...</button>
-        <div class="hint">Musik otomatis diulang mengikuti durasi rakit dan ikut masuk ke hasil rekaman. Unggahan hanya tersimpan selama sesi ini.</div>
+        <div class="hint explain">Musik otomatis diulang mengikuti durasi rakit dan ikut masuk ke hasil rekaman. Unggahan hanya tersimpan selama sesi ini.</div>
           </div>
         </details>
       </div>
@@ -622,7 +665,7 @@
           </select>
         </div>
         <label class="row"><input id="autoAssembleOnRecord" type="checkbox" /> Kaitkan rakit &amp; rekam</label>
-        <div class="hint">Dicentang: menekan "Mulai rakit" langsung merekam, dan menekan "Mulai rekam" saat model sudah jadi akan merakit ulang dari awal. Tidak dicentang: merekam model yang sudah jadi langsung merekam apa adanya &mdash; berguna untuk memutar kamera, mode gerak, atau sapuan reveal. Model yang masih terurai tetap mulai dirakit, apa pun setelannya.</div>
+        <div class="hint explain">Dicentang: menekan "Mulai rakit" langsung merekam, dan menekan "Mulai rekam" saat model sudah jadi akan merakit ulang dari awal. Tidak dicentang: merekam model yang sudah jadi langsung merekam apa adanya &mdash; berguna untuk memutar kamera, mode gerak, atau sapuan reveal. Model yang masih terurai tetap mulai dirakit, apa pun setelannya.</div>
         <button id="recordToggle" class="btn-primary">Mulai rekam</button>
         <div id="recordIndicator"><span class="dot"></span><span id="recordTimer">00:00</span></div>
           </div>
@@ -641,10 +684,10 @@
             <option value="-z">&minus;Z</option>
           </select>
         </div>
-        <div class="hint">Otomatis memakai sisi terpanjang model, tapi ujung mana yang jadi <i>hidung</i> hanya bisa ditebak &mdash; kalau W ternyata mundur atau A/D tertukar, pilih arahnya di sini. Status bar menyebut arah yang sedang dipakai.</div>
+        <div class="hint explain">Otomatis memakai sisi terpanjang model, tapi ujung mana yang jadi <i>hidung</i> hanya bisa ditebak &mdash; kalau W ternyata mundur atau A/D tertukar, pilih arahnya di sini. Status bar menyebut arah yang sedang dipakai.</div>
         <label class="row"><input id="driveFly" type="checkbox" /> Tahan Space untuk terbang</label>
-        <div class="hint">Tanpa ini Space adalah lompat sekali tekan. Dengan ini Space jadi dorongan naik selama ditahan, dan turun begitu dilepas. Roda berhenti digerakkan saat melayang &mdash; tidak ada lantai untuk digigit.</div>
-        <div class="hint">Menjalankan model yang sudah jadi: <b>W/S</b> maju-mundur, <b>A/D</b> belok, <b>Space</b> lompat. Roda dikenali dari nomor part, dan berputar mengikuti jarak tempuh &mdash; bukan laju tetap &mdash; jadi tetap sinkron dengan lantai. Roda depan ikut membelok.</div>
+        <div class="hint explain">Tanpa ini Space adalah lompat sekali tekan. Dengan ini Space jadi dorongan naik selama ditahan, dan turun begitu dilepas. Roda berhenti digerakkan saat melayang &mdash; tidak ada lantai untuk digigit.</div>
+        <div class="hint explain">Menjalankan model yang sudah jadi: <b>W/S</b> maju-mundur, <b>A/D</b> belok, <b>Space</b> lompat. Roda dikenali dari nomor part, dan berputar mengikuti jarak tempuh &mdash; bukan laju tetap &mdash; jadi tetap sinkron dengan lantai. Roda depan ikut membelok.</div>
           </div>
         </details>
         <details class="group">
@@ -664,7 +707,7 @@
         </div>
         <label class="row"><input id="exportTransparent" type="checkbox" /> Latar transparan</label>
         <button id="exportPngBtn" class="btn-secondary">Unduh PNG</button>
-        <div class="hint">Digambar 2x lipat lalu dikecilkan, jadi tepinya bersih tanpa membengkakkan berkas: HD sekitar 80 KB, 4K sekitar 600 KB. Latar transparan untuk ditempel ke desain lain &mdash; ukurannya tidak lebih kecil, malah sedikit lebih besar di HD.</div>
+        <div class="hint explain">Digambar 2x lipat lalu dikecilkan, jadi tepinya bersih tanpa membengkakkan berkas: HD sekitar 80 KB, 4K sekitar 600 KB. Latar transparan untuk ditempel ke desain lain &mdash; ukurannya tidak lebih kecil, malah sedikit lebih besar di HD.</div>
           </div>
         </details>
       </div>
@@ -672,6 +715,32 @@
     </div>
   </div>
 
+  <script>
+    // Tombol "?" : penjelasan tiap pengaturan, disimpan per perangkat.
+    (function () {
+      var btn = document.getElementById('helpToggle');
+      var on = false;
+      try { on = localStorage.getItem('brickShowHelp') === '1'; } catch (e) {}
+      function apply() { document.body.classList.toggle('show-help', on); btn.setAttribute('aria-pressed', on ? 'true' : 'false'); }
+      btn.addEventListener('click', function () { on = !on; try { localStorage.setItem('brickShowHelp', on ? '1' : '0'); } catch (e) {} apply(); });
+      apply();
+      // Baris pilihan hanya tampil saat ada part terpilih; app.js cukup memperbarui teksnya.
+      var count = document.getElementById('selectionCount');
+      var row = document.getElementById('selectionRow');
+      function sync() { row.hidden = parseInt(count.textContent, 10) === 0; }
+      new MutationObserver(sync).observe(count, { childList: true, characterData: true, subtree: true });
+      sync();
+      // Di HP panel mulai terciut: model yang dilihat dulu, pengaturan setelah diketuk.
+      if (window.matchMedia('(max-width: 700px)').matches) {
+        document.getElementById('panel').classList.add('collapsed');
+        document.getElementById('collapseToggle').textContent = '+';
+      }
+    })();
+  </script>
+  <script>
+    // PWA: pasang service worker (butuh https atau localhost).
+    if ('serviceWorker' in navigator) window.addEventListener('load', () => navigator.serviceWorker.register('./sw.js').catch(() => {}));
+  </script>
   <script type="importmap">
     {
       "imports": {

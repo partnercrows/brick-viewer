@@ -6766,13 +6766,35 @@ function triggerConfiguredAssembly() {
 function finalizeRecording(mimeType) {
   const blob = new Blob(recordedChunks, { type: mimeType || 'video/webm' });
   const ext = mimeType && mimeType.startsWith('video/mp4') ? 'mp4' : 'webm';
+  const name = `${currentModelFileName}-${Date.now()}.${ext}`;
   const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `${currentModelFileName}-${Date.now()}.${ext}`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
+  const download = () => {
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
+  // HP: unduhan otomatis tidak sampai ke galeri (iOS malah membuka tab kosong), dan
+  // navigator.share hanya boleh dipanggil dari ketukan - bukan dari onstop ini. Jadi tampilkan
+  // tombol; lembar bagikan OS memberi "Simpan video" dan langsung ke TikTok/Instagram.
+  const file = new File([blob], name, { type: blob.type });
+  const canShare = navigator.canShare && navigator.canShare({ files: [file] })
+    && window.matchMedia('(pointer: coarse)').matches;
+  const bar = document.getElementById('shareBar');
+  if (canShare && bar) {
+    bar.hidden = false;
+    const close = () => { bar.hidden = true; setTimeout(() => URL.revokeObjectURL(url), 1000); };
+    document.getElementById('shareVideoBtn').onclick = () => {
+      navigator.share({ files: [file], title: name }).then(close).catch(() => {});
+    };
+    document.getElementById('shareVideoDownload').onclick = () => { download(); close(); };
+    document.getElementById('shareVideoClose').onclick = close;
+    setStatus(`Rekaman selesai (${ext.toUpperCase()}). Ketuk "Bagikan / Simpan".`, 'ready');
+    return;
+  }
+  download();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   setStatus(`Rekaman selesai (${ext.toUpperCase()}). File terunduh.`, 'ready');
 }
