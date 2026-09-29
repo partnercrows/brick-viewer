@@ -520,6 +520,30 @@ const aiGenerateBtn = document.getElementById('aiGenerateBtn');
 const aiGenerateStatusEl = document.getElementById('aiGenerateStatus');
 const aiExportBtn = document.getElementById('aiExportBtn');
 
+// A native <input type=color> opens its OS picker anchored to wherever that input
+// sits on screen — and every one of these lives in the top-left panel, right over
+// the 3D canvas. That put the picker directly on top of the model the user was
+// trying to preview a color change on. Moving the real input to a fixed corner
+// (bottom-right, out of the way) and showing a lookalike swatch in its place keeps
+// the popup off the model without changing how the control looks or is labeled.
+function deconflictColorPicker(inputEl) {
+  const proxy = document.createElement('span');
+  proxy.className = 'colorSwatchProxy';
+  proxy.style.background = inputEl.value;
+  inputEl.classList.add('colorPickerAnchor');
+  inputEl.parentNode.insertBefore(proxy, inputEl);
+  proxy.addEventListener('click', (e) => {
+    // Without this, the surrounding <label> forwards the same click to inputEl on
+    // its own (native label-activates-control behavior), firing the picker twice.
+    e.preventDefault();
+    inputEl.click();
+  });
+  inputEl.addEventListener('input', () => { proxy.style.background = inputEl.value; });
+  inputEl._colorProxy = proxy;
+}
+[colorThemeCustomEl, backgroundColorPickerEl, gradientColorCenterEl, gradientColorEdgeEl, watermarkColorEl]
+  .forEach(deconflictColorPicker);
+
 const SKY_RADIUS = 12000;
 
 // --- Scene setup ---
@@ -7280,6 +7304,10 @@ function syncGradientPresetActive() {
   gradientPresetRowEl.querySelectorAll('.gradientPresetBtn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.center === center && btn.dataset.edge === edge);
   });
+  // Presets set .value directly (no 'input' event), so the swatch proxies need an
+  // explicit nudge here too, not just from deconflictColorPicker's 'input' listener.
+  if (gradientColorCenterEl._colorProxy) gradientColorCenterEl._colorProxy.style.background = center;
+  if (gradientColorEdgeEl._colorProxy) gradientColorEdgeEl._colorProxy.style.background = edge;
 }
 gradientPresetRowEl.querySelectorAll('.gradientPresetBtn').forEach((btn) => {
   btn.addEventListener('click', () => {

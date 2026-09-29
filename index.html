@@ -92,6 +92,15 @@
     }
     #drop.dragover { border-color: #2f7dd8; color: #2f7dd8; background: rgba(47, 125, 216, 0.08); }
 
+    /* The real <input type=color> is moved to a fixed screen corner so its native OS
+       picker doesn't pop up over the 3D model (see deconflictColorPicker in app.js).
+       This swatch stands in for it visually, in its original spot in the row. */
+    .colorPickerAnchor { position: fixed; right: 10px; bottom: 10px; width: 28px; height: 24px; opacity: 0; pointer-events: none; }
+    .colorSwatchProxy {
+      display: inline-block; width: 28px; height: 20px; vertical-align: middle;
+      border-radius: 4px; border: 1px solid #c7cfd8; cursor: pointer;
+    }
+
     select, input[type=file], input[type=text], input[type=password], textarea {
       width: 100%; padding: 5px 6px; border-radius: 6px; border: 1px solid #c7cfd8;
       background: #fff; color: #1c2430; font-size: 12.5px;
