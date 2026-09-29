@@ -7,8 +7,11 @@
 // hasil yang kacau.
 //
 // Tanpa dependensi: pembaca zip di bawah cuma mengerti apa yang dibutuhkan (direktori pusat,
-// simpan/deflate), dan deflate dikerjakan DecompressionStream milik browser. Berkas .io yang
-// dikunci password dilaporkan dengan pesan jelas, bukan dicoba ditebak.
+// simpan/deflate), dan deflate dikerjakan DecompressionStream milik browser.
+//
+// Studio 2.x menyimpan .io sebagai zip terenkripsi ZipCrypto dengan satu password bawaan yang
+// sama untuk SEMUA berkas (bukan password pembuatnya - Studio sendiri membukanya tanpa
+// bertanya). Password itu dicoba; kalau gagal, pengguna diarahkan ke ekspor LDraw.
 
 const u16 = (v, o) => v.getUint16(o, true);
 const u32 = (v, o) => v.getUint32(o, true);
@@ -35,6 +38,8 @@ function listZip(buf) {
     const nameLen = u16(v, p + 28);
     out.push({
       flags: u16(v, p + 8),
+      modTime: u16(v, p + 12),
+      crc: u32(v, p + 16),
       method: u16(v, p + 10),
       csize: u32(v, p + 20),
       offset: u32(v, p + 42),
@@ -45,14 +50,53 @@ function listZip(buf) {
   return out;
 }
 
-async function readEntry(buf, e) {
-  if (e.flags & 1) {
-    throw new Error('berkas .io ini dikunci password. Buka di BrickLink Studio lalu Export As > LDraw (.mpd).');
+const STUDIO_IO_PASSWORD = 'soho0909';
+
+// --- ZipCrypto (enkripsi zip "tradisional" PKWARE) ---
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
   }
+  return t;
+})();
+const crc32Byte = (crc, b) => (CRC_TABLE[(crc ^ b) & 0xff] ^ (crc >>> 8)) >>> 0;
+
+function zipDecrypt(data, password, checkByte) {
+  let k0 = 0x12345678; let k1 = 0x23456789; let k2 = 0x34567890;
+  const update = (b) => {
+    k0 = crc32Byte(k0, b);
+    k1 = (Math.imul((k1 + (k0 & 0xff)) >>> 0, 134775813) + 1) >>> 0;
+    k2 = crc32Byte(k2, k1 >>> 24);
+  };
+  for (let i = 0; i < password.length; i += 1) update(password.charCodeAt(i));
+  const out = new Uint8Array(data.length);
+  for (let i = 0; i < data.length; i += 1) {
+    const t = (k2 | 2) & 0xffff;
+    const c = data[i] ^ ((Math.imul(t, t ^ 1) >>> 8) & 0xff);
+    update(c);
+    out[i] = c;
+  }
+  // 12 bait pertama adalah header enkripsi; bait terakhirnya harus cocok dengan byte tinggi
+  // CRC (atau jam modifikasi bila bit 3 menyala) - begitulah password yang salah dikenali.
+  if (out[11] !== checkByte) return null;
+  return out.subarray(12);
+}
+
+async function readEntry(buf, e) {
   const v = new DataView(buf);
   if (u32(v, e.offset) !== 0x04034b50) throw new Error('entri zip rusak');
   const start = e.offset + 30 + u16(v, e.offset + 26) + u16(v, e.offset + 28);
-  const raw = new Uint8Array(buf, start, e.csize);
+  let raw = new Uint8Array(buf, start, e.csize);
+  if (e.flags & 1) {
+    const check = e.flags & 8 ? (e.modTime >>> 8) & 0xff : e.crc >>> 24;
+    raw = zipDecrypt(raw, STUDIO_IO_PASSWORD, check);
+    if (!raw) {
+      throw new Error('berkas .io ini dikunci password khusus. Buka di BrickLink Studio lalu Export As > LDraw (.mpd).');
+    }
+  }
   if (e.method === 0) return raw;
   if (e.method === 8) return inflateRaw(raw);
   throw new Error(`metode kompresi zip ${e.method} tidak didukung`);

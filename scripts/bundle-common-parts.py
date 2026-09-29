@@ -86,14 +86,25 @@ def scan_builtin_models_for_part_ids():
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d.lower() not in skip]
             for f in filenames:
-                if not f.lower().endswith(('.mpd', '.ldr')):
+                path = os.path.join(dirpath, f)
+                if f.lower().endswith('.io'):
+                    # Proyek BrickLink Studio: zip (sering terenkripsi dengan password bawaan
+                    # Studio) berisi model.ldr - dipindai juga, supaya .io di samples/ bisa
+                    # dibuka tanpa part yang hilang.
+                    text = read_studio_io(path)
+                    if text is None:
+                        continue
+                    lines = text.splitlines()
+                elif f.lower().endswith(('.mpd', '.ldr')):
+                    with open(path, 'r', encoding='utf-8', errors='ignore') as fh:
+                        lines = fh.read().splitlines()
+                else:
                     continue
                 scanned += 1
-                with open(os.path.join(dirpath, f), 'r', encoding='utf-8', errors='ignore') as fh:
-                    for line in fh:
-                        m = PART_LINE_RE.match(line.strip())
-                        if m:
-                            ids.add(normalize_ref(m.group(1).lower()))
+                for line in lines:
+                    m = PART_LINE_RE.match(line.strip())
+                    if m:
+                        ids.add(normalize_ref(m.group(1).lower()))
     log(f'Scanned {scanned} models under models/ and samples/, found {len(ids)} distinct referenced part IDs.')
     return ids
 
@@ -106,6 +117,21 @@ def read_extra_parts():
         return set()
     with open(path, 'r', encoding='utf-8') as fh:
         return {ln.strip().lower() for ln in fh if ln.strip() and not ln.lstrip().startswith('#')}
+
+
+STUDIO_IO_PASSWORD = b'soho0909'
+
+
+def read_studio_io(path):
+    try:
+        with zipfile.ZipFile(path) as zf:
+            name = next((n for n in zf.namelist() if n.lower().endswith('model.ldr')), None)
+            if not name:
+                return None
+            return zf.read(name, pwd=STUDIO_IO_PASSWORD).decode('utf-8-sig', errors='ignore')
+    except Exception as exc:  # berkas rusak / password lain: dilewati, bukan menggagalkan bundel
+        log(f'  lewati {os.path.basename(path)}: {exc}')
+        return None
 
 
 def download_zip_if_needed():

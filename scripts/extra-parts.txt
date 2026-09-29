@@ -53,3 +53,4 @@
 # --- Studio .io sample: Motorcycle with sidecar red ---
 61408.dat
 85983.dat
+18978a.dat

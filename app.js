@@ -3,6 +3,11 @@ import { readModelText } from './io.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { parseColorIntent, describeColorDirective } from './ai-color-intent.js';
 import { selectFewShotExample } from './ai-fewshot.js';
 import { computeAABB, detectOverlaps, detectFloating, findRestingSurfaceY, xzOverlapFraction } from './ai-geometry.js';
@@ -13,7 +18,8 @@ import {
 } from './connectors.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
-const STUDIO_COLOR = 0xc1d4d7;
+// Abu-abu netral, seperti meja foto produk: latar berwarna ikut mewarnai kesan plastiknya.
+const STUDIO_COLOR = 0xb8babd;
 let sequentialOverlap = 0.15; // mutable — build-style presets tune this
 
 // Locally bundled part geometry (see scripts/bundle-common-parts.py) — every part our
@@ -390,7 +396,10 @@ const BUILD_STYLE_PRESETS = {
   // it also means gravity order actually makes physical sense (nothing lands on top
   // of empty air). A wide static-ish shot reads the overall shower better than a
   // tight per-part dolly, so cameraFollow stays off.
-  rain: { pieceSpeed: 0.5, overlap: 0.1, cameraFollow: false, scatterLayout: 'rain', orderBy: 'height', easing: 'gravity' },
+  // hideUntilTurn: keping yang belum gilirannya TIDAK terlihat. Sebelumnya semuanya menggantung
+  // di atas model sejak awal - awan keping di langit yang terpotong tepi bingkai - padahal hujan
+  // mestinya muncul lalu jatuh. Jarak jatuhnya juga dipendekkan (lihat computeRainLayout).
+  rain: { pieceSpeed: 0.38, overlap: 0.1, cameraFollow: false, scatterLayout: 'rain', orderBy: 'height', easing: 'gravity', hideUntilTurn: true },
   // No flight at all: each part is simply absent until its turn, then present at its finished
   // pose with a click. Every defect this project has spent its time on — pieces passing
   // through the build, arriving from an impossible side, tumbling as they land — is a property
@@ -461,6 +470,7 @@ const showEdgesEl = document.getElementById('showEdges');
 const lockGroundOrbitEl = document.getElementById('lockGroundOrbit');
 const materialRoughnessEl = document.getElementById('materialRoughness');
 const exposureEl = document.getElementById('exposure');
+const premiumRenderEl = document.getElementById('premiumRender');
 const backgroundColorPickerEl = document.getElementById('backgroundColorPicker');
 const backgroundPatternEl = document.getElementById('backgroundPattern');
 const gradientColorsRowEl = document.getElementById('gradientColorsRow');
@@ -750,8 +760,9 @@ dirLight.castShadow = true;
 dirLight.shadow.mapSize.set(2048, 2048);
 dirLight.shadow.bias = -0.00008;
 dirLight.shadow.normalBias = 0.02;
-dirLight.shadow.radius = 4;
-dirLight.shadow.blurSamples = 8;
+// Lebih lebar dari sebelumnya (4/8): bayangan studio produk berbayang lembut, bukan tepi tajam.
+dirLight.shadow.radius = 9;
+dirLight.shadow.blurSamples = 16;
 scene.add(dirLight);
 
 // Two more lights, neither casting shadows — so they cost essentially nothing per frame,
@@ -1987,7 +1998,8 @@ function computeRainLayout(parts, center, clearRadius) {
   const worldPos = new THREE.Vector3();
   return parts.map((part) => {
     getRestWorldPosition(part, worldPos);
-    const dropHeight = modelMaxDim * (1.2 + scatterRandom() * 0.6);
+    // Cukup tinggi untuk terbaca sebagai jatuh, cukup pendek untuk tetap di dalam bingkai.
+    const dropHeight = modelMaxDim * (0.45 + scatterRandom() * 0.25);
     const pos = new THREE.Vector3(worldPos.x, worldPos.y + dropHeight, worldPos.z);
     return { pos, quat: new THREE.Quaternion() };
   });
@@ -4902,7 +4914,9 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // spot (see the arc hump added in stepSimulation), clearing it in world "up",
   // whatever local axis that maps to under this model's own root rotation.
   const useArc = layoutKey !== 'rain' && layoutKey !== 'instant';
+  const hideUntilTurnLayout = !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).hideUntilTurn;
   const instantSnap = layoutKey === 'instant';
+  const hideUntilTurn = !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).hideUntilTurn;
   // Rain is a straight vertical drop, and the whole point of it (see EASING_FNS) is that a
   // falling object does NOT decelerate into place. Zero routes it back through the build
   // style's own easing, byte-identical to before.
@@ -4947,7 +4961,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     if (lowestPointY < minAllowedY) {
       scatteredWorldPos.y += minAllowedY - lowestPointY;
     }
-    combinedBox.expandByPoint(scatteredWorldPos);
+    if (!hideUntilTurnLayout) combinedBox.expandByPoint(scatteredWorldPos);
 
     const invParent = new THREE.Matrix4().copy(part.parent.matrixWorld).invert();
     const scatteredLocalPos = scatteredWorldPos.clone().applyMatrix4(invParent);
@@ -5242,7 +5256,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
     // exact-geometry search fell back on (see exactVerifyCandidate) — both are reset for
     // every style: switching away from instant snap, or re-preparing after a fix that
     // resolves a fallback, must not leave a part hidden or mid-pop.
-    e.part.visible = !(instantSnap || e.instantFallback);
+    e.part.visible = !(instantSnap || hideUntilTurn || e.instantFallback);
     e.part.scale.copy(e.restScale);
   });
 
@@ -5366,7 +5380,8 @@ function pauseAssembly() {
 function stopAssembly() {
   if (!explodeParts.length) return;
   explodeState.elapsed = 0;
-  const hideForInstant = !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).instantSnap;
+  const preset = BUILD_STYLE_PRESETS[buildStyleEl.value] || {};
+  const hideForInstant = !!(preset.instantSnap || preset.hideUntilTurn);
   explodeParts.forEach((e) => {
     e.part.position.copy(e.fromPos);
     e.part.quaternion.copy(e.fromQuat);
@@ -5823,7 +5838,49 @@ function applyColorTheme(root, themeKey) {
 }
 
 // --- Loading ---
+// Part yang tidak dikenal pustaka mana pun yang bisa dijangkau browser (salinan lokal atau
+// katalog cermin CDN) diganti ke part DASAR-nya bila ada: tile cetak khusus Studio seperti
+// 4150pb021 menjadi 4150 polos. Tanpa ini LDrawLoader gagal di satu keping dan seluruh model
+// batal dimuat. Varian cetak dikenali dari penamaan LDraw (dasar + p.../c..).
+// Hanya mengganti bila dasarnya DIKENAL; yang lain dibiarkan untuk dicoba diunduh seperti biasa.
+function partIsKnown(id) {
+  if (resolveLocalLdrawPath(`parts/${id}`)) return true;
+  return PARTS_CATALOG.some((p) => p.id.toLowerCase() === id);
+}
+function substituteUnknownParts(text) {
+  if (!PARTS_CATALOG.length) return { text, replaced: [] };
+  const subfiles = new Set();
+  text.split(/\r?\n/).forEach((l) => {
+    const m = /^0\s+FILE\s+(.+?)\s*$/i.exec(l);
+    if (m) subfiles.add(m[1].toLowerCase());
+  });
+  const verdict = new Map();
+  const replaced = [];
+  const out = text.replace(/^(\s*1(?:\s+\S+){13}\s+)(.+?)(\s*)$/gm, (line, head, name, tail) => {
+    const id = name.trim().toLowerCase().replace(/\\/g, '/');
+    if (subfiles.has(id) || id.includes('/')) return line;
+    if (!verdict.has(id)) {
+      let sub = null;
+      if (!partIsKnown(id)) {
+        const m = /^(\d+[a-z]?)(?:p[a-z0-9]+|c\d+[a-z0-9]*)\.dat$/.exec(id);
+        const candidates = m ? [`${m[1]}.dat`, `${m[1].replace(/[a-z]$/, '')}.dat`] : [];
+        sub = candidates.find(partIsKnown) || null;
+        if (sub) replaced.push(`${id} → ${sub}`);
+      }
+      verdict.set(id, sub);
+    }
+    const sub = verdict.get(id);
+    return sub ? `${head}${sub}${tail}` : line;
+  });
+  return { text: out, replaced };
+}
+
 function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
+  const substituted = substituteUnknownParts(text);
+  text = substituted.text;
+  if (substituted.replaced.length) {
+    console.warn('Part tidak tersedia, diganti part dasarnya:', substituted.replaced);
+  }
   setStatus('Memuat model...', 'loading');
   showLoading(`Memuat ${fileLabel || 'model'}`);
 
@@ -5945,6 +6002,7 @@ function commitPendingImport() {
 
   setEdgesVisible(group, showEdgesEl.checked);
   upgradeMaterialsToClearcoat(group);
+  applyPremiumTransparency(group);
   applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
   if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
   frameModel(group);
@@ -9582,6 +9640,11 @@ function stepSimulation(dt, isRecordingStep) {
         return;
       }
 
+      // Hujan: tidak terlihat sampai gilirannya (lihat BUILD_STYLE_PRESETS.rain).
+      if (activeBuildPreset && activeBuildPreset.hideUntilTurn) {
+        if (t <= 0) { e.part.visible = false; return; }
+        e.part.visible = true;
+      }
       const eased = flightProgressOf(e, t, easeFn);
       // Cubic Bezier through the part's own precomputed control points: lifted out of the
       // pile by the first, brought in along its actual connection axis by the second (see
@@ -9881,7 +9944,7 @@ function renderToCanvas(width, height, { transparent }) {
     // the renderer setup), so without this the export bakes in whatever shadows were last
     // drawn — at a different resolution and, if anything moved since, in the wrong places.
     renderer.shadowMap.needsUpdate = true;
-    renderer.render(scene, camera);
+    renderScene();
 
     const out = document.createElement('canvas');
     out.width = width;
@@ -10367,10 +10430,95 @@ window.addEventListener('keyup', (e) => driveKeyHandler(e, false));
 // nightmare to stop.
 window.addEventListener('blur', () => driveKeys.clear());
 
+
+// --- Render premium: ambient occlusion (GTAO) ---
+//
+// Yang paling membedakan render produk (BrickLink Studio, Blender) dari tampilan viewport
+// adalah AO: sela di antara brick, lubang di bawah stud, dan titik roda menyentuh lantai
+// menggelap, sehingga tiap keping terbaca sebagai benda terpisah dan bentuknya berdimensi.
+// Lantai studio ikut menerimanya, jadi AO juga menjadi bayangan kontak di bawah roda dan
+// bodi - yang tidak bisa diberikan bayangan cahaya kunci, karena itu lembut dan jatuh jauh.
+//
+// Lewat EffectComposer; ukuran target mengikuti drawing buffer renderer tiap frame, jadi semua
+// jalur yang mengubah ukuran (preset rasio, rekaman, ekspor PNG, resize) tidak perlu diubah.
+// Ekspor PNG berlatar transparan melewatinya: OutputPass menulis alfa penuh.
+let composer = null;
+let gtaoPass = null;
+const composerSize = new THREE.Vector2();
+const drawingBufferSize = new THREE.Vector2();
+let gtaoScale = 0;
+function ensureComposer() {
+  if (composer) return;
+  composer = new EffectComposer(renderer);
+  composer.setPixelRatio(1);
+  composer.addPass(new RenderPass(scene, camera));
+  renderer.getDrawingBufferSize(drawingBufferSize);
+  gtaoPass = new GTAOPass(scene, camera, drawingBufferSize.x, drawingBufferSize.y);
+  gtaoPass.output = GTAOPass.OUTPUT.Default;
+  gtaoPass.blendIntensity = 1.0;
+  // ?ao=1 di URL menampilkan buffer AO saja - untuk menala jari-jari dan kekuatannya.
+  if (new URLSearchParams(location.search).get('ao') === '1') gtaoPass.output = GTAOPass.OUTPUT.Denoise;
+  composer.addPass(gtaoPass);
+  // Keping transparan (kaca, lampu) di-blend ke target dengan alfa < 1. Warna hasilnya sudah
+  // benar, tetapi alfa itu ikut ke kanvas (alpha:true) dan dikomposit dengan halaman - kaca
+  // tampil putih pekat. Latar studio selalu menutup seluruh bingkai, jadi alfa dipaksa 1.
+  composer.addPass(new ShaderPass({
+    uniforms: { tDiffuse: { value: null } },
+    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0); }',
+  }));
+  composer.addPass(new OutputPass());
+}
+// Di composer, keping transparan di-blend dalam ruang LINEAR lalu baru di-tonemap; digambar
+// langsung, blending terjadi setelah konversi sRGB. Opasitas yang sama (LDraw: 50% untuk
+// Trans-Clear) jadi terlihat jauh lebih pekat - kaca dan lampu tampil putih susu. Opasitas
+// diturunkan selama render premium aktif supaya plastik bening tetap bening; nilai aslinya
+// disimpan per material dan dikembalikan saat premium dimatikan.
+const PREMIUM_OPACITY_FACTOR = 0.45;
+function applyPremiumTransparency(root) {
+  if (!root) return;
+  const on = !!(premiumRenderEl && premiumRenderEl.checked);
+  const fix = (m) => {
+    if (!m || !m.transparent) return;
+    if (m.userData.baseOpacity === undefined) m.userData.baseOpacity = m.opacity;
+    m.opacity = on ? m.userData.baseOpacity * PREMIUM_OPACITY_FACTOR : m.userData.baseOpacity;
+  };
+  root.traverse((node) => {
+    if (!node.isMesh) return;
+    [node.material, node.userData.originalMaterial, node.userData.baseMaterial].forEach((m) => {
+      (Array.isArray(m) ? m : [m]).forEach(fix);
+    });
+  });
+}
+if (premiumRenderEl) premiumRenderEl.addEventListener('change', () => applyPremiumTransparency(model));
+
+function renderScene() {
+  // Latar disembunyikan hanya oleh ekspor PNG transparan; clear alpha tidak bisa dipakai
+  // sebagai tanda karena renderer dibuat dengan alpha:true (nilainya 0 sepanjang waktu).
+  if (!premiumRenderEl || !premiumRenderEl.checked || !skySphere.visible) {
+    renderer.render(scene, camera);
+    return;
+  }
+  ensureComposer();
+  renderer.getDrawingBufferSize(drawingBufferSize);
+  if (!drawingBufferSize.equals(composerSize)) {
+    composerSize.copy(drawingBufferSize);
+    composer.setSize(composerSize.x, composerSize.y);
+  }
+  // Jari-jari AO relatif terhadap ukuran model: tetap "selebar sela brick" untuk motor 48
+  // keping maupun set 3000 keping.
+  if (gtaoScale !== modelMaxDim) {
+    gtaoScale = modelMaxDim;
+    gtaoPass.updateGtaoMaterial({ radius: Math.max(modelMaxDim * 0.12, 4), distanceExponent: 1.0, thickness: Math.max(modelMaxDim * 0.05, 2), scale: 2.2, samples: 16 });
+    gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 6, rings: 2, samples: 16 });
+  }
+  composer.render();
+}
+
 function renderFrame() {
   applySmoothedZoom();
   controls.update();
-  renderer.render(scene, camera);
+  renderScene();
 }
 
 function animate() {
