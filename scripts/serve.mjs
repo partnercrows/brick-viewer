@@ -11,6 +11,7 @@ import http from 'node:http';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildInventoryCsv } from './inventory-lib.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const PORT = Number(process.argv[2] || process.env.PORT || 8080);
@@ -26,6 +27,19 @@ const MIME = {
 };
 
 http.createServer(async (req, res) => {
+  // Panel "Tiru dari Petunjuk": /api/inventory?set=40953 -> CSV inventaris Rebrickable.
+  if (req.url.startsWith('/api/inventory')) {
+    try {
+      const set = new URL(req.url, 'http://x').searchParams.get('set');
+      const { setNum, csv } = await buildInventoryCsv(set);
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'X-Set-Num': setNum, 'X-Inventory': '1' });
+      res.end(csv);
+    } catch (e) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'X-Inventory': '1' });
+      res.end(e.message);
+    }
+    return;
+  }
   const rel = decodeURIComponent(req.url.split('?')[0]).replace(/^\/+/, '') || 'index.html';
   const file = path.join(ROOT, rel);
   // Serving the repo to localhost, so a path that escapes it is a mistake rather than an

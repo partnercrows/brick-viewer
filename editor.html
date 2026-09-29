@@ -161,7 +161,44 @@
     #paletteGrid button.current { outline: 2px solid var(--ink); outline-offset: 1px; }
     #paletteEmpty { color: var(--ink-dim); padding: 8px 2px; }
 
+    /* Simpan Sebagai. Sebelumnya window.prompt() bawaan browser — kotak abu-abu polos
+       yang tidak bisa ditata, terasa lepas dari sisa aplikasi ini. Kerangka kartu yang
+       sama dengan palet/bantuan/pemilih piece supaya konsisten. */
+    #saveAsDialog { position: absolute; inset: 0; z-index: 24;
+      display: grid; place-items: center; padding: 24px; background: rgba(20, 24, 30, 0.42); }
+    #saveAsDialog .card {
+      background: #fff; border: 1px solid var(--bar-border); border-radius: 14px;
+      padding: 16px 18px; box-shadow: 0 16px 40px rgba(0, 0, 0, 0.22);
+      width: min(420px, 92vw); display: flex; flex-direction: column; gap: 12px;
+    }
+    #saveAsInput { font: inherit; padding: 8px 10px; border: 1px solid var(--bar-border); border-radius: 8px; }
+    .saveAsActions { display: flex; gap: 8px; justify-content: flex-end; }
+    .btnSecondary {
+      appearance: none; border: 1px solid var(--bar-border); background: #fff; color: var(--ink);
+      font: inherit; font-weight: 600; padding: 9px 16px; border-radius: 8px; cursor: pointer;
+    }
+    .btnSecondary:hover { background: rgba(0, 0, 0, 0.05); }
 
+
+
+    /* --- Panel "Tiru dari Petunjuk": halaman PDF + checklist inventaris --- */
+    #tracerPanel {
+      position: fixed; left: 12px; bottom: 44px; z-index: 30; width: 380px; max-width: 46vw;
+      max-height: calc(100vh - 120px); display: flex; flex-direction: column; gap: 8px;
+      padding: 10px; background: var(--bar); border: 1px solid var(--bar-border);
+      border-radius: 12px; box-shadow: 0 8px 30px rgba(20, 30, 40, 0.25);
+    }
+    #tracerPanel[hidden] { display: none; }
+    #tracerPanel .tracerBtns { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+    #tracerPanel .tracerPage { flex: 0 0 auto; overflow: auto; max-height: 40vh; background: #fff; border-radius: 8px; border: 1px solid var(--bar-border); }
+    #tracerCanvas { display: block; width: 100%; }
+    #tracerList { flex: 1; min-height: 80px; overflow: auto; display: flex; flex-direction: column; gap: 3px; }
+    .tracerRow { display: grid; grid-template-columns: 52px 1fr auto; gap: 8px; align-items: center; text-align: left; padding: 5px 8px; border: 1px solid var(--bar-border); border-radius: 7px; background: #fff; font: inherit; font-size: 12px; cursor: pointer; }
+    .tracerRow:hover { border-color: var(--accent); }
+    .tracerRow.done { opacity: 0.45; }
+    .tracerRow.bad { background: #f3d9d9; }
+    .tracerCount { font-variant-numeric: tabular-nums; color: var(--ink-dim); }
+    .tracerName, .tracerColour { font-family: ui-monospace, Consolas, monospace; }
 
     /* --- Area kerja: viewport + panel kanan ---
        Panel MENYUSUTKAN viewport, tidak menutupinya - itu bedanya dengan dialog, dan itu
@@ -370,6 +407,7 @@
         <div class="menuList">
           <button class="menuItem" type="button" id="miColour">Ganti Warna</button>
           <button class="menuItem" type="button" id="miAddPart">Tambah Piece<kbd>Ctrl+Shift+A</kbd></button>
+          <button class="menuItem" type="button" id="miTracer">Tiru dari Petunjuk…</button>
           <button class="menuItem" type="button" id="miSwapPart">Ganti Piece</button>
           <button class="menuItem" type="button" id="miMoveGizmo">Geser<kbd>M</kbd></button>
           <button class="menuItem" type="button" id="miRotateY">Putar 90° (tegak)<kbd>R</kbd></button>
@@ -393,6 +431,7 @@
           <button class="menuItem" type="button" id="miHelp">Bantuan &amp; Pintasan<kbd>F1</kbd></button>
           <div class="menuSep"></div>
           <button class="menuItem" type="button" id="miGrid">Sembunyikan Petak<kbd>G</kbd></button>
+          <button class="menuItem" type="button" id="miToggleEdges">Sembunyikan Garis Tepi<kbd>E</kbd></button>
         </div>
       </div>
 
@@ -433,6 +472,20 @@
           </div>
           <input id="paletteSearch" type="text" placeholder="Cari nama atau kode warna..." autocomplete="off" />
           <div id="paletteGrid"></div>
+        </div>
+      </div>
+
+      <div id="saveAsDialog" style="display:none;">
+        <div class="card">
+          <div class="paletteHead">
+            <h2>Simpan Sebagai</h2>
+            <button class="close" type="button" id="saveAsClose" title="Batal (Esc)">×</button>
+          </div>
+          <input id="saveAsInput" type="text" autocomplete="off" />
+          <div class="saveAsActions">
+            <button type="button" id="saveAsCancel" class="btnSecondary">Batal</button>
+            <button type="button" id="saveAsConfirm" class="btnPrimary">Simpan</button>
+          </div>
         </div>
       </div>
 
@@ -592,6 +645,30 @@
   <!-- Terpisah dari #fileInput: "Buka" membuat tab baru, "Tambahkan" menggabung ke lembar
        kerja aktif — dua alur berbeda yang tidak boleh saling memakai handler yang sama. -->
   <input id="addModelInput" type="file" accept=".ldr,.mpd,.dat,.l3b" style="display:none" />
+
+  <div id="tracerPanel" hidden>
+    <div class="dockHead">
+      <h2>Tiru dari Petunjuk</h2>
+      <button class="close" type="button" id="tracerClose" title="Tutup panel">×</button>
+    </div>
+    <div class="tracerBtns">
+      <button class="btnSecondary" type="button" id="tracerPdfBtn">Buka PDF…</button>
+      <button class="btnSecondary" type="button" id="tracerPrev" title="Halaman sebelumnya">◀</button>
+      <span id="tracerPageInfo">–</span>
+      <button class="btnSecondary" type="button" id="tracerNext" title="Halaman berikutnya">▶</button>
+    </div>
+    <div class="tracerPage"><canvas id="tracerCanvas" width="10" height="10"></canvas></div>
+    <div class="tracerBtns">
+      <input id="tracerSetNum" type="text" placeholder="No. set, mis. 40953" style="width:140px;" autocomplete="off" />
+      <button class="btnSecondary" type="button" id="tracerFetchBtn" title="Ambil daftar part dari Rebrickable lewat server lokal">Ambil</button>
+      <button class="btnSecondary" type="button" id="tracerCsvBtn" title="Atau pilih file CSV dari komputer">Buka CSV…</button>
+      <label><input id="tracerHideDone" type="checkbox" /> sembunyikan yang selesai</label>
+    </div>
+    <div id="dockNote"><span id="tracerNote"></span></div>
+    <div id="tracerList"></div>
+    <input id="tracerPdfInput" type="file" accept="application/pdf,.pdf" style="display:none" />
+    <input id="tracerCsvInput" type="file" accept=".csv,text/csv" style="display:none" />
+  </div>
 
   <script type="importmap">
     {

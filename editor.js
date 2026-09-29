@@ -22,6 +22,7 @@ import {
   mergeDocumentAsGroup, ungroupRef, groupRefs, rotateRefsAbout,
 } from './mpd.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { initTracer } from './tracer.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 const STUDIO_COLOR = 0xc1d4d7;
@@ -38,8 +39,15 @@ const fileInputEl = document.getElementById('fileInput');
 const selInfoEl = document.getElementById('selInfo');
 const zoomReadoutEl = document.getElementById('zoomReadout');
 const gridMenuItemEl = document.getElementById('miGrid');
+const edgesMenuItemEl = document.getElementById('miToggleEdges');
 const fileChooserEl = document.getElementById('fileChooser');
 const fileChoicesEl = document.getElementById('fileChoices');
+
+// Edge lines (LDraw's optional/edge-line data) come baked into every loaded part as
+// separate LineSegments nodes, always visible until now — the viewer has a toggle for
+// this (showEdges), the editor didn't. Applied in prepareLeaf/buildInlineGeometry at
+// build time and re-applied on workspace switch (see activateWorkspace).
+let edgesVisible = true;
 
 // --- Scene ---
 const scene = new THREE.Scene();
@@ -65,6 +73,34 @@ const shadowCatcher = new THREE.Mesh(
 );
 shadowCatcher.receiveShadow = true;
 ground.add(shadowCatcher);
+
+// Mirrors the viewer's studio background color (index.html/app.js persists it to this
+// same localStorage key on every change) so the editor's floor doesn't sit at a fixed
+// default while the viewer shows something else. Only a flat color can be mirrored —
+// textured floor patterns (grass/wood/lego/sand/checker) have no single hex to copy, so
+// those leave the editor at the default studio color instead of trying to fake a texture.
+const VIEWER_SETTINGS_KEY = 'brickViewerSettings_v1';
+function syncStudioColorFromViewer() {
+  let data;
+  try {
+    data = JSON.parse(localStorage.getItem(VIEWER_SETTINGS_KEY) || 'null');
+  } catch {
+    data = null;
+  }
+  if (!data) return;
+  let hex = null;
+  if (data.backgroundPattern === 'none' && data.backgroundColorPicker) hex = data.backgroundColorPicker;
+  else if (data.backgroundPattern === 'gradient' && data.gradientColorCenter) hex = data.gradientColorCenter;
+  if (!hex) return;
+  skyMat.color.set(hex);
+  groundMat.color.set(hex);
+}
+syncStudioColorFromViewer();
+// Fires only in OTHER tabs/windows on the same origin — lets an editor tab left open
+// beside the viewer pick up a background change live instead of only on next load.
+window.addEventListener('storage', (e) => {
+  if (e.key === VIEWER_SETTINGS_KEY) syncStudioColorFromViewer();
+});
 
 // Petak dibiarkan di y=0, TIDAK digeser ke dasar model: y=0 adalah bidang alas LDraw
 // yang sesungguhnya (setelah flip Y di bawah), jadi petak di situ menunjukkan kisi yang
@@ -742,7 +778,10 @@ function instantiateTree(ref, inherited, pathPrefix, depth, stack, stats) {
 // Bayangan diatur sekali di daun. Melakukannya lewat traverse di setiap tingkat berarti
 // mesh yang sama disentuh ulang sedalam sarangnya.
 function prepareLeaf(node) {
-  node.traverse((n) => { if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; } });
+  node.traverse((n) => {
+    if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; }
+    else if (n.isLineSegments) n.visible = edgesVisible;
+  });
   return node;
 }
 
@@ -764,7 +803,10 @@ async function buildInlineGeometry(file, inherited = 16) {
     const timer = setTimeout(() => resolve(null), 30000);
     loader.parse(text, (group) => {
       clearTimeout(timer);
-      group.traverse((n) => { if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; } });
+      group.traverse((n) => {
+        if (n.isMesh) { n.castShadow = true; n.receiveShadow = false; }
+        else if (n.isLineSegments) n.visible = edgesVisible;
+      });
       resolve(group);
     }, undefined, () => { clearTimeout(timer); resolve(null); });
   });
@@ -1321,6 +1363,11 @@ function activateWorkspace(ws) {
   fitLightsTo(modelSpan);
   rebuildGrid(modelSpan);
   if (gridHelper) gridHelper.visible = ws.gridVisible !== false;
+  // Edge-line visibility is a global display preference (menu Tampilan), not per-workspace —
+  // a cached tab's model was built while the toggle held whatever value it had back then, so
+  // it needs re-applying here or switching tabs could silently bring back edges the user
+  // just turned off.
+  if (model) model.traverse((n) => { if (n.isLineSegments) n.visible = edgesVisible; });
 
   // Kamera dipulihkan apa adanya, bukan dibingkai ulang: berpindah tab lalu kembali harus
   // memberi sudut dan zoom yang sama persis seperti saat ditinggalkan.
@@ -1389,21 +1436,36 @@ function closeWorkspace(ws) {
     // eslint-disable-next-line no-alert
     if (!window.confirm(`"${ws.label}" punya perubahan yang belum disimpan. Tutup saja?`)) return;
   }
-  const idx = workspaces.indexOf(ws);
-  if (idx < 0) return;
-  workspaces.splice(idx, 1);
-  if (ws.model) {
-    scene.remove(ws.model);
-    disposeTree(ws.model, { keepShared: true });
-  }
-  if (activeWs === ws) {
-    activeWs = null; // sudah dilepas dari scene; jangan dicoba disimpan lagi
-    const next = workspaces[Math.min(idx, workspaces.length - 1)];
-    if (next) switchToWorkspace(next);
-    else newWorkspace();
-  } else {
-    renderTabs();
-  }
+  // Diantre lewat mutationQueue, bukan dijalankan langsung: menutup tab ini SAAT
+  // loadTextNow/buildScene miliknya sendiri masih berjalan (mis. set resmi besar yang
+  // masih mengambil part lewat jaringan) dulu meninggalkan THREE.Group setengah-jadi
+  // yang tidak pernah terbuang. Sebabnya ws.model hanyalah SNAPSHOT yang ditulis
+  // captureActive() — dan saat itu belum sempat berjalan — sedangkan Group yang sudah
+  // ditambahkan buildScene() ke scene sejak awal (sebelum kontennya lengkap) terus
+  // menerima keping baru dari proses yang masih jalan, dan muncul lagi setelah pindah
+  // tab sebagai keping "cache" dari lembar kerja yang seharusnya sudah tertutup.
+  // Mengantre di sini menjamin closeWorkspace baru bekerja setelah pemuatan itu (kalau
+  // ada) benar-benar tuntas dan ws.model sudah mencerminkan keadaan sebenarnya.
+  enqueue(async () => {
+    const idx = workspaces.indexOf(ws);
+    if (idx < 0) return;
+    workspaces.splice(idx, 1);
+    if (ws.model) {
+      scene.remove(ws.model);
+      disposeTree(ws.model, { keepShared: true });
+    }
+    if (activeWs === ws) {
+      activeWs = null; // sudah dilepas dari scene; jangan dicoba disimpan lagi
+      const next = workspaces[Math.min(idx, workspaces.length - 1)];
+      // Panggil activateWorkspace() langsung, bukan switchToWorkspace(): kita SUDAH ada
+      // di dalam tugas yang diantre, jadi mengantre ulang di sini hanya akan menundanya
+      // ke giliran berikutnya, padahal ia harus berlaku sekarang.
+      if (next) activateWorkspace(next);
+      else newWorkspace();
+    } else {
+      renderTabs();
+    }
+  });
 }
 
 function wsIsDirty(ws) {
@@ -1648,12 +1710,43 @@ function suggestedFileName() {
   return `${base}.${ext}`;
 }
 
-function saveActive({ askName = false } = {}) {
+// Dialog "Simpan Sebagai" bergaya kartu yang sama dengan palet warna/bantuan, bukan
+// window.prompt() bawaan browser yang tidak bisa ditata dan terasa lepas dari aplikasi.
+const saveAsDialogEl = document.getElementById('saveAsDialog');
+const saveAsInputEl = document.getElementById('saveAsInput');
+let saveAsResolve = null;
+
+function saveAsOpen() { return saveAsDialogEl.style.display !== 'none'; }
+
+function askSaveAsName(defaultName) {
+  saveAsInputEl.value = defaultName;
+  saveAsDialogEl.style.display = 'grid';
+  saveAsInputEl.focus();
+  const dot = defaultName.lastIndexOf('.');
+  saveAsInputEl.setSelectionRange(0, dot > 0 ? dot : defaultName.length);
+  return new Promise((resolve) => { saveAsResolve = resolve; });
+}
+
+function closeSaveAsDialog(answer) {
+  saveAsDialogEl.style.display = 'none';
+  const resolve = saveAsResolve;
+  saveAsResolve = null;
+  resolve?.(answer);
+}
+
+document.getElementById('saveAsConfirm').addEventListener('click', () => closeSaveAsDialog(saveAsInputEl.value.trim() || null));
+document.getElementById('saveAsCancel').addEventListener('click', () => closeSaveAsDialog(null));
+document.getElementById('saveAsClose').addEventListener('click', () => closeSaveAsDialog(null));
+saveAsDialogEl.addEventListener('click', (e) => { if (e.target === saveAsDialogEl) closeSaveAsDialog(null); });
+saveAsInputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); closeSaveAsDialog(saveAsInputEl.value.trim() || null); }
+});
+
+async function saveActive({ askName = false } = {}) {
   if (!doc) return;
   let filename = suggestedFileName();
   if (askName) {
-    // eslint-disable-next-line no-alert
-    const answer = window.prompt('Simpan sebagai:', filename);
+    const answer = await askSaveAsName(filename);
     if (!answer) return;
     filename = answer;
   }
@@ -2121,11 +2214,11 @@ function freeSpotNear(file, start) {
   return start;
 }
 
-function addPartToDocument(fileName) {
+function addPartToDocument(fileName, colourOverride) {
   if (!doc) return Promise.resolve();
   const file = findFile(doc, editFileName) || doc.files[0];
   if (!file) return Promise.resolve();
-  const colour = dominantColour();
+  const colour = Number.isFinite(colourOverride) ? colourOverride : dominantColour();
   const pos = freeSpotNear(file, viewCentreLdraw());
   let created = null;
   return commit(`Tambah ${fileName}`, () => {
@@ -2613,6 +2706,31 @@ helpPanelEl.addEventListener('click', (e) => { if (e.target === helpPanelEl) clo
 document.getElementById('miBoxSelect').addEventListener('click', () => setBoxSelectMode(!boxSelectOn));
 document.getElementById('miSwapPart').addEventListener('click', () => openPartPicker('swap'));
 document.getElementById('miAddPart').addEventListener('click', () => setDockOpen(!dockOpen()));
+
+// --- Tiru dari Petunjuk (tracer.js) ---
+const tracer = initTracer({
+  addPart: (file, colour) => addPartToDocument(file, colour),
+  placedCounts() {
+    const counts = new Map();
+    const file = doc ? (findFile(doc, editFileName) || doc.files[0]) : null;
+    (file ? refsOf(file) : []).forEach((r) => {
+      if (isSubfileRef(doc, r.file)) return;
+      const key = `${r.file.toLowerCase()}|${r.colour}`;
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    return counts;
+  },
+  // Part unofficial (mis. 5807) tidak ada di katalog tapi ada di pustaka lokal, jadi cek keduanya.
+  catalogHas: (file) => localLdrawManifestReady.then(() => (
+    resolveLocalLdrawPath(`parts/${file}`) ? true
+      : loadPartCatalog().then((c) => c.some((p) => p.id.toLowerCase() === file)))),
+  setStatus: setStatusText,
+});
+document.getElementById('miTracer').addEventListener('click', () => {
+  if (!doc) { setStatusText('Buka atau buat lembar kerja dulu.'); return; }
+  tracer.toggle();
+});
+
 document.getElementById('actSwapPart').addEventListener('click', () => openPartPicker('swap'));
 document.getElementById('actDelete').addEventListener('click', deleteSelection);
 document.getElementById('actDuplicate').addEventListener('click', duplicateSelection);
@@ -2647,6 +2765,16 @@ function toggleGrid() {
 }
 gridMenuItemEl.addEventListener('click', toggleGrid);
 
+function toggleEdges() {
+  edgesVisible = !edgesVisible;
+  if (model) model.traverse((n) => { if (n.isLineSegments) n.visible = edgesVisible; });
+  edgesMenuItemEl.textContent = edgesVisible ? 'Sembunyikan Garis Tepi' : 'Tampilkan Garis Tepi';
+  const kbd = document.createElement('kbd');
+  kbd.textContent = 'E';
+  edgesMenuItemEl.appendChild(kbd);
+}
+edgesMenuItemEl.addEventListener('click', toggleEdges);
+
 window.addEventListener('keydown', (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.tagName || '');
   // Esc tetap lewat kalau salah satu dialog sedang terbuka. Keduanya memfokuskan kotak
@@ -2654,7 +2782,7 @@ window.addEventListener('keydown', (e) => {
   // penjaga `typing` di atas menelan tombolnya lebih dulu. Sengaja disempitkan ke dua
   // dialog itu supaya Esc di kotak isian lain tidak ikut menghapus pilihan.
   if (e.key === 'F1' || (e.key === '?' && !typing)) { e.preventDefault(); openHelp(); return; }
-  if (typing && !(e.key === 'Escape' && (paletteOpen() || partPickerOpen() || helpOpen()))) return;
+  if (typing && !(e.key === 'Escape' && (paletteOpen() || partPickerOpen() || helpOpen() || saveAsOpen()))) return;
   if (e.code === 'Space') {
     e.preventDefault(); // kalau tidak, spasi menekan tombol yang sedang fokus
     setPanOverride(true);
@@ -2664,6 +2792,7 @@ window.addEventListener('keydown', (e) => {
     // Esc melepas satu lapis keadaan sekaligus, dari yang paling "di depan": palet dulu,
     // lalu menu, baru pilihan. Kalau semuanya dilepas bersamaan, menutup palet akan ikut
     // menghapus pilihan yang baru saja mau diwarnai.
+    if (saveAsOpen()) { closeSaveAsDialog(null); return; }
     if (helpOpen()) { closeHelp(); return; }
     if (paletteOpen()) { closePalette(); return; }
     if (partPickerOpen()) { closePartPicker(); return; }
@@ -2697,6 +2826,7 @@ window.addEventListener('keydown', (e) => {
     case '-': case '_': nudgeZoom(ZOOM_BUTTON_STEP); break;
     case 'Home': resetView(); break;
     case 'g': case 'G': toggleGrid(); break;
+    case 'e': case 'E': toggleEdges(); break;
     case 'f': case 'F': focusSelection(); break;
     case 'w': case 'W': selectSameColour(); break;
     case 'm': case 'M': if (!e.repeat) setMoveMode(!moveModeOn); break;

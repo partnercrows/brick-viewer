@@ -98,6 +98,16 @@ def scan_builtin_models_for_part_ids():
     return ids
 
 
+def read_extra_parts():
+    """Part yang diminta lewat scripts/extra-parts.txt (mis. inventaris set yang sedang
+    ditiru di editor), supaya tidak bergantung pada cermin CDN yang tertinggal versinya."""
+    path = os.path.join(REPO_ROOT, 'scripts', 'extra-parts.txt')
+    if not os.path.exists(path):
+        return set()
+    with open(path, 'r', encoding='utf-8') as fh:
+        return {ln.strip().lower() for ln in fh if ln.strip() and not ln.lstrip().startswith('#')}
+
+
 def download_zip_if_needed():
     if os.path.exists(ZIP_PATH) and os.path.getsize(ZIP_PATH) > 100_000_000:
         log(f'Using already-downloaded {ZIP_PATH} ({os.path.getsize(ZIP_PATH):,} bytes).')
@@ -185,6 +195,7 @@ def main():
     download_zip_if_needed()
     seed_ids = scan_builtin_models_for_part_ids()
     seed_ids.update(id.lower() for id in AI_CORE_PART_IDS)
+    seed_ids.update(read_extra_parts())
     log(f'Total seed part IDs to resolve (built-in models + AI core set): {len(seed_ids)}')
 
     with zipfile.ZipFile(ZIP_PATH) as zf:
