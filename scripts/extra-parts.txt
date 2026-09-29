@@ -50,3 +50,6 @@
 85861.dat
 87994.dat
 98138.dat
+# --- Studio .io sample: Motorcycle with sidecar red ---
+61408.dat
+85983.dat

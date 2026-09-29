@@ -23,6 +23,7 @@ import {
 } from './mpd.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { initTracer } from './tracer.js';
+import { readModelText } from './io.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 const STUDIO_COLOR = 0xc1d4d7;
@@ -978,7 +979,7 @@ async function loadTextNow(text, label, opts = {}) {
 async function openFile(file) {
   if (!file) return;
   try {
-    const text = await file.text();
+    const text = await readModelText(file);
     await loadText(text, file.name);
   } catch (err) {
     setStatusText(`Gagal memuat: ${err?.message || err}`);
@@ -1561,7 +1562,7 @@ function setTemporaryGroup(refId) {
 
 async function addModelToWorkspace(file) {
   if (!file || !doc) return;
-  const text = await file.text();
+  const text = await readModelText(file);
   const source = parseDocument(text);
   if (!source.files.length) { setStatusText('Berkas tidak berisi model.'); return; }
   const targetFile = findFile(doc, editFileName) || doc.files[0];
