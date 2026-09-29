@@ -261,32 +261,39 @@
            dalam tab "Rakit": menala latar di Tampilan lalu menekan "Mulai rakit"
            berarti pindah tab, tiap kali, sepanjang penyetelan. -->
       <div id="quickActions">
+        <!-- Dua tombol utama saja. Sisanya dilipat di "Lainnya" supaya panel tidak terasa
+             ribet: yang dipakai tiap kali cuma rekam konten atau lihat pratinjau. -->
+        <button id="reelsRecord" class="btn-primary" title="Potret 9:16, objek di tengah, lalu rekam sambil merakit. Tekan lagi untuk berhenti.">Rekam Reels / TikTok (9:16)</button>
         <div class="btn-row">
-          <button id="playPauseAssembly" class="btn-primary">Mulai rakit</button>
-        </div>
-        <div class="btn-row">
-        <button id="showcasePreset" class="btn-secondary" title="Setelan showcase: animasi yang enak ditonton dalam satu klik">Showcase</button>
-        <button id="heroPreset" class="btn-secondary">Kamera Hero</button>
-        </div>
-        <div class="btn-row">
-          <button id="prepareAll" class="btn-secondary">Siapkan semua</button>
-          <button id="prepareSelected" class="btn-secondary" title="Siapkan hanya bagian yang dipilih">Siapkan pilihan</button>
-        </div>
-        <div class="btn-row">
-          <button id="restartAssembly" class="btn-secondary" title="Ulangi perakitan dari awal">Ulangi</button>
-          <button id="stopAssembly" class="btn-secondary">Berhenti</button>
+          <button id="playPauseAssembly" class="btn-secondary">Mulai rakit</button>
         </div>
         <div id="selectionCount">0 bagian dipilih</div>
-
-        <div class="btn-row">
-          <button id="clearSelection" class="btn-secondary" title="Bersihkan pilihan">Batal pilih</button>
-          <button id="resetView" class="btn-secondary">Reset kamera</button>
-        </div>
+        <details class="group">
+          <summary>Lainnya</summary>
+          <div class="groupBody">
+            <div class="btn-row">
+              <button id="showcasePreset" class="btn-secondary" title="Setelan showcase: animasi yang enak ditonton dalam satu klik">Showcase</button>
+              <button id="heroPreset" class="btn-secondary">Kamera Hero</button>
+            </div>
+            <div class="btn-row">
+              <button id="prepareAll" class="btn-secondary">Siapkan semua</button>
+              <button id="prepareSelected" class="btn-secondary" title="Siapkan hanya bagian yang dipilih">Siapkan pilihan</button>
+            </div>
+            <div class="btn-row">
+              <button id="restartAssembly" class="btn-secondary" title="Ulangi perakitan dari awal">Ulangi</button>
+              <button id="stopAssembly" class="btn-secondary">Berhenti</button>
+            </div>
+            <div class="btn-row">
+              <button id="clearSelection" class="btn-secondary" title="Bersihkan pilihan">Batal pilih</button>
+              <button id="resetView" class="btn-secondary">Reset kamera</button>
+            </div>
+          </div>
+        </details>
       </div>
 
       <div class="tabPanel" data-tabpanel="model">
-        <div id="drop">Klik atau seret file .ldr / .mpd / .l3b di sini</div>
-        <input id="fileInput" type="file" accept=".ldr,.mpd,.dat,.l3b" style="display:none" />
+        <div id="drop">Klik atau seret file .ldr / .mpd / .l3b / .io (BrickLink Studio) di sini</div>
+        <input id="fileInput" type="file" accept=".ldr,.mpd,.dat,.l3b,.io" style="display:none" />
         <div class="field-row" style="margin-top:12px;">
           <span>Model bawaan</span>
           <input id="builtinModelSelect" type="text" list="builtinModelDatalist" placeholder="Ketik untuk cari..." autocomplete="off" style="flex:1;" />

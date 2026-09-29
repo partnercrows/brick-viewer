@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { readModelText } from './io.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -423,6 +424,7 @@ const followSmoothnessEl = document.getElementById('followSmoothness');
 const revealEnabledEl = document.getElementById('revealEnabled');
 const showcaseBtn = document.getElementById('showcasePreset');
 const heroPresetBtn = document.getElementById('heroPreset');
+const reelsBtn = document.getElementById('reelsRecord');
 const buildStyleEl = document.getElementById('buildStyle');
 const instantSnapFlipEl = document.getElementById('instantSnapFlip');
 const instantSnapFlipRowEl = document.getElementById('instantSnapFlipRow');
@@ -1164,6 +1166,74 @@ function frameCameraToBoxAroundAnchor(box, anchor, dirOverride = null, fill = 1)
 
   const dir = (dirOverride || new THREE.Vector3(1, 0.7, 1)).clone().normalize();
   camera.position.copy(anchor).addScaledVector(dir, dist);
+  camera.near = Math.max(0.01, dist / 100);
+  camera.far = Math.max(dist * 20, SKY_RADIUS * 1.2);
+  camera.updateProjectionMatrix();
+  controls.target.copy(anchor);
+  controls.update();
+  targetZoomDistance = null;
+}
+
+// Bingkai KETAT untuk video vertikal (Shorts / TikTok / Reels). frameCameraToBoxAroundAnchor
+// membingkai bola pembatas, dan di bingkai 9:16 bola itu boros: terukur pada Iron Man, model
+// hanya mengisi sekitar 17% tinggi layar dan menggantung di sepertiga atas, bukan di tengah.
+//
+// Di sini sudut kotak model diproyeksikan ke sumbu kamera dan jaraknya dipecahkan langsung:
+// titik pada kedalaman d muncul di |x|/d dari tengah, jadi jarak minimum agar tetap di dalam
+// `fill` adalah s + |x| / (tan(setengah FOV) * fill), diambil maksimum atas semua sudut.
+// Targetnya digeser ke tengah PROYEKSI kotak (bukan tengah kotak 3D) supaya objek benar-benar
+// di tengah layar. Bila meja putar menyala, sudut diputar ke banyak yaw dulu: kotak yang muat
+// pada satu sudut pandang bisa keluar bingkai seperempat putaran kemudian.
+//
+// `fillW`/`fillH` = porsi bingkai yang boleh terisi. Bawah ~20% dan atas ~10% layar tertutup
+// UI platform (caption, tombol), maka tinggi sengaja tidak dipenuhi.
+const REELS_FILL = { w: 0.84, h: 0.58 };
+function fitCameraToBoxTight(box, { dir = null, fillW = REELS_FILL.w, fillH = REELS_FILL.h } = {}) {
+  const dirV = (dir || new THREE.Vector3(1, 0.7, 1)).clone().normalize();
+  const vFov = THREE.MathUtils.degToRad(camera.fov);
+  const tanV = Math.tan(vFov / 2);
+  const tanH = tanV * camera.aspect;
+  const forward = dirV.clone().negate();               // arah pandang: dari kamera ke target
+  const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+  const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+
+  const center = box.getCenter(new THREE.Vector3());
+  const yaws = autoRotateEl.checked ? 16 : 1;
+  const pts = [];
+  const p = new THREE.Vector3();
+  for (let k = 0; k < yaws; k++) {
+    const a = (k / yaws) * Math.PI * 2;
+    const cos = Math.cos(a), sin = Math.sin(a);
+    BOX_CORNER_OFFSETS.forEach(([fx, fy, fz]) => {
+      p.set(fx ? box.max.x : box.min.x, fy ? box.max.y : box.min.y, fz ? box.max.z : box.min.z);
+      // putar mengelilingi sumbu tegak lewat asal (poros rotationPivot)
+      pts.push(new THREE.Vector3(p.x * cos + p.z * sin, p.y, -p.x * sin + p.z * cos));
+    });
+  }
+
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  pts.forEach((q) => {
+    const rel = q.clone().sub(center);
+    const x = rel.dot(right), y = rel.dot(up);
+    if (x < minX) minX = x; if (x > maxX) maxX = x;
+    if (y < minY) minY = y; if (y > maxY) maxY = y;
+  });
+  const anchor = center.clone()
+    .addScaledVector(right, (minX + maxX) / 2)
+    .addScaledVector(up, (minY + maxY) / 2);
+
+  let dist = 0.001;
+  pts.forEach((q) => {
+    const rel = q.clone().sub(anchor);
+    const s = -rel.dot(forward);                       // + = lebih dekat ke kamera
+    const need = Math.max(
+      s + Math.abs(rel.dot(right)) / (tanH * fillW),
+      s + Math.abs(rel.dot(up)) / (tanV * fillH)
+    );
+    if (need > dist) dist = need;
+  });
+
+  camera.position.copy(anchor).addScaledVector(dirV, dist);
   camera.near = Math.max(0.01, dist / 100);
   camera.far = Math.max(dist * 20, SKY_RADIUS * 1.2);
   camera.updateProjectionMatrix();
@@ -6485,7 +6555,7 @@ function buildReorderedText(analysis, chosenName) {
 }
 
 function displayModelName(name) {
-  return name.replace(/\.(ldr|mpd|dat|l3b)$/i, '').replace(/[_-]+/g, ' ').trim() || name;
+  return name.replace(/\.(ldr|mpd|dat|l3b|io)$/i, '').replace(/[_-]+/g, ' ').trim() || name;
 }
 
 function showModelChooser(analysis, onChoose) {
@@ -6507,10 +6577,8 @@ function handleFile(file) {
   setStatus(`Membaca ${file.name}...`, 'loading');
   // the raw uploaded file's own name (not the prettified display label, and not a
   // sub-model name in a multi-model file) is what recordings get named after
-  const recordingBaseName = file.name.replace(/\.(ldr|mpd|dat|l3b)$/i, '') || 'brick-model';
-  const reader = new FileReader();
-  reader.onload = () => {
-    const text = reader.result;
+  const recordingBaseName = file.name.replace(/\.(ldr|mpd|dat|l3b|io)$/i, '') || 'brick-model';
+  readModelText(file).then((text) => {
     const analysis = analyzeMultiModel(text);
     if (analysis.rootNames.length > 1) {
       setStatus(`Ditemukan ${analysis.rootNames.length} model dalam file ini.`, 'loading');
@@ -6520,9 +6588,7 @@ function handleFile(file) {
     } else {
       loadLDrawText(text, displayModelName(file.name), recordingBaseName);
     }
-  };
-  reader.onerror = () => setStatus('Gagal membaca file.', 'error');
-  reader.readAsText(file);
+  }).catch((err) => setStatus(`Gagal membaca file: ${err?.message || err}`, 'error'));
 }
 
 // --- Built-in model library (bundled .mpd/.ldr files under models/, fetched from
@@ -6645,7 +6711,13 @@ function applyAspectPreset(key) {
       // applyShowcaseSettings hit exactly this and settled on framing to the ASSEMBLED
       // model's own box instead, which is what this reuses, so the subject stays centred
       // and readably sized at every aspect ratio.
-      frameCameraToBoxAroundAnchor(assembledModelBox, assembledModelBox.getCenter(new THREE.Vector3()));
+      // Rasio sosial (bukan "Ikuti jendela") memakai bingkai ketat: objek di tengah dan
+      // memenuhi bingkai, bukan mengecil di dalam bola pembatas (lihat fitCameraToBoxTight).
+      if (key === 'window') {
+        frameCameraToBoxAroundAnchor(assembledModelBox, assembledModelBox.getCenter(new THREE.Vector3()));
+      } else {
+        fitCameraToBoxTight(assembledModelBox, key === '16:9' ? { fillW: 0.7, fillH: 0.8 } : undefined);
+      }
     } else {
       frameModel(model);
     }
@@ -6952,7 +7024,11 @@ function applyShowcaseSettings() {
     const showcaseBox = new THREE.Box3();
     collectParts(model).forEach((part) => showcaseBox.union(getRestWorldAABB(part)));
     if (!showcaseBox.isEmpty()) {
-      frameCameraToBoxAroundAnchor(showcaseBox, showcaseBox.getCenter(new THREE.Vector3()));
+      if (currentAspectKey === 'window') {
+        frameCameraToBoxAroundAnchor(showcaseBox, showcaseBox.getCenter(new THREE.Vector3()));
+      } else {
+        fitCameraToBoxTight(showcaseBox, currentAspectKey === '16:9' ? { fillW: 0.7, fillH: 0.8 } : undefined);
+      }
     }
     setStatus('Setelan showcase dipakai. Tekan "Mulai rakit".', 'ready');
   } else {
@@ -7022,6 +7098,39 @@ function applyHeroPreset() {
   }
 }
 heroPresetBtn.addEventListener('click', applyHeroPreset);
+
+// --- Satu tombol untuk konten vertikal ---
+//
+// Panel ini punya puluhan kontrol, dan membuat satu Reels berarti menyentuh rasio, kamera,
+// rekam, lalu rakit, berurutan. Tombol ini melakukan semuanya: potret 9:16 (Shorts / TikTok /
+// Reels), objek dibingkai ketat di tengah, kamera diam (kamera yang mengejar part memotong
+// objeknya dari tengah), lalu rekam dan rakit bersamaan. Gaya rakit, susunan awal, dan
+// warna tetap yang sudah dipilih pengguna. Menekannya lagi saat merekam = berhenti.
+function startReelsRecording() {
+  if (!model) {
+    setStatus('Muat model dulu sebelum merekam.', 'error');
+    return;
+  }
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    stopRecording();
+    return;
+  }
+  recordAspectEl.value = '9:16';
+  applyAspectPreset('9:16');
+  cameraFollowEl.checked = false;
+  cameraFollowTouchedByUser = true;
+  autoAssembleOnRecordEl.checked = true;
+  [cameraFollowEl].forEach((el) => {
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+  // Dirakit ulang dari awal supaya rekaman mulai dari keping berserakan, lalu dibingkai
+  // ke model JADI (bukan ke keping yang tersebar) - itu yang membuat objek di tengah.
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  if (assembledModelBox) fitCameraToBoxTight(assembledModelBox);
+  startRecording();
+}
+reelsBtn.addEventListener('click', startReelsRecording);
 
 
 restartBtn.addEventListener('click', () => {
@@ -9347,6 +9456,12 @@ function auditTrianglePenetration(meshesA, meshesB, matrixScratch, planeScratch)
 // akhirnya, jadi selisih tingginya negatif dan bayangannya menyala seperti biasa -
 // tidak ada yang berubah untuk mereka.
 const AIRBORNE_SHADOW_HEIGHT_FACTOR = 0.35;
+// Pada hujan ambang itu terlalu longgar: keping yang sudah turun ke bawah 0,35 x ukuran model
+// masih melayang beberapa keping tingginya, dan bayangannya (tergeser jauh oleh cahaya miring)
+// tampak di lantai tanpa keping pemiliknya - terukur pada Iron Man, bercak abu-abu di lantai
+// selama jatuh. Untuk hujan bayangan baru menyala pada jarak satu-dua keping dari tempatnya,
+// sehingga jatuhnya terlihat bersih dan bayangan muncul saat keping benar-benar mendarat.
+const RAIN_SHADOW_HEIGHT_FACTOR = 0.06;
 
 function setPartCastShadow(e, on) {
   // Hanya ditulis saat BERUBAH. Menelusuri mesh tiap keping tiap frame pada model
@@ -9358,14 +9473,27 @@ function setPartCastShadow(e, on) {
 }
 
 function updatePartShadow(e) {
-  // Tandanya TERBALIK, dan ini bukan salah ketik. Keping hidup di dalam grup model yang
-  // diputar 180 derajat pada sumbu X (LDraw memakai Y ke bawah), jadi di ruang tempat
-  // position/toPos hidup, "lebih tinggi di dunia" berarti y LEBIH KECIL. Terukur pada
-  // gaya hujan: fromPos.y - toPos.y keluar -353 sampai -241 untuk keping yang jelas-jelas
-  // menggantung di atas titik pasangnya. Versi pertama memakai selisih apa adanya dan
-  // karena itu tidak pernah mematikan satu bayangan pun.
-  const above = e.toPos.y - e.part.position.y;
-  setPartCastShadow(e, above <= modelMaxDim * AIRBORNE_SHADOW_HEIGHT_FACTOR);
+  // Tingginya diukur di RUANG DUNIA. Versi sebelumnya membandingkan sumbu y lokal
+  // (toPos.y - position.y, tandanya terbalik karena grup model diputar 180 derajat pada X),
+  // dan itu hanya benar untuk keping yang induknya tidak diputar. Keping di dalam sub-model
+  // yang diputar melayang di sepanjang sumbu LAIN (terukur pada Iron Man: position.x = -248
+  // dengan y = 0), sehingga dianggap sudah di tempatnya dan bayangannya menyala walau
+  // kepingnya jauh di atas layar - bercak abu-abu di lantai tanpa keping pemiliknya.
+  // Selisih posisi diubah lewat bagian linear matrixWorld induk; translasinya saling
+  // meniadakan, dan komponen y hasilnya adalah tinggi di atas titik pasang dalam dunia.
+  const parent = e.part.parent;
+  let above;
+  if (parent) {
+    const m = parent.matrixWorld.elements;
+    const dx = e.part.position.x - e.toPos.x;
+    const dy = e.part.position.y - e.toPos.y;
+    const dz = e.part.position.z - e.toPos.z;
+    above = m[1] * dx + m[5] * dy + m[9] * dz;
+  } else {
+    above = e.part.position.y - e.toPos.y;
+  }
+  const factor = buildStyleEl.value === 'rain' ? RAIN_SHADOW_HEIGHT_FACTOR : AIRBORNE_SHADOW_HEIGHT_FACTOR;
+  setPartCastShadow(e, above <= modelMaxDim * factor);
 }
 
 function stepSimulation(dt, isRecordingStep) {
