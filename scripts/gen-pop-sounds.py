@@ -1,8 +1,13 @@
-# Membuat 6 efek suara "pop" baru (pop4-pop9), disintesis sendiri (bukan rekaman orang lain
-# yang statusnya belum tentu jelas untuk dipakai ulang) - lewat kombinasi ledakan noise
-# tersaring (transien "klik") + nada sinus rendah yang melengkung turun ("tubuh" pop), dengan
-# ekor peluruhan lebih lembut dan sedikit kehangatan (soft-clip halus, low-pass ringan) supaya
-# terasa lebih ASMR: bulat dan memuaskan, bukan tajam/berisik seperti klik sintetis bawaan.
+# Efek suara "pop" bawaan (pop4-pop9), disintesis sendiri lewat model fisik sederhana -
+# bukan rekaman diunduh dari internet, karena lisensi pakai-ulangnya tidak bisa dipastikan
+# dalam sesi ini. Dua keluarga suara, sesuai yang diminta:
+#   - Klik keyboard mekanis (transien tinggi pendek, nyaris tanpa dengung badan)
+#   - Ketukan kayu: balok kayu diadu ("stak"/clack, badan beresonansi INHARMONIK - itu yang
+#     membuat kayu terdengar seperti kayu, bukan lonceng) dan kayu diletakkan (fundamental
+#     lebih rendah, serangan lebih lembut, nyaris tanpa dengung)
+# Model fisiknya: ledakan noise tersaring pendek (kontak/serangan) + beberapa nada sinus yang
+# meluruh sendiri-sendiri pada rasio TIDAK harmonik terhadap fundamental (mode getar balok
+# kayu nyata memang tidak berbanding bilangan bulat rapi seperti dawai/lonceng).
 import tempfile
 import numpy as np
 import subprocess, os
@@ -16,15 +21,7 @@ def noise_burst(dur, center_freq, q, sr=SR, seed=0):
     rng = np.random.default_rng(seed)
     n = int(sr * dur)
     x = rng.uniform(-1, 1, n)
-    # bandpass sederhana lewat dua one-pole (murah, cukup untuk transien pendek begini)
-    w0 = 2 * np.pi * center_freq / sr
-    bw = w0 / max(q, 0.3)
-    b, a = [bw], [1, -(1 - bw)]
-    lo = np.zeros(n)
-    prev = 0.0
-    for i in range(n):
-        prev = a[1] * -prev + b[0] * x[i] if False else prev
-    # one-pole lowpass lalu highpass berurutan (band-limit murah tapi efektif untuk noise pendek)
+    # one-pole lowpass lalu highpass berurutan - band-limit murah, cukup untuk transien pendek.
     def lowpass(sig, cutoff):
         alpha = np.clip(2 * np.pi * cutoff / sr, 0, 1)
         out = np.zeros_like(sig)
@@ -39,39 +36,32 @@ def noise_burst(dur, center_freq, q, sr=SR, seed=0):
     band = highpass(band, center_freq * 0.5)
     return band
 
-def sine_thock(dur, f0, f1, sr=SR):
-    n = int(sr * dur)
-    t = np.arange(n) / sr
-    freq = f0 * (f1 / f0) ** (t / max(dur, 1e-6))
-    phase = 2 * np.pi * np.cumsum(freq) / sr
-    return np.sin(phase)
-
 def soft_clip(x, amount=0.6):
     return np.tanh(x * (1 + amount)) / np.tanh(1 + amount)
 
-def make_pop(noise_dur, noise_freq, noise_q, noise_gain, noise_tau,
-             thock_dur, f0, f1, thock_gain, thock_tau,
-             tail_gain=0.0, tail_delay=0.018, warmth=0.35, seed=0):
-    total = max(noise_dur, thock_dur) + tail_delay + 0.05
-    n_total = int(SR * total)
-    out = np.zeros(n_total)
+def make_knock(fundamental, partial_ratios, partial_decays, partial_gains,
+               noise_dur, noise_freq, noise_q, noise_gain, noise_tau,
+               warmth=0.3, seed=0):
+    """Serangan (noise tersaring) + badan (sinus yang meluruh pada rasio tak-harmonik
+    terhadap fundamental) - satu fungsi untuk klik keyboard maupun ketukan kayu, dibedakan
+    murni lewat parameter (fundamental rendah + rasio lebih rapat = kayu; fundamental tinggi
+    + badan nyaris nol = keyboard)."""
+    body_dur = max(partial_decays) * 6 if partial_decays else 0.01
+    n = int(SR * body_dur)
+    t = np.arange(n) / SR
+    body = np.zeros(n)
+    for ratio, tau, gain in zip(partial_ratios, partial_decays, partial_gains):
+        body += np.sin(2 * np.pi * fundamental * ratio * t) * env_exp(n, SR * tau) * gain
 
     nb = noise_burst(noise_dur, noise_freq, noise_q, seed=seed)
     nb *= env_exp(len(nb), SR * noise_tau) * noise_gain
+
+    n_total = max(n, len(nb)) + 200
+    out = np.zeros(n_total)
+    out[:n] += body
     out[:len(nb)] += nb
 
-    th = sine_thock(thock_dur, f0, f1)
-    th *= env_exp(len(th), SR * thock_tau) * thock_gain
-    out[:len(th)] += th
-
-    if tail_gain > 0:
-        d = int(SR * tail_delay)
-        tail = np.zeros(n_total)
-        tail[d:d+len(th)] += th * tail_gain
-        out += tail
-
     out = soft_clip(out, warmth)
-    # fade out ekor kecil biar tidak klik di ujung berkas
     fade = min(400, len(out))
     out[-fade:] *= np.linspace(1, 0, fade)
     peak = np.max(np.abs(out)) or 1
@@ -79,32 +69,48 @@ def make_pop(noise_dur, noise_freq, noise_q, noise_gain, noise_tau,
     return out.astype(np.float32)
 
 RECIPES = {
-    # dur_noise, f_noise, Q, g_noise, tau_noise, dur_thock, f0, f1, g_thock, tau_thock, tail_gain, tail_delay, warmth
-    'pop4': dict(noise_dur=0.05, noise_freq=1000, noise_q=1.4, noise_gain=0.35, noise_tau=0.012,
-                 thock_dur=0.09, f0=180, f1=70, thock_gain=0.55, thock_tau=0.022,
-                 tail_gain=0.0, warmth=0.3),   # "poof" lembut, rendah, airy
-    'pop5': dict(noise_dur=0.035, noise_freq=1400, noise_q=1.1, noise_gain=0.3, noise_tau=0.008,
-                 thock_dur=0.13, f0=140, f1=55, thock_gain=0.75, thock_tau=0.032,
-                 tail_gain=0.0, warmth=0.45),  # "thonk" dalam & bulat
-    'pop6': dict(noise_dur=0.03, noise_freq=2200, noise_q=1.6, noise_gain=0.4, noise_tau=0.007,
-                 thock_dur=0.05, f0=260, f1=140, thock_gain=0.4, thock_tau=0.014,
-                 tail_gain=0.0, warmth=0.25),  # "tok" ringan & cepat, mirip klik lidah ASMR
-    'pop7': dict(noise_dur=0.045, noise_freq=900, noise_q=1.2, noise_gain=0.28, noise_tau=0.014,
-                 thock_dur=0.16, f0=200, f1=60, thock_gain=0.6, thock_tau=0.045,
-                 tail_gain=0.0, warmth=0.4),   # "bloop" - nada melengkung turun lebih panjang
-    'pop8': dict(noise_dur=0.04, noise_freq=1600, noise_q=1.3, noise_gain=0.35, noise_tau=0.009,
-                 thock_dur=0.08, f0=220, f1=90, thock_gain=0.5, thock_tau=0.02,
-                 tail_gain=0.22, tail_delay=0.02, warmth=0.35),  # snap-click + gema kecil
-    'pop9': dict(noise_dur=0.05, noise_freq=750, noise_q=1.0, noise_gain=0.3, noise_tau=0.016,
-                 thock_dur=0.11, f0=160, f1=65, thock_gain=0.65, thock_tau=0.028,
-                 tail_gain=0.0, warmth=0.55),  # "puk" hangat, paling lembut/paling ASMR
+    # --- Klik keyboard mekanis ---
+    'pop4': dict(  # tactile click: tajam, pendek, nyaris tanpa dengung badan
+        fundamental=1900, partial_ratios=[1.0], partial_decays=[0.006], partial_gains=[0.35],
+        noise_dur=0.012, noise_freq=3400, noise_q=1.8, noise_gain=0.6, noise_tau=0.005,
+        warmth=0.2,
+    ),
+    'pop5': dict(  # "thock" switch: lebih dalam & teredam, gaya keyboard ASMR yang populer
+        fundamental=560, partial_ratios=[1.0, 1.8], partial_decays=[0.02, 0.012], partial_gains=[0.55, 0.25],
+        noise_dur=0.02, noise_freq=1300, noise_q=1.3, noise_gain=0.4, noise_tau=0.008,
+        warmth=0.4,
+    ),
+    # --- Balok kayu diadu ("stak"/clack) - badan tak-harmonik, cukup ber-dengung ---
+    'pop6': dict(  # cerah/lebih ringan
+        fundamental=1250, partial_ratios=[1.0, 2.3, 3.7], partial_decays=[0.05, 0.03, 0.018],
+        partial_gains=[0.5, 0.3, 0.15],
+        noise_dur=0.01, noise_freq=2600, noise_q=1.4, noise_gain=0.35, noise_tau=0.006,
+        warmth=0.3,
+    ),
+    'pop7': dict(  # lebih rendah & hangat
+        fundamental=850, partial_ratios=[1.0, 2.4, 3.9], partial_decays=[0.065, 0.04, 0.022],
+        partial_gains=[0.55, 0.3, 0.15],
+        noise_dur=0.012, noise_freq=1900, noise_q=1.3, noise_gain=0.32, noise_tau=0.007,
+        warmth=0.4,
+    ),
+    # --- Kayu diletakkan di permukaan - fundamental rendah, serangan lembut, dengung singkat ---
+    'pop8': dict(  # lembut
+        fundamental=300, partial_ratios=[1.0, 2.1], partial_decays=[0.06, 0.03], partial_gains=[0.6, 0.2],
+        noise_dur=0.018, noise_freq=700, noise_q=1.0, noise_gain=0.22, noise_tau=0.012,
+        warmth=0.45,
+    ),
+    'pop9': dict(  # padat/lebih berat
+        fundamental=220, partial_ratios=[1.0, 2.0], partial_decays=[0.08, 0.04], partial_gains=[0.65, 0.2],
+        noise_dur=0.022, noise_freq=550, noise_q=1.0, noise_gain=0.25, noise_tau=0.014,
+        warmth=0.5,
+    ),
 }
 
 out_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'audio')
 os.makedirs(out_dir, exist_ok=True)
 for name, params in RECIPES.items():
     seed = abs(hash(name)) % 1000
-    samples = make_pop(seed=seed, **params)
+    samples = make_knock(seed=seed, **params)
     raw_full = os.path.join(tempfile.gettempdir(), f'_{name}.f32')
     samples.tofile(raw_full)
     mp3_path = os.path.join(out_dir, f'{name}.mp3')
