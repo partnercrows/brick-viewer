@@ -3,7 +3,6 @@ import { readModelText } from './io.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { Reflector } from 'three/addons/objects/Reflector.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
@@ -830,6 +829,7 @@ function updateLightForModelScale(scaleOverride) {
   const catcherScale = (2 * frustumSize * SHADOW_CATCHER_FRUSTUM_FRACTION) / catcherSize;
   shadowCatcher.scale.set(catcherScale, catcherScale, 1);
   shadowCatcher.updateMatrixWorld(true);
+
   renderer.shadowMap.needsUpdate = true;
 }
 
@@ -868,65 +868,6 @@ const SHADOW_CATCHER_FRUSTUM_FRACTION = 0.95;
 const shadowCatcher = new THREE.Mesh(new THREE.PlaneGeometry(SKY_RADIUS * 3, SKY_RADIUS * 3, 64, 64), shadowCatcherMat);
 shadowCatcher.receiveShadow = true;
 ground.add(shadowCatcher);
-
-// --- Lantai berkaca: refleksi lembut, seperti meja foto produk ---
-//
-// Bukan cermin tajam - itu justru membongkar seberapa kasar geometrinya dari dekat.
-// Resolusi rendah + gradasi radial (kuat tepat di bawah model, memudar ke pinggir) + tint
-// gelap menghasilkan pantulan lembut yang menyatu dengan lantai, bukan pantulan yang bersaing
-// dengannya. Sengaja tidak pernah dirender lewat renderer.render(scene,camera) jalur cepat -
-// hanya nyala saat draw premium penuh (lihat gerbang reflector.visible di renderScene), jadi
-// biaya kamera cermin-nya seringan biaya jalur premium itu sendiri.
-// Reflector.js memakai ShaderMaterial sendiri (bukan MeshBasicMaterial) — properti umum
-// seperti .opacity/.alphaMap TIDAK dibaca shader itu sama sekali, jadi memudarkan pantulan
-// ke pinggir harus ditulis di dalam shadernya sendiri. Diturunkan dari Reflector.ReflectorShader
-// bawaan three.js (uniform color/tDiffuse/textureMatrix dipertahankan sama — itu yang dipakai
-// Reflector.js untuk mengisi tekstur pantulannya), ditambah satu varying UV bidang datar untuk
-// gradasi radial: kuat tepat di bawah model, memudar ke pinggir sehingga menyatu dengan lantai
-// alih-alih menjadi kotak pantulan bertepi tegas.
-const REFLECTOR_FADE_SHADER = {
-  uniforms: { color: { value: null }, tDiffuse: { value: null }, textureMatrix: { value: null } },
-  vertexShader: `
-    uniform mat4 textureMatrix;
-    varying vec4 vUv;
-    varying vec2 vFadeUv;
-    void main() {
-      vFadeUv = uv;
-      vUv = textureMatrix * vec4(position, 1.0);
-      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
-    }`,
-  fragmentShader: `
-    uniform vec3 color;
-    uniform sampler2D tDiffuse;
-    varying vec4 vUv;
-    varying vec2 vFadeUv;
-    void main() {
-      vec4 base = texture2DProj(tDiffuse, vUv);
-      float dist = length(vFadeUv - 0.5) * 2.0;
-      float fade = 1.0 - smoothstep(0.35, 1.0, dist);
-      gl_FragColor = vec4(base.rgb * color, fade * 0.6);
-    }`,
-};
-const REFLECTOR_TEXTURE_SIZE = 512;
-// Geometri 1x1: ukuran nyatanya datang murni dari scale, diatur langsung dari modelMaxDim di
-// frameModel() — TIDAK memakai catcherScale milik shadowCatcher, yang dikalibrasi untuk
-// geometrinya sendiri yang berukuran SKY_RADIUS*3 dan akan membuat bidang ini mengerdil
-// sampai tak terlihat kalau angka itu dipakai ulang di sini.
-const reflectiveFloor = new Reflector(new THREE.PlaneGeometry(1, 1), {
-  textureWidth: REFLECTOR_TEXTURE_SIZE,
-  textureHeight: REFLECTOR_TEXTURE_SIZE,
-  color: 0xb0b2b5,
-  clipBias: 0.0005,
-  shader: REFLECTOR_FADE_SHADER,
-});
-reflectiveFloor.material.transparent = true;
-reflectiveFloor.material.depthWrite = false;
-reflectiveFloor.material.polygonOffset = true;
-reflectiveFloor.material.polygonOffsetFactor = -2;
-reflectiveFloor.material.polygonOffsetUnits = -2;
-// Tersembunyi kecuali gerbang di renderScene() menyalakannya sesaat sebelum draw premium.
-reflectiveFloor.visible = false;
-ground.add(reflectiveFloor);
 
 function makeBackgroundPatternTexture(pattern) {
   const canvas = document.createElement('canvas');
@@ -1341,12 +1282,6 @@ function frameModel(object) {
   // whether the model is tiny or huge. Kept generous (not a paper-thin epsilon) since
   // `polygonOffset` alone wasn't reliable enough at typical camera distances.
   shadowCatcher.position.z = Math.max(modelMaxDim * 0.01, 0.5);
-  // Geometrinya 1x1 stud (lihat definisi reflectiveFloor), jadi scale = ukuran nyata secara
-  // langsung — sedikit lebih lebar dari model supaya gradasi radial sempat memudar sebelum
-  // tepi bidangnya sendiri. Di ATAS shadowCatcher (bukan di bawahnya, atau tak pernah terlihat).
-  reflectiveFloor.scale.set(modelMaxDim * 1.6, modelMaxDim * 1.6, 1);
-  reflectiveFloor.position.z = shadowCatcher.position.z + Math.max(modelMaxDim * 0.005, 0.25);
-  reflectiveFloor.updateMatrixWorld(true);
   // the gradient background's falloff radius is scaled to modelMaxDim — rescale it
   // for the newly-loaded model's size if the gradient pattern is currently active
   if (backgroundPatternEl.value === 'gradient') applyGradientBackground();
@@ -10660,7 +10595,6 @@ if (premiumRenderEl) premiumRenderEl.addEventListener('change', () => applyPremi
 const PREMIUM_SETTLE_FRAMES = 4;
 const PREMIUM_REFRESH_MS = 1000; // jaring pengaman: perubahan yang tidak lewat event (tekstur selesai dimuat, dsb.)
 const premiumMotionEl = document.getElementById('premiumMotion');
-const reflectiveFloorEl = document.getElementById('reflectiveFloor');
 let premiumStillFrames = 0;
 let premiumFrameShown = false;
 let premiumLastFull = 0;
@@ -10715,7 +10649,6 @@ function renderScene(force = false) {
   // Latar disembunyikan hanya oleh ekspor PNG transparan; clear alpha tidak bisa dipakai
   // sebagai tanda karena renderer dibuat dengan alpha:true (nilainya 0 sepanjang waktu).
   if (!premiumRenderEl || !premiumRenderEl.checked || !skySphere.visible) {
-    reflectiveFloor.visible = false;
     renderer.render(scene, camera);
     return;
   }
@@ -10725,7 +10658,6 @@ function renderScene(force = false) {
       const forced = !!(premiumMotionEl && premiumMotionEl.checked);
       if (!forced && premiumMotionState === 'off') {
         premiumInvalidate();
-        reflectiveFloor.visible = false;
         renderer.render(scene, camera);
         return;
       }
@@ -10737,13 +10669,11 @@ function renderScene(force = false) {
       premiumStillFrames += 1;
       if (premiumFrameShown && performance.now() - premiumLastFull < PREMIUM_REFRESH_MS) return;
       if (!premiumFrameShown && premiumStillFrames < PREMIUM_SETTLE_FRAMES) {
-        reflectiveFloor.visible = false;
         renderer.render(scene, camera);
         return;
       }
     }
   }
-  reflectiveFloor.visible = !!(reflectiveFloorEl && reflectiveFloorEl.checked);
   ensureComposer();
   renderer.getDrawingBufferSize(drawingBufferSize);
   if (!drawingBufferSize.equals(composerSize)) {
