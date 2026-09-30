@@ -7292,6 +7292,18 @@ function startReelsRecording() {
 }
 reelsBtn.addEventListener('click', startReelsRecording);
 
+// "Lainnya" - hanya berarti di HP (lihat CSS @media 700px): baris ikon (Ulangi/Stop/Kamera/
+// Showcase/Hero/Sebar) disembunyikan sampai tombol ini ditekan, supaya layar utama HP cuma
+// menampilkan play/pause + rekam. Di desktop tombolnya sendiri disembunyikan lewat CSS,
+// jadi listener ini aman dipasang tanpa pengecekan lebar layar di sisi JS.
+const moreActionsToggleEl = document.getElementById('moreActionsToggle');
+if (moreActionsToggleEl) {
+  moreActionsToggleEl.addEventListener('click', () => {
+    const open = panelEl.classList.toggle('show-more');
+    moreActionsToggleEl.setAttribute('aria-expanded', open ? 'true' : 'false');
+  });
+}
+
 
 restartBtn.addEventListener('click', () => {
   if (!model) return;

@@ -240,6 +240,9 @@
     .panelBody { gap: 10px; }
     .tabPanel { gap: 8px; }
     #quickActions { display: flex; flex-direction: column; gap: 6px; }
+    /* Hanya berguna di HP (lihat @media 700px di bawah) - di desktop baris ikon sudah
+       selalu terlihat, jadi tombolnya tidak perlu ada sama sekali di sana. */
+    #moreActionsToggle { display: none; }
     .mainActions button { padding: 9px 8px; }
     .mainActions #reelsRecord { flex: 1; }
     /* Bulat & ikonik, seperti tombol play pemutar video — bukan tombol lebar bertulisan,
@@ -278,6 +281,15 @@
       .iconRow { grid-template-columns: repeat(6, 1fr); }
       .iconRow button { font-size: 17px; padding: 8px 0; }
       .iconRow .lbl { display: none; }
+      /* HP: layar utama cuma play/pause + rekam. Enam tombol kecil (Ulangi, Stop, Kamera,
+         Showcase, Hero, Sebar) jarang disentuh berulang-ulang di HP - disembunyikan di balik
+         satu tombol "Lainnya" supaya yang paling sering dipakai tidak tenggelam di antara
+         yang jarang dipakai. Di desktop baris ikon ini tetap selalu terlihat (di luar
+         @media ini), karena di sana ruangnya cukup lapang. */
+      .iconRow { display: none; }
+      #moreActionsToggle { display: block; }
+      #panel.show-more .iconRow { display: grid; }
+      #panel.show-more #moreActionsToggle .moreArrow { transform: rotate(180deg); }
       button, select, input[type=text] { min-height: 36px; }
       .mainActions button { min-height: 44px; font-size: 14px; }
       .tabBtn { padding: 8px 4px; font-size: 12px; }
@@ -360,7 +372,10 @@
           <button id="playPauseAssembly" class="btn-primary playPauseBtn" title="Mulai rakit" aria-label="Mulai rakit"><span class="playPauseIcon">&#9658;</span></button>
           <button id="reelsRecord" class="btn-secondary" title="Potret 9:16, objek di tengah, lalu rekam sambil merakit. Tekan lagi untuk berhenti.">&#9679; Reels 9:16</button>
         </div>
-        <div class="iconRow">
+        <!-- HP saja (lihat @media 700px) - di desktop tersembunyi karena baris ikon di
+             bawahnya sudah selalu tampak. -->
+        <button id="moreActionsToggle" class="btn-secondary" type="button" aria-expanded="false" aria-controls="quickActionsIconRow">Lainnya <span class="moreArrow">&#9662;</span></button>
+        <div class="iconRow" id="quickActionsIconRow">
           <button id="restartAssembly" class="btn-secondary" title="Ulangi perakitan dari awal">&#10227;<span class="lbl"> Ulangi</span></button>
           <button id="stopAssembly" class="btn-secondary" title="Hentikan perakitan">&#9632;<span class="lbl"> Stop</span></button>
           <button id="resetView" class="btn-secondary" title="Reset kamera">&#8962;<span class="lbl"> Kamera</span></button>
