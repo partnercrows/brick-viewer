@@ -761,8 +761,10 @@ dirLight.shadow.mapSize.set(2048, 2048);
 dirLight.shadow.bias = -0.00008;
 dirLight.shadow.normalBias = 0.02;
 // Lebih lebar dari sebelumnya (4/8): bayangan studio produk berbayang lembut, bukan tepi tajam.
-dirLight.shadow.radius = 9;
-dirLight.shadow.blurSamples = 16;
+dirLight.shadow.radius = 7;
+// 10, bukan 16: blur VSM dibayar tiap kali atlas bayangan diperbarui - selama perakitan
+// itu setiap frame - dan di atas ~10 sampel perbedaannya tidak lagi terlihat.
+dirLight.shadow.blurSamples = 10;
 scene.add(dirLight);
 
 // Two more lights, neither casting shadows — so they cost essentially nothing per frame,
@@ -9576,6 +9578,8 @@ function updatePartShadow(e) {
   setPartCastShadow(e, above <= modelMaxDim * factor);
 }
 
+const BIG_MODEL_PART_COUNT = 300;
+let shadowFrameCounter = 0;
 function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
   const activeBuildPreset = BUILD_STYLE_PRESETS[buildStyleEl.value];
@@ -9854,8 +9858,13 @@ function stepSimulation(dt, isRecordingStep) {
   // geometry genuinely moved this frame. Camera-only motion (orbiting, the reveal sweep,
   // the follow cam) intentionally falls through and reuses the existing shadow atlas,
   // which is what keeps those interactions cheap.
+  // Model besar: selang satu frame. Satu pembaruan atlas untuk 1000+ keping adalah salah satu
+  // dari dua biaya terbesar per frame, dan keping bergerak sedikit sekali antar-frame, jadi
+  // bayangan yang tertinggal satu frame tidak terlihat. Rekaman tetap diperbarui tiap langkah.
   if (assemblyPhase === 'playing' || isRecordingStep || autoRotateEl.checked) {
-    renderer.shadowMap.needsUpdate = true;
+    shadowFrameCounter += 1;
+    const bigModel = explodeParts.length > BIG_MODEL_PART_COUNT;
+    if (!bigModel || isRecordingStep || shadowFrameCounter % 2 === 0) renderer.shadowMap.needsUpdate = true;
   }
 
   // frozen during the reveal sweep on purpose: the camera swings through several
@@ -9944,7 +9953,7 @@ function renderToCanvas(width, height, { transparent }) {
     // the renderer setup), so without this the export bakes in whatever shadows were last
     // drawn — at a different resolution and, if anything moved since, in the wrong places.
     renderer.shadowMap.needsUpdate = true;
-    renderScene();
+    renderScene(true);
 
     const out = document.createElement('canvas');
     out.width = width;
@@ -10442,6 +10451,12 @@ window.addEventListener('blur', () => driveKeys.clear());
 // Lewat EffectComposer; ukuran target mengikuti drawing buffer renderer tiap frame, jadi semua
 // jalur yang mengubah ukuran (preset rasio, rekaman, ekspor PNG, resize) tidak perlu diubah.
 // Ekspor PNG berlatar transparan melewatinya: OutputPass menulis alfa penuh.
+const AO_RESOLUTION_SCALE = 0.5;
+const AO_STILL_INTERVAL = 3;
+let aoFrameCounter = 0;
+let aoHasResult = false;
+const aoLastCameraMatrix = new THREE.Matrix4();
+const aoLastProjection = new THREE.Matrix4();
 let composer = null;
 let gtaoPass = null;
 const composerSize = new THREE.Vector2();
@@ -10460,6 +10475,37 @@ function ensureComposer() {
   renderer.getDrawingBufferSize(drawingBufferSize);
   gtaoPass = new GTAOPass(scene, camera, drawingBufferSize.x, drawingBufferSize.y);
   gtaoPass.output = GTAOPass.OUTPUT.Default;
+  // AO di SETENGAH resolusi: bayangannya lembut dan berfrekuensi rendah, jadi dihitung di
+  // seperempat piksel lalu di-upsample hampir tidak terlihat bedanya - sementara biayanya,
+  // yang dominan di jalur premium, turun sekitar 4x. Kanvas & MSAA tetap resolusi penuh.
+  const fullSetSize = gtaoPass.setSize.bind(gtaoPass);
+  gtaoPass.setSize = (w, h) => fullSetSize(Math.max(1, Math.round(w * AO_RESOLUTION_SCALE)), Math.max(1, Math.round(h * AO_RESOLUTION_SCALE)));
+  gtaoPass.setSize(drawingBufferSize.x, drawingBufferSize.y);
+  // AO dipakai ulang selama kamera DIAM: yang mahal adalah menggambar ulang seluruh model ke
+  // G-buffer, dan saat hanya keping yang bergerak (perakitan dengan kamera tetap) AO frame
+  // sebelumnya nyaris sama. Dihitung ulang tiap AO_STILL_INTERVAL frame; begitu kamera
+  // bergerak, atau saat merekam, tiap frame - supaya tidak ada bayangan AO yang "tertinggal".
+  const fullRender = gtaoPass.render.bind(gtaoPass);
+  gtaoPass.render = (r, writeBuffer, readBuffer, dt, mask) => {
+    camera.updateMatrixWorld();
+    const moved = !aoLastCameraMatrix.equals(camera.matrixWorld) || !aoLastProjection.equals(camera.projectionMatrix);
+    aoLastCameraMatrix.copy(camera.matrixWorld);
+    aoLastProjection.copy(camera.projectionMatrix);
+    aoFrameCounter += 1;
+    const recording = !!(mediaRecorder && mediaRecorder.state === 'recording');
+    if (moved || recording || aoFrameCounter % AO_STILL_INTERVAL === 0 || !aoHasResult) {
+      aoHasResult = true;
+      fullRender(r, writeBuffer, readBuffer, dt, mask);
+      return;
+    }
+    const target = gtaoPass.renderToScreen ? null : writeBuffer;
+    gtaoPass.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
+    gtaoPass.copyMaterial.blending = THREE.NoBlending;
+    gtaoPass.renderPass(r, gtaoPass.copyMaterial, target);
+    gtaoPass.blendMaterial.uniforms.intensity.value = gtaoPass.blendIntensity;
+    gtaoPass.blendMaterial.uniforms.tDiffuse.value = gtaoPass.pdRenderTarget.texture;
+    gtaoPass.renderPass(r, gtaoPass.blendMaterial, target);
+  };
   gtaoPass.blendIntensity = 1.35;
   // ?ao=1 di URL menampilkan buffer AO saja - untuk menala jari-jari dan kekuatannya.
   if (new URLSearchParams(location.search).get('ao') === '1') gtaoPass.output = GTAOPass.OUTPUT.Denoise;
@@ -10532,12 +10578,63 @@ function applyPremiumTransparency(root) {
 }
 if (premiumRenderEl) premiumRenderEl.addEventListener('change', () => applyPremiumTransparency(model));
 
-function renderScene() {
+// --- Premium ala viewport Blender: berat hanya saat diam ---
+//
+// Terukur (mobil 1198 keping, laptop ini): render biasa 26 fps saat merakit, premium 19 fps;
+// motor 48 keping diam: 47 vs 21 fps. Beban premium adalah beberapa pass layar penuh + AO,
+// dibayar setiap frame walau tidak ada yang berubah.
+// Jadi seperti viewport Blender: selama ada yang BERGERAK (merakit, kamera diputar, meja
+// putar, reveal, mode gerak, merekam) dipakai render biasa yang cepat; begitu diam beberapa
+// frame, satu frame premium digambar lalu DIBIARKAN di kanvas (preserveDrawingBuffer) tanpa
+// digambar ulang. Ringan saat bergerak, bagus saat berhenti, hampir gratis saat diam.
+// Warna hitam pekat & kaca bening adalah pengaturan material, jadi tetap berlaku saat bergerak.
+// "Premium juga saat bergerak" memakai premium di setiap frame, untuk GPU yang kuat.
+const PREMIUM_SETTLE_FRAMES = 4;
+const PREMIUM_REFRESH_MS = 1000; // jaring pengaman: perubahan yang tidak lewat event (tekstur selesai dimuat, dsb.)
+const premiumMotionEl = document.getElementById('premiumMotion');
+let premiumStillFrames = 0;
+let premiumFrameShown = false;
+let premiumLastFull = 0;
+const motionCamMatrix = new THREE.Matrix4();
+const motionProjMatrix = new THREE.Matrix4();
+function premiumInvalidate() { premiumFrameShown = false; premiumStillFrames = 0; }
+['input', 'change', 'pointerdown', 'pointerup', 'keydown', 'keyup', 'wheel'].forEach((t) => document.addEventListener(t, premiumInvalidate, true));
+window.addEventListener('resize', premiumInvalidate);
+function sceneIsMoving() {
+  camera.updateMatrixWorld();
+  const camMoved = !motionCamMatrix.equals(camera.matrixWorld) || !motionProjMatrix.equals(camera.projectionMatrix);
+  motionCamMatrix.copy(camera.matrixWorld);
+  motionProjMatrix.copy(camera.projectionMatrix);
+  return camMoved
+    || assemblyPhase === 'playing'
+    || revealActive
+    || autoRotateEl.checked
+    || (driveModeEl.checked && driveKeys.size > 0)
+    || !!(mediaRecorder && mediaRecorder.state === 'recording');
+}
+
+function renderScene(force = false) {
   // Latar disembunyikan hanya oleh ekspor PNG transparan; clear alpha tidak bisa dipakai
   // sebagai tanda karena renderer dibuat dengan alpha:true (nilainya 0 sepanjang waktu).
   if (!premiumRenderEl || !premiumRenderEl.checked || !skySphere.visible) {
     renderer.render(scene, camera);
     return;
+  }
+  if (!force) {
+    const moving = sceneIsMoving();
+    if (moving && !(premiumMotionEl && premiumMotionEl.checked)) {
+      premiumInvalidate();
+      renderer.render(scene, camera);
+      return;
+    }
+    if (!moving) {
+      premiumStillFrames += 1;
+      if (premiumFrameShown && performance.now() - premiumLastFull < PREMIUM_REFRESH_MS) return;
+      if (!premiumFrameShown && premiumStillFrames < PREMIUM_SETTLE_FRAMES) {
+        renderer.render(scene, camera);
+        return;
+      }
+    }
   }
   ensureComposer();
   renderer.getDrawingBufferSize(drawingBufferSize);
@@ -10549,10 +10646,12 @@ function renderScene() {
   // keping maupun set 3000 keping.
   if (gtaoScale !== modelMaxDim) {
     gtaoScale = modelMaxDim;
-    gtaoPass.updateGtaoMaterial({ radius: Math.max(modelMaxDim * 0.12, 4), distanceExponent: 1.0, thickness: Math.max(modelMaxDim * 0.05, 2), scale: 2.2, samples: 16 });
-    gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 10, rings: 3, samples: 16 });
+    gtaoPass.updateGtaoMaterial({ radius: Math.max(modelMaxDim * 0.12, 4), distanceExponent: 1.0, thickness: Math.max(modelMaxDim * 0.05, 2), scale: 2.2, samples: 8 });
+    gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 8, rings: 2, samples: 12 });
   }
   composer.render();
+  premiumFrameShown = true;
+  premiumLastFull = performance.now();
 }
 
 function renderFrame() {
