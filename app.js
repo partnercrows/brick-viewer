@@ -5454,13 +5454,23 @@ function settleAssembled() {
 const playPauseIconEl = playPauseBtn.querySelector('.playPauseIcon');
 function updatePlayPauseButton() {
   const playing = assemblyPhase === 'playing';
-  // Karakter jeda ditulis dua kali (bukan satu glyph "pause" resmi Unicode) karena
-  // dukungan font untuk glyph itu tidak semenyeluruh dua batang biasa — konsisten dengan
-  // simbol lain di baris ikon (■ untuk Stop, dst.) yang juga dipilih karena tersedia di
-  // hampir semua font, bukan yang paling "resmi" secara Unicode.
-  playPauseIconEl.textContent = playing ? '❚❚' : '▶';
-  playPauseBtn.classList.toggle('is-playing', playing);
   const label = playing ? 'Jeda' : 'Mulai rakit';
+  // Kalau HTML yang ter-cache di browser lebih lama dari app.js ini (server lama tanpa
+  // header no-cache, atau reload yang setengah-setengah), .playPauseIcon bisa saja belum
+  // ada di markup. Sebelum ada penjagaan ini, .textContent pada null MELEMPAR ERROR di sini
+  // dan menghentikan sisa fungsi klik lebih awal — play/jeda jadi terlihat "tidak terjadi
+  // apa-apa" padahal assemblyPhase-nya sendiri sudah berubah benar di baris sebelumnya.
+  // Fallback ke teks polos supaya tombolnya tetap jujur soal statusnya apa pun keadaan HTML-nya.
+  if (playPauseIconEl) {
+    // Karakter jeda ditulis dua kali (bukan satu glyph "pause" resmi Unicode) karena
+    // dukungan font untuk glyph itu tidak semenyeluruh dua batang biasa — konsisten dengan
+    // simbol lain di baris ikon (■ untuk Stop, dst.) yang juga dipilih karena tersedia di
+    // hampir semua font, bukan yang paling "resmi" secara Unicode.
+    playPauseIconEl.textContent = playing ? '❚❚' : '▶';
+  } else {
+    playPauseBtn.textContent = label;
+  }
+  playPauseBtn.classList.toggle('is-playing', playing);
   playPauseBtn.title = label;
   playPauseBtn.setAttribute('aria-label', label);
 }
