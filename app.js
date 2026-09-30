@@ -6018,6 +6018,14 @@ function commitPendingImport() {
   pendingImport = null;
   importPreviewBarEl.style.display = 'none';
 
+  // KEBOCORAN MEMORI YANG DIPERBAIKI: model lama sudah dilepas dari scene di
+  // presentImportPreview() (rotationPivot.remove(model)), tapi geometry/material GPU-nya
+  // tidak pernah di-dispose() - Three.js tidak membebaskannya otomatis hanya karena
+  // referensi JS-nya hilang. Efeknya baru terasa setelah beberapa kali ganti model dalam
+  // satu tab (persis yang terjadi sepanjang sesi ini): tiap model lama menumpuk di memori
+  // GPU tanpa pernah dibersihkan, sampai akhirnya model KECIL sekalipun terasa berat.
+  if (model) disposeObjectResources(model);
+
   currentModelFileName = recordingBaseName;
   setLoadedModelLabel(fileLabel);
   selectedParts.clear();
