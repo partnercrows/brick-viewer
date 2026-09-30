@@ -1407,6 +1407,16 @@ function setEdgesVisible(root, visible) {
 const BRICK_CLEARCOAT = 0.6;
 const BRICK_CLEARCOAT_ROUGHNESS = 0.15;
 
+// Setiap brick warna sama, sebelum ini, memakai satu material yang identik bit-per-bit —
+// itu yang membuatnya kelihatan "render", bukan foto mainan asli. Batch plastik ABS
+// sungguhan punya variasi halus antar-keping (cetakan yang sedikit aus, kondisi
+// penyimpanan, dst): kilaunya tidak seragam sempurna dan warnanya tidak identik 100%.
+// Jitter kecil dan ACAK PER MESH (bukan per warna) meniru itu — cukup untuk memecah
+// kesan "dicat rata", terlalu kecil untuk terlihat sebagai warna yang salah.
+const MATERIAL_ROUGHNESS_JITTER = 0.05;
+const MATERIAL_LIGHTNESS_JITTER = 0.035;
+const _jitterHsl = { h: 0, s: 0, l: 0 };
+
 // Runs once right after a model is loaded/committed, before any selection/recolor pass
 // has a chance to lazily snapshot `mesh.material` into userData.originalMaterial/
 // baseMaterial (setPartHighlighted/applyColorToPart/applyColorTheme). As long as this
@@ -1431,6 +1441,20 @@ function upgradeMaterialsToClearcoat(root) {
       });
       phys.clearcoat = BRICK_CLEARCOAT;
       phys.clearcoatRoughness = BRICK_CLEARCOAT_ROUGHNESS;
+      // Krom/metalik dilewati: variasi kilau di situ justru terbaca sebagai cacat, bukan
+      // tekstur alami. Disimpan di userData (bukan diserap langsung ke roughness) karena
+      // applyMaterialFinish() menimpa roughness tiap kali slider Glossy/Doff digeser —
+      // offsetnya harus ikut ditambahkan lagi di sana, bukan hilang begitu slider disentuh.
+      if (phys.metalness < 0.3) {
+        node.userData.roughnessJitter = (Math.random() - 0.5) * 2 * MATERIAL_ROUGHNESS_JITTER;
+        if (phys.color) {
+          phys.color.getHSL(_jitterHsl);
+          _jitterHsl.l = THREE.MathUtils.clamp(
+            _jitterHsl.l + (Math.random() - 0.5) * 2 * MATERIAL_LIGHTNESS_JITTER, 0, 1
+          );
+          phys.color.setHSL(_jitterHsl.h, _jitterHsl.s, _jitterHsl.l);
+        }
+      }
       m.dispose();
       return phys;
     };
@@ -1444,8 +1468,13 @@ function upgradeMaterialsToClearcoat(root) {
 function applyMaterialFinish(root, roughness) {
   root.traverse((node) => {
     if (!node.isMesh) return;
+    // Jitter per-mesh (lihat upgradeMaterialsToClearcoat) ditambahkan di atas nilai
+    // slider, bukan ditimpa — kalau tidak, tiap geser Glossy/Doff akan menyeragamkan
+    // roughness lagi dan variasi antar-keping yang sengaja dibuat langsung hilang.
+    const jitter = node.userData.roughnessJitter || 0;
+    const finalRoughness = THREE.MathUtils.clamp(roughness + jitter, 0.02, 1);
     const touch = (m) => {
-      if (m && 'roughness' in m) m.roughness = roughness;
+      if (m && 'roughness' in m) m.roughness = finalRoughness;
     };
     (Array.isArray(node.material) ? node.material : [node.material]).forEach(touch);
     ['baseMaterial', 'originalMaterial'].forEach((key) => {
