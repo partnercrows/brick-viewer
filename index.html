@@ -229,7 +229,16 @@
     .tabPanel { gap: 8px; }
     #quickActions { display: flex; flex-direction: column; gap: 6px; }
     .mainActions button { padding: 9px 8px; }
-    .mainActions #playPauseAssembly { flex: 1.4; }
+    .mainActions #reelsRecord { flex: 1; }
+    /* Bulat & ikonik, seperti tombol play pemutar video — bukan tombol lebar bertulisan,
+       supaya aksi paling sering dipakai (mulai/jeda rakit) langsung kelihatan sebagai SATU
+       gerakan jari, bukan kalimat yang harus dibaca dulu. */
+    .playPauseBtn {
+      flex: 0 0 auto; width: 52px; height: 52px; padding: 0; border-radius: 50%;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .playPauseIcon { font-size: 20px; line-height: 1; transform: translateX(1px); }
+    .playPauseBtn.is-playing .playPauseIcon { transform: none; }
     .iconRow { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; }
     .iconRow button { padding: 5px 2px; font-size: 11px; white-space: nowrap; }
     .selectionRow { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: #5b6774; }
@@ -330,7 +339,7 @@
            harus digulir jauh sebelum sampai ke pengaturan. -->
       <div id="quickActions">
         <div class="btn-row mainActions">
-          <button id="playPauseAssembly" class="btn-primary">Mulai rakit</button>
+          <button id="playPauseAssembly" class="btn-primary playPauseBtn" title="Mulai rakit" aria-label="Mulai rakit"><span class="playPauseIcon">&#9658;</span></button>
           <button id="reelsRecord" class="btn-secondary" title="Potret 9:16, objek di tengah, lalu rekam sambil merakit. Tekan lagi untuk berhenti.">&#9679; Reels 9:16</button>
         </div>
         <div class="iconRow">

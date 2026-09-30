@@ -5451,8 +5451,18 @@ function settleAssembled() {
   updatePlayPauseButton();
 }
 
+const playPauseIconEl = playPauseBtn.querySelector('.playPauseIcon');
 function updatePlayPauseButton() {
-  playPauseBtn.textContent = assemblyPhase === 'playing' ? 'Jeda' : 'Mulai rakit';
+  const playing = assemblyPhase === 'playing';
+  // Karakter jeda ditulis dua kali (bukan satu glyph "pause" resmi Unicode) karena
+  // dukungan font untuk glyph itu tidak semenyeluruh dua batang biasa — konsisten dengan
+  // simbol lain di baris ikon (■ untuk Stop, dst.) yang juga dipilih karena tersedia di
+  // hampir semua font, bukan yang paling "resmi" secara Unicode.
+  playPauseIconEl.textContent = playing ? '❚❚' : '▶';
+  playPauseBtn.classList.toggle('is-playing', playing);
+  const label = playing ? 'Jeda' : 'Mulai rakit';
+  playPauseBtn.title = label;
+  playPauseBtn.setAttribute('aria-label', label);
 }
 
 // --- Procedurally synthesized sound effects (Web Audio API, no external audio file) ---
