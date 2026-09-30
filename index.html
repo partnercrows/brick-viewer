@@ -29,6 +29,13 @@
     }
     #canvasFrame { position: relative; }
     #canvasFrame canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+    /* Vignette produk-shot - lihat komentar di markup-nya soal kenapa ini CSS, bukan WebGL. */
+    #vignetteOverlay {
+      position: fixed; inset: 0; pointer-events: none; z-index: 5;
+      opacity: 0;
+      background: radial-gradient(ellipse 115% 100% at 50% 50%, transparent 28%, rgba(0,0,0,0.26) 85%);
+    }
+    #viewer.premium-look #vignetteOverlay { opacity: 1; }
 
     #panel {
       --panel-bg-alpha: 0.72;
@@ -291,6 +298,12 @@
 <body>
   <div id="viewer">
     <div id="canvasFrame"></div>
+    <!-- Vignette produk-shot: SENGAJA CSS, bukan pass WebGL. Ini overlay yang selalu sama
+         entah renderScene() sedang lewat composer atau renderer.render() langsung, jadi
+         tidak pernah ikut mati-nyala saat jalur render berpindah (itu penyebab flicker warna
+         waktu orbit sebelumnya). Nyala/mati lewat kelas .on di #viewer, bukan display, biar
+         transisinya sendiri juga tidak "meng-klik". -->
+    <div id="vignetteOverlay"></div>
     <!-- Gayanya ada di ui-bricks.css, satu definisi dipakai bersama editor.html. -->
     <div id="loadingOverlay" style="display:none;">
       <div class="card">

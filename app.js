@@ -10567,22 +10567,6 @@ function ensureComposer() {
   // bergerak, atau saat merekam, tiap frame - supaya tidak ada bayangan AO yang "tertinggal".
   const fullRender = gtaoPass.render.bind(gtaoPass);
   gtaoPass.render = (r, writeBuffer, readBuffer, dt, mask) => {
-    // Motion berat (lihat skipAoThisFrame di renderScene): lewati AO SEPENUHNYA - tidak ada
-    // render G-buffer normal/depth sama sekali, yang justru bagian termahalnya, bukan cuma
-    // dilewati langkah denoise-nya. Hasilnya cuma menyalin beauty pass apa adanya, secepat
-    // renderer.render() langsung - tapi tetap lewat composer, jadi vignette/kurva kontras di
-    // pass sesudahnya TIDAK PERNAH berhenti nyala. Itu kuncinya: sebelum ini, motion berat
-    // melompat balik ke renderer.render(scene,camera) MENTAH (tanpa vignette/kontras sama
-    // sekali), lalu balik ke composer penuh begitu kamera berhenti - dua tampilan yang beda
-    // jauh berganti-ganti persis saat orbit sedikit tersendat (memang selalu begitu, tangan
-    // manusia jarang menggeser mouse benar-benar tanpa jeda) terlihat sebagai flicker warna.
-    if (skipAoThisFrame) {
-      const target = gtaoPass.renderToScreen ? null : writeBuffer;
-      gtaoPass.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
-      gtaoPass.copyMaterial.blending = THREE.NoBlending;
-      gtaoPass.renderPass(r, gtaoPass.copyMaterial, target);
-      return;
-    }
     camera.updateMatrixWorld();
     const moved = !aoLastCameraMatrix.equals(camera.matrixWorld) || !aoLastProjection.equals(camera.projectionMatrix);
     aoLastCameraMatrix.copy(camera.matrixWorld);
@@ -10615,23 +10599,15 @@ function ensureComposer() {
     fragmentShader: 'uniform sampler2D tDiffuse; varying vec2 vUv; void main() { gl_FragColor = vec4(texture2D(tDiffuse, vUv).rgb, 1.0); }',
   }));
   composer.addPass(new OutputPass());
-  // Penyelesaian foto produk, dalam ruang tampilan (setelah OutputPass): kontras kurva-S
-  // ringan supaya gelapnya dalam, dan vignette halus yang menggelapkan pinggir bingkai -
-  // latar studio yang tidak rata itulah yang membuat objek terasa "di depan kamera".
-  composer.addPass(new ShaderPass({
-    uniforms: { tDiffuse: { value: null } },
-    vertexShader: 'varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: [
-      'uniform sampler2D tDiffuse; varying vec2 vUv;',
-      'void main() {',
-      '  vec3 c = texture2D(tDiffuse, vUv).rgb;',
-      '  c = mix(c, c * c * (3.0 - 2.0 * c), 0.35);',
-      '  float d = length((vUv - 0.5) * vec2(1.15, 1.0));',
-      '  c *= mix(1.0, 0.74, smoothstep(0.28, 0.85, d));',
-      '  gl_FragColor = vec4(c, 1.0);',
-      '}',
-    ].join('\n'),
-  }));
+  // Vignette + kurva kontras PINDAH ke overlay CSS di atas kanvas (lihat #vignetteOverlay),
+  // bukan pass WebGL lagi. Alasannya bukan soal tampilan - dua alasan performa/konsistensi:
+  // 1) CSS itu berlaku SAMA baik lewat jalur composer penuh maupun renderer.render() mentah,
+  //    jadi tampilannya tidak lagi berganti-ganti saat renderScene() melompat antar-jalur -
+  //    itu yang sebelumnya terlihat sebagai flicker warna saat orbit tersendat.
+  // 2) Karena tampilannya sudah konsisten tanpa bantuan WebGL, jalur berat (motion yang
+  //    dianggap terlalu lambat untuk premium) bisa melompat PENUH ke renderer.render() lagi
+  //    (bukan cuma melewati AO tapi tetap lewat composer) - jauh lebih ringan saat orbit,
+  //    sesuai keluhan "berat sekali ketika perpindahan orbit kamera".
 }
 // Di composer, keping transparan di-blend dalam ruang LINEAR lalu baru di-tonemap; digambar
 // langsung, blending terjadi setelah konversi sRGB. Opasitas yang sama (LDraw: 50% untuk
@@ -10673,6 +10649,16 @@ function applyPremiumTransparency(root) {
   });
 }
 if (premiumRenderEl) premiumRenderEl.addEventListener('change', () => applyPremiumTransparency(model));
+
+// Vignette produk-shot: overlay CSS (lihat #vignetteOverlay), bukan pass WebGL - lihat
+// penjelasan di dekat ensureComposer() soal kenapa. Nyala/mati ikut checkbox premium saja,
+// tidak ikut moving/still, supaya tidak pernah berkedip saat renderScene() berganti jalur.
+const viewerEl = document.getElementById('viewer');
+function syncPremiumLook() {
+  if (viewerEl) viewerEl.classList.toggle('premium-look', !!(premiumRenderEl && premiumRenderEl.checked));
+}
+if (premiumRenderEl) premiumRenderEl.addEventListener('change', syncPremiumLook);
+syncPremiumLook();
 
 // --- Premium ala viewport Blender: berat hanya saat diam ---
 //
@@ -10743,9 +10729,17 @@ function sceneIsMoving() {
 // mentah: dua pipeline itu tampilannya beda (vignette + kurva kontras cuma ada di composer),
 // dan berganti-ganti di antara keduanya persis saat orbit sedikit tersendat (wajar - tangan
 // manusia jarang menggeser mouse tanpa jeda sama sekali) terlihat sebagai warna yang
-// berkedip/flicker. Sekarang composer SELALU dipakai begitu render premium menyala; yang
-// berubah cuma AO-nya dihitung ulang atau tidak, bukan seluruh tampilannya.
-let skipAoThisFrame = false;
+// berkedip/flicker.
+//
+// Percobaan pertama membuat composer SELALU jalan (hanya AO yang dilewati saat berat) - itu
+// memang menghapus flicker-nya, tapi composer sendiri (target MSAA + beberapa render pass
+// tambahan) jauh lebih berat daripada renderer.render() langsung, jadi orbit di model/
+// perangkat yang tadinya lari ke jalur cepat sekarang malah terasa berat setiap saat, bukan
+// cuma sesaat. Perbaikan yang benar: pindahkan tampilan yang harus SELALU sama (vignette,
+// kontras - lihat #vignetteOverlay) ke CSS di atas kanvas, supaya konsisten tanpa peduli
+// jalur render mana yang dipakai per frame - baru SETELAH itu jalur berat boleh melompat
+// penuh ke renderer.render(), seringan sebelumnya, karena flicker-nya sudah tidak ada lagi
+// alasan untuk muncul (CSS-nya tidak pernah mati-nyala).
 function renderScene(force = false) {
   // Latar disembunyikan hanya oleh ekspor PNG transparan; clear alpha tidak bisa dipakai
   // sebagai tanda karena renderer dibuat dengan alpha:true (nilainya 0 sepanjang waktu).
@@ -10753,12 +10747,15 @@ function renderScene(force = false) {
     renderer.render(scene, camera);
     return;
   }
-  skipAoThisFrame = false;
   if (!force) {
     const moving = sceneIsMoving();
     if (moving) {
       const forced = !!(premiumMotionEl && premiumMotionEl.checked);
-      if (!forced && premiumMotionState === 'off') skipAoThisFrame = true;
+      if (!forced && premiumMotionState === 'off') {
+        premiumInvalidate();
+        renderer.render(scene, camera);
+        return;
+      }
       if (!forced) notePremiumMotionFrame();
     } else {
       premiumMotionLastTime = 0;
@@ -10766,10 +10763,10 @@ function renderScene(force = false) {
     if (!moving) {
       premiumStillFrames += 1;
       if (premiumFrameShown && performance.now() - premiumLastFull < PREMIUM_REFRESH_MS) return;
-      // Beberapa frame pertama setelah kamera berhenti: AO tetap dilewati sebentar (murah),
-      // supaya berhenti sesaat lalu bergerak lagi (umum saat orbit) tidak memicu satu
-      // komputasi AO penuh yang langsung terbuang begitu gerak lagi.
-      if (!premiumFrameShown && premiumStillFrames < PREMIUM_SETTLE_FRAMES) skipAoThisFrame = true;
+      if (!premiumFrameShown && premiumStillFrames < PREMIUM_SETTLE_FRAMES) {
+        renderer.render(scene, camera);
+        return;
+      }
     }
   }
   ensureComposer();
