@@ -5565,6 +5565,16 @@ const BUILTIN_SOUNDS = {
   pop1: 'audio/pop1.mp3',
   pop2: 'audio/pop2.mp3',
   pop3: 'audio/pop3.mp3',
+  // pop4-pop9: disintesis sendiri (noise tersaring + nada rendah melengkung turun, dengan
+  // ekor lebih lembut dan sedikit kehangatan lewat soft-clip), bukan rekaman - supaya tidak
+  // ada pertanyaan lisensi, dan supaya karakternya bisa ditala langsung ke arah "lebih ASMR"
+  // (bulat, memuaskan) yang diminta, bukan sekadar klik tajam. Lihat scripts/gen-pop-sounds.py.
+  pop4: 'audio/pop4.mp3',
+  pop5: 'audio/pop5.mp3',
+  pop6: 'audio/pop6.mp3',
+  pop7: 'audio/pop7.mp3',
+  pop8: 'audio/pop8.mp3',
+  pop9: 'audio/pop9.mp3',
   fairydust: 'audio/Fairy Dust.mp3',
   wow: 'audio/Wow.mp3',
 };
@@ -5581,7 +5591,7 @@ function playCustomSound(ctx, choiceValue, startTime = ctx.currentTime, output =
   // clicking together, instead of one identical sound repeated for every part
   let key = choiceValue;
   if (key === 'pop-mix') {
-    const pool = ['pop1', 'pop2', 'pop3'].filter((k) => customSounds.has(k));
+    const pool = ['pop1', 'pop2', 'pop3', 'pop4', 'pop5', 'pop6', 'pop7', 'pop8', 'pop9'].filter((k) => customSounds.has(k));
     if (!pool.length) return false;
     key = pool[Math.floor(Math.random() * pool.length)];
   }
@@ -10557,6 +10567,22 @@ function ensureComposer() {
   // bergerak, atau saat merekam, tiap frame - supaya tidak ada bayangan AO yang "tertinggal".
   const fullRender = gtaoPass.render.bind(gtaoPass);
   gtaoPass.render = (r, writeBuffer, readBuffer, dt, mask) => {
+    // Motion berat (lihat skipAoThisFrame di renderScene): lewati AO SEPENUHNYA - tidak ada
+    // render G-buffer normal/depth sama sekali, yang justru bagian termahalnya, bukan cuma
+    // dilewati langkah denoise-nya. Hasilnya cuma menyalin beauty pass apa adanya, secepat
+    // renderer.render() langsung - tapi tetap lewat composer, jadi vignette/kurva kontras di
+    // pass sesudahnya TIDAK PERNAH berhenti nyala. Itu kuncinya: sebelum ini, motion berat
+    // melompat balik ke renderer.render(scene,camera) MENTAH (tanpa vignette/kontras sama
+    // sekali), lalu balik ke composer penuh begitu kamera berhenti - dua tampilan yang beda
+    // jauh berganti-ganti persis saat orbit sedikit tersendat (memang selalu begitu, tangan
+    // manusia jarang menggeser mouse benar-benar tanpa jeda) terlihat sebagai flicker warna.
+    if (skipAoThisFrame) {
+      const target = gtaoPass.renderToScreen ? null : writeBuffer;
+      gtaoPass.copyMaterial.uniforms.tDiffuse.value = readBuffer.texture;
+      gtaoPass.copyMaterial.blending = THREE.NoBlending;
+      gtaoPass.renderPass(r, gtaoPass.copyMaterial, target);
+      return;
+    }
     camera.updateMatrixWorld();
     const moved = !aoLastCameraMatrix.equals(camera.matrixWorld) || !aoLastProjection.equals(camera.projectionMatrix);
     aoLastCameraMatrix.copy(camera.matrixWorld);
@@ -10712,6 +10738,14 @@ function sceneIsMoving() {
     || !!(mediaRecorder && mediaRecorder.state === 'recording');
 }
 
+// Dibaca oleh gtaoPass.render() yang di-override di ensureComposer() - lihat penjelasan
+// di situ soal KENAPA ini harus tetap lewat composer, bukan melompat ke renderer.render()
+// mentah: dua pipeline itu tampilannya beda (vignette + kurva kontras cuma ada di composer),
+// dan berganti-ganti di antara keduanya persis saat orbit sedikit tersendat (wajar - tangan
+// manusia jarang menggeser mouse tanpa jeda sama sekali) terlihat sebagai warna yang
+// berkedip/flicker. Sekarang composer SELALU dipakai begitu render premium menyala; yang
+// berubah cuma AO-nya dihitung ulang atau tidak, bukan seluruh tampilannya.
+let skipAoThisFrame = false;
 function renderScene(force = false) {
   // Latar disembunyikan hanya oleh ekspor PNG transparan; clear alpha tidak bisa dipakai
   // sebagai tanda karena renderer dibuat dengan alpha:true (nilainya 0 sepanjang waktu).
@@ -10719,15 +10753,12 @@ function renderScene(force = false) {
     renderer.render(scene, camera);
     return;
   }
+  skipAoThisFrame = false;
   if (!force) {
     const moving = sceneIsMoving();
     if (moving) {
       const forced = !!(premiumMotionEl && premiumMotionEl.checked);
-      if (!forced && premiumMotionState === 'off') {
-        premiumInvalidate();
-        renderer.render(scene, camera);
-        return;
-      }
+      if (!forced && premiumMotionState === 'off') skipAoThisFrame = true;
       if (!forced) notePremiumMotionFrame();
     } else {
       premiumMotionLastTime = 0;
@@ -10735,10 +10766,10 @@ function renderScene(force = false) {
     if (!moving) {
       premiumStillFrames += 1;
       if (premiumFrameShown && performance.now() - premiumLastFull < PREMIUM_REFRESH_MS) return;
-      if (!premiumFrameShown && premiumStillFrames < PREMIUM_SETTLE_FRAMES) {
-        renderer.render(scene, camera);
-        return;
-      }
+      // Beberapa frame pertama setelah kamera berhenti: AO tetap dilewati sebentar (murah),
+      // supaya berhenti sesaat lalu bergerak lagi (umum saat orbit) tidak memicu satu
+      // komputasi AO penuh yang langsung terbuang begitu gerak lagi.
+      if (!premiumFrameShown && premiumStillFrames < PREMIUM_SETTLE_FRAMES) skipAoThisFrame = true;
     }
   }
   ensureComposer();
