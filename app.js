@@ -8288,7 +8288,11 @@ function applyOrbitSweepRatchet(outViewDir) {
 // stepSimulation() like everything else, so it plays identically live and while
 // recording (and since recording no longer auto-stops on completion, this reveal
 // gets captured automatically too, for free).
-let revealStopDuration = 1.1; // seconds per angle; paced from pieceSpeed
+// Tetap, TIDAK tergantung kecepatan rakit (pieceSpeed): reveal adalah sapuan showcase di
+// akhir, bukan bagian dari animasi perakitan - orang menontonnya sama saja apakah rakitnya
+// dipercepat atau diperlambat, dan sapuan yang ikut berubah kecepatan terasa terburu-buru
+// atau lambat tanpa alasan. 1.4 detik per sudut dipilih agar tetap terasa mulus dan mewah.
+const REVEAL_STOP_DURATION = 1.4; // detik per sudut, tetap
 const REVEAL_ANGLES = [
   new THREE.Vector3(1, 0.6, 1),
   new THREE.Vector3(-1, 0.5, 1),
@@ -8304,8 +8308,6 @@ function startRevealSequence() {
   if (!revealEnabledEl.checked || !model) return;
   revealActive = true;
   revealElapsed = 0;
-  // pieceSpeed is duration per piece: slower assembly produces a slower reveal too.
-  revealStopDuration = THREE.MathUtils.clamp(perPartDuration * 1.8, 0.75, 2.4);
   // keep whatever camera distance/zoom the follow-cam (or the user's own manual
   // framing) left us at during assembly, instead of resetting to a fixed wide
   // "auto-fit" distance — a close cinematic follow shouldn't suddenly zoom out just
@@ -8318,7 +8320,7 @@ const revealDir = new THREE.Vector3();
 function stepReveal(dt) {
   if (!revealActive) return;
   revealElapsed += dt;
-  const totalDuration = revealStopDuration * (REVEAL_ANGLES.length - 1);
+  const totalDuration = REVEAL_STOP_DURATION * (REVEAL_ANGLES.length - 1);
   const center = new THREE.Box3().setFromObject(model).getCenter(new THREE.Vector3());
 
   if (revealElapsed >= totalDuration) {
@@ -8331,7 +8333,7 @@ function stepReveal(dt) {
     return;
   }
 
-  const segment = revealElapsed / revealStopDuration;
+  const segment = revealElapsed / REVEAL_STOP_DURATION;
   const idx = Math.min(Math.floor(segment), REVEAL_ANGLES.length - 2);
   const localT = THREE.MathUtils.clamp(segment - idx, 0, 1);
   const eased = easeAssembly(localT);
