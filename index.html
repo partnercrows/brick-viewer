@@ -428,8 +428,8 @@
           <span>Terang</span>
         </div>
         <label class="row" title="Ambient occlusion: sela antar-brick dan titik sentuh ke lantai menggelap, seperti render produk. Lebih berat di HP.">Render premium (AO) <input id="premiumRender" type="checkbox" checked /></label>
-        <label class="row" title="Premium di setiap frame, juga saat merakit, memutar kamera, dan merekam. Butuh GPU kuat; di laptop/HP biasa animasi jadi berat.">Premium juga saat bergerak <input id="premiumMotion" type="checkbox" /></label>
-        <div class="hint explain">Bawaannya seperti viewport Blender: selama ada yang bergerak dipakai render cepat, dan begitu berhenti tampilan premium muncul. Centang ini supaya video rekaman juga ber-AO &mdash; hanya kalau GPU-nya kuat, karena tiap frame jadi jauh lebih berat.</div>
+        <label class="row" title="Tanpa centang: premium saat bergerak dipakai OTOMATIS selama perangkat masih lancar (sekitar 30 fps ke atas), dan turun ke render cepat untuk model yang terlalu berat. Dicentang: selalu premium, walau jadi berat.">Selalu premium saat bergerak <input id="premiumMotion" type="checkbox" /></label>
+        <div class="hint explain">Bawaannya otomatis: selama merakit atau memutar kamera, tampilan premium dipakai bila perangkat masih lancar (sekitar 30 fps ke atas); model yang terlalu berat turun ke render cepat, lalu tampil premium lagi begitu berhenti. Centang ini untuk memaksa premium di setiap frame, walau jadi berat.</div>
         <label class="row">Tampilkan garis tepi <input id="showEdges" type="checkbox" /></label>
         <div class="hint explain" id="showEdgesHint">Garis tepi digambar sebagai objek terpisah dari setiap brick: pada model besar ini menaikkan draw call hampir tiga kali lipat (Vespa 1057 part: 1064 → 3150).</div>
           </div>

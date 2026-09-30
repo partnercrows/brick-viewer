@@ -6005,6 +6005,7 @@ function commitPendingImport() {
   setEdgesVisible(group, showEdgesEl.checked);
   upgradeMaterialsToClearcoat(group);
   applyPremiumTransparency(group);
+  resetPremiumMotionBudget();
   applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
   if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
   frameModel(group);
@@ -10598,6 +10599,35 @@ let premiumLastFull = 0;
 const motionCamMatrix = new THREE.Matrix4();
 const motionProjMatrix = new THREE.Matrix4();
 function premiumInvalidate() { premiumFrameShown = false; premiumStillFrames = 0; }
+
+// Premium saat bergerak, OTOMATIS menurut kemampuan perangkat. Terukur di laptop ini: motor
+// 48 keping merakit 38 fps dengan AO (115 tanpa) - masih mulus - sedangkan mobil 1198 keping
+// tidak. Jadi tiap model dicoba dulu: selama bergerak dipakai premium sambil mengukur jarak
+// antar-frame; kalau rata-ratanya lebih lambat dari ~30 fps, model itu turun ke render cepat
+// sampai model berikutnya dimuat. Selama tetap cepat, pemantauannya terus berjalan.
+const PREMIUM_MOTION_MAX_FRAME_MS = 34;
+const PREMIUM_MOTION_WINDOW = 40;
+let premiumMotionState = 'probe'; // 'probe' | 'on' | 'off'
+let premiumMotionLastTime = 0;
+const premiumMotionSamples = [];
+function resetPremiumMotionBudget() {
+  premiumMotionState = 'probe';
+  premiumMotionSamples.length = 0;
+  premiumMotionLastTime = 0;
+}
+function notePremiumMotionFrame() {
+  const now = performance.now();
+  // Jeda panjang (tab tidak aktif, baru mulai bergerak) bukan ukuran kecepatan render.
+  if (premiumMotionLastTime && now - premiumMotionLastTime < 250) {
+    premiumMotionSamples.push(now - premiumMotionLastTime);
+    if (premiumMotionSamples.length > PREMIUM_MOTION_WINDOW) premiumMotionSamples.shift();
+    if (premiumMotionSamples.length === PREMIUM_MOTION_WINDOW) {
+      const avg = premiumMotionSamples.reduce((a, b) => a + b, 0) / premiumMotionSamples.length;
+      premiumMotionState = avg > PREMIUM_MOTION_MAX_FRAME_MS ? 'off' : 'on';
+    }
+  }
+  premiumMotionLastTime = now;
+}
 ['input', 'change', 'pointerdown', 'pointerup', 'keydown', 'keyup', 'wheel'].forEach((t) => document.addEventListener(t, premiumInvalidate, true));
 window.addEventListener('resize', premiumInvalidate);
 function sceneIsMoving() {
@@ -10622,10 +10652,16 @@ function renderScene(force = false) {
   }
   if (!force) {
     const moving = sceneIsMoving();
-    if (moving && !(premiumMotionEl && premiumMotionEl.checked)) {
-      premiumInvalidate();
-      renderer.render(scene, camera);
-      return;
+    if (moving) {
+      const forced = !!(premiumMotionEl && premiumMotionEl.checked);
+      if (!forced && premiumMotionState === 'off') {
+        premiumInvalidate();
+        renderer.render(scene, camera);
+        return;
+      }
+      if (!forced) notePremiumMotionFrame();
+    } else {
+      premiumMotionLastTime = 0;
     }
     if (!moving) {
       premiumStillFrames += 1;
