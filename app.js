@@ -1106,6 +1106,14 @@ function showLoading(text) {
   if (!loadingOverlayEl) return;
   loadingTextEl.textContent = text;
   loadingOverlayEl.style.display = 'grid';
+  // #loadingOverlay cuma menutupi viewport (#viewer), bukan #panel di sebelahnya - panel
+  // itu position:fixed terpisah, jadi setiap tombol di dalamnya tetap bisa diklik selama
+  // model masih dimuat. Mengeklik "Mulai rakit"/"Ganti Warna"/dst. di tengah proses parsing
+  // menyentuh `model`/`explodeParts` yang belum sepenuhnya siap - itulah salah satu jalan
+  // menuju state yang aneh (rakitan tidak maju, atau macet di tengah). Panel diredupkan
+  // sekaligus dikunci sampai hideLoading() memanggil balik.
+  panelEl.classList.add('is-loading-model');
+  panelEl.setAttribute('inert', '');
   // LDrawLoader tidak melaporkan kemajuan per berkas, jadi bilahnya merayap menuju 90%
   // dan baru penuh saat parse selesai. Ini isyarat "masih bekerja", bukan klaim tahu
   // sudah sampai mana - karena itu ia tidak pernah sampai 100% sendiri.
@@ -1124,6 +1132,8 @@ function hideLoading() {
   loadingTicker = null;
   loadingBarEl.style.width = '100%';
   loadingOverlayEl.style.display = 'none';
+  panelEl.classList.remove('is-loading-model');
+  panelEl.removeAttribute('inert');
 }
 
 function frameCameraToBox(box) {

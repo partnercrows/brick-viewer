@@ -44,6 +44,11 @@
       font-size: 13px;
     }
     #panel.collapsed .panelBody { display: none; }
+    /* Selama model dimuat: seluruh panel dikunci (atribut [inert] menolak semua klik/fokus,
+       lihat showLoading()/hideLoading()) dan diredupkan supaya terlihat sengaja terkunci,
+       bukan sekadar tidak merespons. */
+    #panel.is-loading-model { opacity: 0.55; filter: saturate(0.6); }
+    #panel.is-loading-model, #panel.is-loading-model * { cursor: wait !important; }
 
     /* No cursor:pointer / user-select:none here: the header itself is not clickable —
        only the collapse button inside it is. Advertising a click that does nothing was
@@ -749,10 +754,17 @@
           host = group ? group.querySelector(':scope > summary') : null;
           if (!host) {
             // Penjelasan di puncak tab (mis. tentang preset): satu baris kecil sendiri.
-            host = document.createElement('div'); host.className = 'infoRow';
+            host = document.createElement('div'); host.className = 'infoRow tabIntroRow';
             host.textContent = 'Tentang tab ini';
             hint.insertAdjacentElement('beforebegin', host);
           }
+        } else if (host.classList.contains('tabIntroRow')) {
+          // Hint kedua (dst.) yang SAMA-SAMA berdiri di puncak tab (tanpa kontrol di
+          // atasnya) berjalan mundur melewati hint pertama dan mendarat di baris
+          // "Tentang tab ini" yang baru saja dibuat untuk hint pertama itu - tombolnya
+          // digabung ke situ juga, bukan membuat baris kosong baru tepat di bawahnya
+          // (sebelumnya begini: baris kedua muncul tanpa label, cuma tombol (i) sendirian,
+          // seolah dobel/tumpang tindih dengan baris pertama).
         } else if (host.matches('.field-row, label.row, .toggle-grid, .btn-row')) {
           // tempel di dalam baris
         } else if (host.matches('button, select, input, textarea, div')) {
