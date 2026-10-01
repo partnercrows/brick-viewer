@@ -10829,7 +10829,15 @@ function notePremiumMotionFrame() {
   }
   premiumMotionLastTime = now;
 }
-['input', 'change', 'pointerdown', 'pointerup', 'keydown', 'keyup', 'wheel'].forEach((t) => document.addEventListener(t, premiumInvalidate, true));
+// 'input'/'change' tetap di seluruh dokumen: itu menandakan SETELAN berubah (roughness,
+// exposure, warna latar, dst.), yang memang mengubah tampilannya - itu layak membatalkan
+// frame premium yang tersimpan. 'pointerdown'/'pointerup'/'wheel'/'keydown'/'keyup' SEBELUM
+// ini juga dipasang di seluruh dokumen, termasuk klik di PANEL kiri (tombol, dropdown, slider)
+// yang sama sekali tidak menggerakkan kamera atau mengubah scene - akibatnya AO menyala-mati
+// setiap kali mouse berpindah dari panel kembali ke model, terlihat seperti warna bayangan
+// "berpindah". Dibatasi ke kanvas saja, tempat orbit/zoom/mode-gerak sungguhan terjadi.
+['input', 'change'].forEach((t) => document.addEventListener(t, premiumInvalidate, true));
+['pointerdown', 'pointerup', 'keydown', 'keyup', 'wheel'].forEach((t) => renderer.domElement.addEventListener(t, premiumInvalidate, true));
 window.addEventListener('resize', premiumInvalidate);
 function sceneIsMoving() {
   camera.updateMatrixWorld();
