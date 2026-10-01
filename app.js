@@ -5114,15 +5114,21 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // build style, including Rain (see buildTierComparator for why height alone isn't
   // quite enough even there).
   const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
+  console.time('prepare:computeConnectionGraphs');
   const { supports: supportGraph, contacts: contactGraph } = computeConnectionGraphs(targetParts, medianDim);
+  console.timeEnd('prepare:computeConnectionGraphs');
+  console.time('prepare:verifyContactGraph');
   lastContactVerify = contactVerifyEnabled
     ? verifyContactGraph(targetParts, contactGraph, supportGraph)
     : { checked: 0, dropped: 0, ms: 0 };
+  console.timeEnd('prepare:verifyContactGraph');
   // Real joins, folded in on top of the box-derived graphs. Union by default, so this can
   // only add constraints — see mergeMatingIntoGraphs for why that matters here.
+  console.time('prepare:computeMatingGraph');
   const { matings, stats: matingStats } = connectorGraphMode === 'aabb'
     ? { matings: null, stats: null }
     : computeMatingGraph(targetParts);
+  console.timeEnd('prepare:computeMatingGraph');
   // Note the graph is computed for every mode except 'aabb' — 'axis' needs it too, for the
   // axes alone.
   const merge = mergeMatingIntoGraphs(targetParts, supportGraph, contactGraph, matings, connectorGraphMode);
