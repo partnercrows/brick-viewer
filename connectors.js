@@ -53,6 +53,18 @@ export function resolveLocalLdrawPath(relPath) {
   }
   if (LOCAL_LDRAW_FILES.has(`parts/${core}`)) return `parts/${core}`;
   if (LOCAL_LDRAW_FILES.has(`p/${core}`)) return `p/${core}`;
+  // A numbered subpart reference ("87079s01.dat") that reached here bare, its "s\" directory
+  // hint already stripped by a caller that only wants the basename (connectors.js's expand()
+  // does this for every child reference, to key leafKindCache/profileCache by basename).
+  // These files live in parts/s/, never parts/ or p/ directly — without this, EVERY part that
+  // uses this extremely common convention (most real parts do) misses the local bundle and
+  // falls through to 3-4 sequential CDN round-trips, one per part, serialized behind an 8-way
+  // concurrency cap: measured at 80s+ of near-frozen UI on a 164-part model whose every part
+  // this pattern applies to, for a file ensureConnectorProfiles had on disk the whole time.
+  if (/[^/]s\d+\.dat$/i.test(core)) {
+    const subpartCandidate = `parts/s/${core}`;
+    if (LOCAL_LDRAW_FILES.has(subpartCandidate)) return subpartCandidate;
+  }
   return null;
 }
 
@@ -190,8 +202,13 @@ async function fetchDat(ref) {
     }
     // Not bundled: try the same candidate folders on the mirror. Negatives are cached
     // alongside hits, so a part that is simply missing costs one round of requests per
-    // page rather than one per part instance.
-    for (const candidate of [`parts/${key}`, `p/${key}`, `parts/s/${key}`, key]) {
+    // page rather than one per part instance. A numbered subpart ("87079s01.dat") almost
+    // never lives anywhere but parts/s/ — tried first for that shape so the common case
+    // costs one round trip instead of three wasted ones ahead of the right folder.
+    const folders = /[^/]s\d+\.dat$/i.test(key)
+      ? [`parts/s/${key}`, `parts/${key}`, `p/${key}`, key]
+      : [`parts/${key}`, `p/${key}`, `parts/s/${key}`, key];
+    for (const candidate of folders) {
       try {
         const res = await fetch(`${CDN_ROOT}${candidate}`);
         if (res.ok) { stats.fetched++; stats.fromCdn++; return res.text(); }
