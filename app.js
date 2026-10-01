@@ -5969,7 +5969,17 @@ function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
 
   registerMpdSubfiles(text);
   const loader = new LDrawLoader(ldrawLoadingManager);
-  loader.smoothNormals = true;
+  // smoothNormals bikin permukaan lengkung (roda, slope, dll.) kelihatan mulus, bukan
+  // berfaset - tapi di dalam LDrawLoader itu sendiri ternyata jauh lebih mahal daripada
+  // kelihatannya: terukur pada mobil rally 1198 keping, loader.parse() 12,0 DETIK dengan
+  // smoothNormals menyala, turun ke 3,1 detik begitu dimatikan - beda 4x lipat, dan 12 detik
+  // mengunci thread utama cukup lama untuk memicu dialog "Page Unresponsive" dari browser.
+  // Model kecil/sedang parsingnya sudah cepat dengan atau tanpa ini, jadi dimatikan HANYA
+  // untuk model besar (pakai panjang teks LDraw sebagai penduga murah jumlah keping - jumlah
+  // part sungguhan baru diketahui SETELAH parse selesai, giliran yang terlambat untuk
+  // menentukan opsi SEBELUM parse dimulai).
+  const SMOOTH_NORMALS_TEXT_LIMIT = 70000;
+  loader.smoothNormals = text.length <= SMOOTH_NORMALS_TEXT_LIMIT;
   loader.setPartsLibraryPath(PARTS_LIBRARY_PATH);
 
   loader
@@ -5992,9 +6002,11 @@ function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
         populateColorSelect(ldrawColorPalette);
       }
 
+      console.time('import:loader.parse');
       loader.parse(
         text,
         (group) => {
+          console.timeEnd('import:loader.parse');
           hideLoading();
           group.rotation.x = Math.PI; // LDraw uses Y-down; flip for a natural upright view
           group.traverse((node) => {
@@ -6064,7 +6076,19 @@ function setLoadedModelLabel(name) {
   loadedModelNameEl.title = label;
 }
 
-function commitPendingImport() {
+// Model besar (ribuan keping, mis. mobil rally 1198 bagian): commitPendingImport() dulu
+// mengerjakan setup material, frameModel, DAN prepareAssembly (yang menghitung graf
+// sambungan antar-keping - bagian paling berat) semuanya dalam SATU tugas sinkron tanpa
+// jeda sedikit pun. Thread utama terkunci cukup lama untuk memicu dialog "Page Unresponsive"
+// dari browser sendiri - bukan macet sungguhan, tapi terasa persis seperti itu karena tidak
+// ada kesempatan bagi browser menggambar ulang (termasuk overlay loading yang sudah dikunci
+// lewat showLoading()) di tengah-tengahnya. Dipecah jadi beberapa tugas lewat yieldToMain()
+// di titik-titik wajar supaya browser sempat bernapas di antaranya.
+const yieldToMain = () => (typeof scheduler !== 'undefined' && scheduler.yield
+  ? scheduler.yield()
+  : new Promise((r) => setTimeout(r, 0)));
+
+async function commitPendingImport() {
   if (!pendingImport) return;
   const { group, fileLabel, recordingBaseName, text } = pendingImport;
   pendingImport = null;
@@ -6091,6 +6115,7 @@ function commitPendingImport() {
   currentAssemblyScope = null;
   model = group;
 
+  console.time('import:preparse-to-materials');
   setEdgesVisible(group, showEdgesEl.checked);
   upgradeMaterialsToClearcoat(group);
   applyPremiumTransparency(group);
@@ -6112,7 +6137,16 @@ function commitPendingImport() {
   // back by a different, unpredictable amount on every import, so a watermark set up to look
   // right on one model would look small and distant on the next, with no change on the
   // watermark's own end to explain it.
+  console.timeEnd('import:preparse-to-materials');
+  // Jeda di sini: biarkan browser menggambar ulang overlay loading dulu (juga mencegah
+  // dialog "Page Unresponsive" kalau fase berikutnya - prepareAssembly, bagian paling
+  // berat - sendirian sudah makan waktu lama untuk model ribuan keping).
+  await yieldToMain();
+  setStatus('Menyiapkan urutan rakit...', 'loading');
+  await yieldToMain();
+  console.time('import:prepareAssembly');
   prepareAssembly(group, null, { reframeCamera: false });
+  console.timeEnd('import:prepareAssembly');
   // Landing on a heap of parts is the right default — the point of the app is watching it go
   // together — but it is not what you want when you only came to look at the model, drive it,
   // photograph it or record it. prepareAssembly still runs either way, so nothing is skipped;
