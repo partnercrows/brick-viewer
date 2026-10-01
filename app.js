@@ -5578,13 +5578,25 @@ const BUILTIN_SOUNDS = {
   fairydust: 'audio/Fairy Dust.mp3',
   wow: 'audio/Wow.mp3',
 };
-Object.entries(BUILTIN_SOUNDS).forEach(([key, url]) => {
-  fetch(encodeURI(url))
-    .then((res) => res.arrayBuffer())
-    .then((data) => getAudioContext().decodeAudioData(data))
-    .then((buffer) => customSounds.set(key, buffer))
-    .catch((err) => console.warn(`Gagal memuat suara bawaan "${key}":`, err));
-});
+// Ditunda lewat requestIdleCallback, BUKAN diambil langsung saat skrip ini jalan: 11 berkas
+// kecil yang semuanya fetch() di saat bersamaan dengan modul three.js, partsCatalog.json,
+// dan font Google ikut berebut jatah koneksi paralel Chrome (biasanya ~6 per host) - tiap
+// berkas jadi ANTRE, bukan benar-benar lambat diunduh. Terukur: tiap mp3 kecil (~2KB) makan
+// 700-840ms bukan karena ukurannya, tapi karena menunggu giliran di belakang berkas yang
+// jauh lebih penting untuk tampilan pertama. Suara baru dipakai setelah model dimuat dan
+// mulai dirakit, jadi menunggu sampai browser benar-benar luang tidak terasa sama sekali,
+// sementara waktu sampai halaman pertama kali bisa dipakai jadi lebih cepat.
+const loadBuiltinSounds = () => {
+  Object.entries(BUILTIN_SOUNDS).forEach(([key, url]) => {
+    fetch(encodeURI(url))
+      .then((res) => res.arrayBuffer())
+      .then((data) => getAudioContext().decodeAudioData(data))
+      .then((buffer) => customSounds.set(key, buffer))
+      .catch((err) => console.warn(`Gagal memuat suara bawaan "${key}":`, err));
+  });
+};
+if (typeof requestIdleCallback === 'function') requestIdleCallback(loadBuiltinSounds, { timeout: 4000 });
+else setTimeout(loadBuiltinSounds, 1500); // Safari dkk. tidak punya requestIdleCallback
 
 function playCustomSound(ctx, choiceValue, startTime = ctx.currentTime, output = monitorGain) {
   // "variasi" per-piece option: a different bundled pop each hit, like real bricks
