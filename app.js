@@ -7192,9 +7192,14 @@ function prepareReadyStatus() {
   return 'Siap dirakit. Tekan "Mulai rakit".';
 }
 
-prepareAllBtn.addEventListener('click', () => {
+prepareAllBtn.addEventListener('click', async () => {
   if (!model) return;
-  prepareAssembly(model, null, { reframeCamera: false });
+  // Ditunggu: prepareReadyStatus() di bawah membaca lastUnattachedPlacements, yang baru
+  // diisi prepareAssembly() di tahap AKHIRNYA (setelah graf sambungan) - tanpa await ini,
+  // pesan statusnya memakai nilai BASI dari pemanggilan sebelumnya, bukan hasil yang baru
+  // saja diminta. Ini juga "Sebar" yang dilaporkan terasa macet: pesannya salah/basi, bukan
+  // berarti perhitungannya sendiri membeku (itu sudah dibenahi di GRAPH_YIELD_PART_THRESHOLD).
+  await prepareAssembly(model, null, { reframeCamera: false });
   setStatus(prepareReadyStatus(), 'ready');
 });
 
@@ -7311,7 +7316,7 @@ const HERO_CAMERA_DIR = new THREE.Vector3(0.85, 0.48, 1).normalize();
 // subjek tempat berdiri dan itulah yang membuat bidikan rujukan terlihat elegan.
 const HERO_GRADIENT = { center: '#a894f7', edge: '#3a1794', softness: 1.6 };
 
-function applyHeroPreset() {
+async function applyHeroPreset() {
   recordAspectEl.value = '9:16';
   applyAspectPreset('9:16');
 
@@ -7338,7 +7343,11 @@ function applyHeroPreset() {
   });
 
   if (model) {
-    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    // Ditunggu: heroBox di bawah SENGAJA membaca posisi LIVE (lihat komentarnya) - kalau
+    // prepareAssembly belum selesai memindah part ke sebarannya yang baru, kotak ini
+    // terhitung dari sebaran LAMA, dan bidikan kamera jadi salah (part terpotong atau
+    // kameranya terlalu jauh/dekat), bukan sesuai yang baru saja diminta.
+    await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
     // Dibingkai ke SELURUH isi layar termasuk part yang tersebar, bukan ke kotak model
     // jadi seperti "Setelan showcase". Alasannya berbeda: showcase menyiapkan video, dan
     // di sana part yang masuk dari luar bingkai justru diinginkan. Template ini menyiapkan
