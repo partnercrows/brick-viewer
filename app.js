@@ -6209,9 +6209,16 @@ async function commitPendingImport() {
       // after it appeared. Only put it back if it is still exactly as this function left it —
       // if the user has since stopped or replayed, their state wins.
       const wasAssembled = startAssembled && assemblyPhase === 'done';
-      prepareAssembly(group, currentAssemblyScope, { reframeCamera: false });
-      if (wasAssembled) settleAssembled();
-      return load;
+      // DITUNGGU: tanpa await ini settleAssembled() di bawah berjalan sebelum prepareAssembly
+      // mengisi ulang explodeParts, jadi diam-diam tidak melakukan apa pun (penjaga
+      // `if (!explodeParts.length) return`) - model yang tadinya tampil jadi lewat "Muat
+      // dalam keadaan jadi" diam-diam kembali tersebar begitu profil konektor ini selesai
+      // dimuat beberapa saat kemudian. Bug yang sama persis dengan commitPendingImport
+      // sendiri, cuma di titik re-prepare yang lebih baru ini belum ikut diperbaiki.
+      return prepareAssembly(group, currentAssemblyScope, { reframeCamera: false }).then(() => {
+        if (wasAssembled) settleAssembled();
+        return load;
+      });
     })
     .catch(() => null);
 
@@ -6224,10 +6231,11 @@ async function commitPendingImport() {
   // on the flag itself — with it off there is nothing to upgrade to, and this would otherwise
   // cost every model load a second full prepare for no effect.
   if (exactVerifyEnabled) {
-    ensureMeshBVHLoaded().then(() => {
+    ensureMeshBVHLoaded().then(async () => {
       if (model !== group || assemblyPhase === 'playing') return;
       const wasAssembled = startAssembled && assemblyPhase === 'done';
-      prepareAssembly(group, currentAssemblyScope, { reframeCamera: false });
+      // DITUNGGU: sama seperti di atas - lihat komentar pada connectorWarmPromise.
+      await prepareAssembly(group, currentAssemblyScope, { reframeCamera: false });
       if (wasAssembled) settleAssembled();
     }).catch(() => {});
   }
