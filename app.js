@@ -5414,10 +5414,16 @@ function refreshFollowParams() {
 }
 
 // --- Playback transport (play / pause / restart / stop) ---
-function playAssembly() {
+async function playAssembly() {
   if (!model || !explodeParts.length) return;
   if (assemblyPhase === 'done' || assemblyPhase === 'idle') {
-    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    // DITUNGGU, bukan fire-and-forget: prepareAssembly() sekarang async (lihat alasannya di
+    // komentar GRAPH_YIELD_PART_THRESHOLD) - tanpa await ini, baris-baris SETELAH blok if ini
+    // (termasuk mulai animasi) berjalan sebelum keping sungguhan dipindah ke posisi sebarnya
+    // dan delay rakitnya dihitung, bukan cuma "terasa lambat" tapi rakitan bisa mulai dari
+    // posisi lama/salah. Berlaku juga untuk pemanggil playAssembly() yang TIDAK menunggunya -
+    // mereka tetap benar karena ditunggu DI SINI, bukan tanggung jawab mereka lagi.
+    await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   }
   // Clear any residual OrbitControls damping before scripted camera motion takes
   // ownership. Otherwise the tail of the user's last orbit is added to the first
@@ -6977,7 +6983,7 @@ function updateRecordTimer() {
   recordTimerEl.textContent = formatTimer(performance.now() - recordStartTime);
 }
 
-function triggerConfiguredAssembly() {
+async function triggerConfiguredAssembly() {
   if (!model) return;
   ensureAudioUnlocked();
   // Scope by currentAssemblyScope (set only by an explicit "Siapkan semua/pilihan" click),
@@ -6987,7 +6993,7 @@ function triggerConfiguredAssembly() {
   // already finished assembling, silently limited the next "Mulai rekam" auto-rebuild to
   // just that one leftover-highlighted part while the rest of the model sat there unbuilt,
   // which read as the model "crashing" apart instead of doing a normal full rebuild.
-  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   playAssembly();
 }
 
@@ -7202,7 +7208,7 @@ prepareSelectedBtn.addEventListener('click', () => {
   setStatus(`Siap merakit ${selectedParts.size} bagian terpilih.`, 'ready');
 });
 
-playPauseBtn.addEventListener('click', () => {
+playPauseBtn.addEventListener('click', async () => {
   if (!model) {
     setStatus('Muat model dulu.', 'error');
     return;
@@ -7218,7 +7224,7 @@ playPauseBtn.addEventListener('click', () => {
     // take, not just when this box happens to be checked.
     startRecording();
   } else {
-    if (assemblyPhase === 'idle') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    if (assemblyPhase === 'idle') await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
     playAssembly();
     setStatus('Merakit...', 'loading');
   }
@@ -7356,7 +7362,7 @@ heroPresetBtn.addEventListener('click', applyHeroPreset);
 // Reels), objek dibingkai ketat di tengah, kamera diam (kamera yang mengejar part memotong
 // objeknya dari tengah), lalu rekam dan rakit bersamaan. Gaya rakit, susunan awal, dan
 // warna tetap yang sudah dipilih pengguna. Menekannya lagi saat merekam = berhenti.
-function startReelsRecording() {
+async function startReelsRecording() {
   if (!model) {
     setStatus('Muat model dulu sebelum merekam.', 'error');
     return;
@@ -7376,7 +7382,10 @@ function startReelsRecording() {
   });
   // Dirakit ulang dari awal supaya rekaman mulai dari keping berserakan, lalu dibingkai
   // ke model JADI (bukan ke keping yang tersebar) - itu yang membuat objek di tengah.
-  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  // DITUNGGU: prepareAssembly() async sekarang (lihat GRAPH_YIELD_PART_THRESHOLD) - tanpa
+  // await ini, startRecording() di bawah mulai merekam SEBELUM keping sungguhan pindah ke
+  // posisi sebarnya, jadi video dimulai dari pose lama/salah, bukan cuma "terasa lambat".
+  await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   if (assembledModelBox) fitCameraToBoxTight(assembledModelBox);
   startRecording();
 }
@@ -7742,7 +7751,7 @@ cameraFollowModeEl.addEventListener('change', () => {
   if (cameraFollowEl.checked) refreshFollowParams();
 });
 
-buildStyleEl.addEventListener('change', () => {
+buildStyleEl.addEventListener('change', async () => {
   const preset = BUILD_STYLE_PRESETS[buildStyleEl.value];
   if (!preset) return;
   sequentialOverlap = preset.overlap;
@@ -7764,7 +7773,7 @@ buildStyleEl.addEventListener('change', () => {
     // playback by choosing a style is startling when you were only browsing the options.
     const wasPlaying = assemblyPhase === 'playing';
     if (wasPlaying) ensureAudioUnlocked();
-    prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
     if (wasPlaying) playAssembly();
     const label = buildStyleEl.selectedOptions[0].textContent;
     setStatus(
