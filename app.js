@@ -2228,12 +2228,30 @@ const CONTACT_TOLERANCE_FACTOR = 0.02;
 //     eligibility: A may only be placed once at least one of these is already there, so
 //     each piece attaches to the build instead of appearing detached from it.
 // Derived from rendered geometry rather than LDraw step numbers or raw height.
-function computeConnectionGraphs(parts, typicalPartDim) {
+// Model besar (lihat GRAPH_YIELD_PART_THRESHOLD): loop ganda di bawah ini membandingkan
+// hampir n²/2 pasang keping - untuk 1198 keping itu ~720.000 pasang, cukup untuk mengunci
+// thread utama beberapa detik PENUH tanpa jeda sama sekali, persis yang memicu dialog
+// "Page Unresponsive" - dan karena fungsi ini dipanggil dari lebih dari 20 tempat (impor,
+// tombol Showcase/Hero, ganti gaya rakit, dst. — bukan cuma saat model pertama dibuka),
+// SETIAP tombol itu ikut membekukan halaman untuk model sebesar ini, bukan cuma impornya.
+//
+// Fungsi ini sekarang async dan menjeda sebentar tiap sekian baris luar — TAPI hanya untuk
+// model yang benar-benar besar (lihat ambang batasnya). Untuk model kecil/sedang (hampir
+// semua pemakaian normal), threshold tidak pernah tercapai dan perilakunya identik dengan
+// sebelumnya baris demi baris — jadi 20+ pemanggil yang sudah ada, yang kebanyakan tidak
+// menunggu (`await`) hasilnya, tetap aman: JS mengizinkan memanggil fungsi async tanpa
+// `await` ("fire-and-forget"), dan untuk model kecil fungsinya toh sudah selesai sebelum
+// baris berikutnya sempat berjalan sama sekali, persis seperti versi sinkron sebelumnya.
+const GRAPH_YIELD_PART_THRESHOLD = 400;
+const GRAPH_YIELD_EVERY_I = 40;
+
+async function computeConnectionGraphs(parts, typicalPartDim) {
   const yTol = Math.max(typicalPartDim * SUPPORT_Y_TOLERANCE_FACTOR, 1e-4);
   const contactTol = Math.max(typicalPartDim * CONTACT_TOLERANCE_FACTOR, 1e-4);
   const boxes = parts.map(getRestWorldAABB);
   const supports = new Map(parts.map((p) => [p, new Set()]));
   const contacts = new Map(parts.map((p) => [p, new Set()]));
+  const shouldYield = parts.length >= GRAPH_YIELD_PART_THRESHOLD;
 
   const restsOn = (boxA, boxB) => {
     if (Math.abs(boxA.min.y - boxB.max.y) > yTol) return false;
@@ -2246,6 +2264,7 @@ function computeConnectionGraphs(parts, typicalPartDim) {
   };
 
   for (let i = 0; i < parts.length; i++) {
+    if (shouldYield && i > 0 && i % GRAPH_YIELD_EVERY_I === 0) await yieldToMain();
     const boxA = boxes[i];
     if (boxA.isEmpty()) continue;
     for (let j = i + 1; j < parts.length; j++) {
@@ -4876,7 +4895,7 @@ function buildArcLengthTables(entries, presnapScale) {
   entries.forEach((e) => buildArcLengthTable(e, presnapScale));
 }
 
-function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
+async function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
   stopMusic(); // a fresh prepare is a fresh take — don't let a previous run's track keep playing under it
   root.updateMatrixWorld(true);
@@ -5115,7 +5134,7 @@ function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
   // quite enough even there).
   const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
   console.time('prepare:computeConnectionGraphs');
-  const { supports: supportGraph, contacts: contactGraph } = computeConnectionGraphs(targetParts, medianDim);
+  const { supports: supportGraph, contacts: contactGraph } = await computeConnectionGraphs(targetParts, medianDim);
   console.timeEnd('prepare:computeConnectionGraphs');
   console.time('prepare:verifyContactGraph');
   lastContactVerify = contactVerifyEnabled
@@ -6211,7 +6230,26 @@ async function commitPendingImport() {
 // next visit (skipping the confirm-preview step, since they already confirmed it once)
 const LAST_MODEL_KEY = 'brickViewerLastModel_v1';
 
+// Sama ambang batasnya dengan SMOOTH_NORMALS_TEXT_LIMIT (konstanta terpisah dengan
+// sengaja — keduanya kebetulan sama sekarang, tapi alasannya beda dan boleh berubah
+// sendiri-sendiri nanti): model besar (~500+ keping) BUKAN cuma lambat disimpan/di atas
+// kuota localStorage yang cuma 5-10MB - kalau tersimpan, ia akan otomatis dimuat ulang
+// (lihat restoreLastModel) di SETIAP refresh berikutnya, termasuk parsing + perhitungan
+// sambungan antar-keping yang berat itu, persis tanpa diminta. Untuk model sebesar itu,
+// hard refresh/buka ulang jadi terasa "tidak pernah kosong" — padahal yang terjadi adalah
+// ia memuat ulang dirinya sendiri setiap kali, bukan menyimpan sisa beban dari load
+// sebelumnya. Dilewati sama sekali di atas ambang ini, supaya model besar harus dipilih
+// ulang secara sengaja, tidak diam-diam terulang di latar setiap kali halaman dibuka.
+const AUTO_RESTORE_TEXT_LIMIT = 70000;
+
 function persistLastModel(text, fileLabel, recordingBaseName) {
+  if (text.length > AUTO_RESTORE_TEXT_LIMIT) {
+    // Hapus simpanan LAMA juga — kalau tidak, model besar yang ini tidak tersimpan, tapi
+    // model (lebih kecil) dari sesi SEBELUM ini masih akan muncul lagi, membingungkan:
+    // "kok yang di-refresh beda dari yang baru saja dibuka?"
+    try { localStorage.removeItem(LAST_MODEL_KEY); } catch { /* abaikan */ }
+    return;
+  }
   try {
     localStorage.setItem(LAST_MODEL_KEY, JSON.stringify({ text, fileLabel, recordingBaseName }));
   } catch (err) {
