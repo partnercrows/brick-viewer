@@ -6176,7 +6176,11 @@ async function commitPendingImport() {
   setStatus('Menyiapkan urutan rakit...', 'loading');
   await yieldToMain();
   console.time('import:prepareAssembly');
-  prepareAssembly(group, null, { reframeCamera: false });
+  // DITUNGGU: tanpa await ini, settleAssembled() di bawah berjalan SEBELUM explodeParts
+  // sungguhan terisi - baris "Muat dalam keadaan jadi" lalu diam-diam tidak melakukan apa
+  // pun (settleAssembled punya penjaga `if (!explodeParts.length) return`), persis seperti
+  // yang dilaporkan: dicentang tapi model tetap muncul tersebar, bukan sudah terpasang.
+  await prepareAssembly(group, null, { reframeCamera: false });
   console.timeEnd('import:prepareAssembly');
   // Landing on a heap of parts is the right default — the point of the app is watching it go
   // together — but it is not what you want when you only came to look at the model, drive it,
