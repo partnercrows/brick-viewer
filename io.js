@@ -150,22 +150,92 @@ function splitMpdBlocks(text) {
 
 const refsOf = (blockText) => [...blockText.matchAll(/^\s*1(?:\s+\S+){13}\s+(.+?)\s*$/gm)].map((m) => normName(m[1]));
 
+/**
+ * Part BrickLink-only dinamai `bl_<id>.dat` di model.ldr, tapi model2.ldr mendefinisikannya
+ * tanpa awalan (`70682.dat`), atau tanpa akhiran varian (`bl_973pb5782c01_torso` -> `973pb5782`).
+ * Urutan dari yang paling mirip.
+ */
+function aliasCandidates(name) {
+  const m = /^bl_(.+)\.dat$/.exec(name);
+  if (!m) return [];
+  const trimmed = m[1].replace(/_[a-z]+$/, '').replace(/_\d+_\d+$/, '');
+  const noC = trimmed.replace(/c\d+$/, '');
+  const head = /^(\d+[a-z]?)/.exec(m[1]);
+  return [...new Set([m[1], trimmed, noC, trimmed.replace(/c(?=pb)/, ''), head && head[1]])]
+    .filter(Boolean).map((c) => `${c}.dat`).filter((c) => c !== name);
+}
+
 /** Blok model2.ldr untuk part yang dipakai model.ldr tapi tidak dikenal pustaka mana pun. */
 async function missingPartBlocks(modelText, model2Text) {
   const defined = splitMpdBlocks(modelText);
   const studio = splitMpdBlocks(model2Text);
-  const queue = refsOf(modelText).filter((n) => !defined.has(n) && studio.has(n));
+  const queue = refsOf(modelText).filter((n) => !defined.has(n) && (studio.has(n) || n.startsWith('bl_')));
   const take = new Map();
   while (queue.length) {
     const batch = [...new Set(queue.splice(0)).values()].filter((n) => !take.has(n) && !defined.has(n));
     const has = await Promise.all(batch.map((n) => libraryHas(n)));
-    batch.forEach((n, i) => {
-      if (has[i]) return;
-      take.set(n, studio.get(n));
-      refsOf(studio.get(n)).forEach((r) => { if (studio.has(r)) queue.push(r); });
-    });
+    for (let i = 0; i < batch.length; i += 1) {
+      const n = batch[i];
+      if (has[i]) continue;
+      if (studio.has(n)) {
+        take.set(n, studio.get(n));
+        refsOf(studio.get(n)).forEach((r) => { if (studio.has(r) || r.startsWith('bl_')) queue.push(r); });
+        continue;
+      }
+      // Tak ada definisi bernama persis ini: cari nama kembarannya, lalu buat berkas pengarah
+      // bernama asli yang hanya memuat kembaran itu (warna 16 = ikut warna pemakai).
+      for (const c of aliasCandidates(n)) {
+        if (!studio.has(c) && !(await libraryHas(c))) continue;
+        take.set(n, `0 FILE ${n}
+1 16 0 0 0 1 0 0 0 1 0 0 0 1 ${c}
+0 NOFILE`);
+        if (studio.has(c)) queue.push(c);
+        break;
+      }
+    }
   }
-  return [...take.values()];
+  // Studio menulis "warna mewarisi" sebagai -1; LDraw menyebutnya 16. Dibiarkan -1, setiap
+  // segitiga part kustom jadi warna galat (merah jambu) alih-alih mengikuti warna pemakainya.
+  // Begitu pula -2 (warna garis tepi) -> 24.
+  const inherit = (b) => b.replace(/^(\s*[1-5]\s+)-([12])(?=\s)/gm, (_, a, c) => `${a}${c === '1' ? 16 : 24}`);
+  return [...take.values()].map(inherit);
+}
+
+/**
+ * Pengganti untuk part yang tidak ada di pustaka, dari yang paling mirip: nama cetakan versi
+ * lama (`21019bp05` -> `21019p05`), lalu part dasarnya (`21019`).
+ */
+function substituteCandidates(name) {
+  const out = [];
+  const legacy = /^(.+?)bp([a-z0-9]+)\.dat$/.exec(name);
+  if (legacy) out.push(`${legacy[1]}p${legacy[2]}.dat`);
+  const base = /^(\d+[a-z]?)(?:b?p[a-z0-9]+|pb\d+[a-z0-9]*|c\d+[a-z0-9]*)\.dat$/.exec(name);
+  if (base) out.push(`${base[1]}.dat`, `${base[1].replace(/[a-z]$/, '')}.dat`);
+  return [...new Set(out)].filter((c) => c !== name);
+}
+
+/**
+ * Part yang dirujuk model tapi tidak ada di pustaka mana pun diganti varian/part dasar yang
+ * ada. Katalog part tidak bisa dipercaya untuk ini: ia memakai penamaan LDraw yang lebih baru
+ * dari cermin CDN (mis. `21019bp05` vs `21019p05` di CDN), jadi yang dicek adalah pustakanya.
+ */
+async function substituteUnavailableParts(text) {
+  const defined = splitMpdBlocks(text);
+  const names = [...new Set(refsOf(text))].filter((n) => !defined.has(n));
+  const has = await Promise.all(names.map((n) => libraryHas(n)));
+  const swap = new Map();
+  for (let i = 0; i < names.length; i += 1) {
+    if (has[i]) continue;
+    for (const c of substituteCandidates(names[i])) {
+      if (await libraryHas(c)) { swap.set(names[i], c); break; }
+    }
+  }
+  if (!swap.size) return text;
+  console.warn('Part tidak ada di pustaka, diganti:', [...swap].map(([a, b]) => `${a} -> ${b}`));
+  return text.replace(/^(\s*1(?:\s+\S+){13}\s+)(.+?)(\s*)$/gm, (line, head, n, tail) => {
+    const c = swap.get(normName(n));
+    return c ? `${head}${c}${tail}` : line;
+  });
 }
 
 /** Teks LDraw dari sebuah .io. */
@@ -200,7 +270,7 @@ export async function readModelText(file) {
     if (typeof DecompressionStream === 'undefined') {
       throw new Error('browser ini belum bisa membuka .io. Pakai Chrome/Edge/Firefox terbaru, atau ekspor ke LDraw (.mpd) dari BrickLink Studio.');
     }
-    return readStudioIo(file);
+    return substituteUnavailableParts(await readStudioIo(file));
   }
-  return file.text();
+  return substituteUnavailableParts(await file.text());
 }
