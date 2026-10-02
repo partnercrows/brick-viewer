@@ -2,16 +2,22 @@
 // dibongkar dulu.
 //
 // Sebuah .io adalah zip. Yang kita butuhkan hanya model.ldr di dalamnya (LDraw biasa; nomor
-// warnanya sudah nomor LDraw, mis. 320 = Dark Red). model2.ldr TIDAK dipakai: ia menanam
-// definisi part versi Studio sendiri dan, kalau dimuat, menggantikan geometri pustaka dengan
-// hasil yang kacau.
+// warnanya sudah nomor LDraw, mis. 320 = Dark Red). model2.ldr TIDAK dipakai utuh: ia
+// menanam definisi part versi Studio sendiri dan, kalau dimuat, menggantikan geometri pustaka
+// dengan hasil yang kacau. Satu pengecualian: part yang TIDAK ADA di pustaka mana pun (salinan
+// lokal maupun cermin CDN - mis. 5843, 7126, 77845, yang Studio punya tapi LDraw belum) diambil
+// definisinya dari model2.ldr; tanpa itu part tersebut hilang dari model.
 //
-// Tanpa dependensi: pembaca zip di bawah cuma mengerti apa yang dibutuhkan (direktori pusat,
+// Tanpa pustaka zip: pembaca zip di bawah cuma mengerti apa yang dibutuhkan (direktori pusat,
 // simpan/deflate), dan deflate dikerjakan DecompressionStream milik browser.
 //
 // Studio 2.x menyimpan .io sebagai zip terenkripsi ZipCrypto dengan satu password bawaan yang
 // sama untuk SEMUA berkas (bukan password pembuatnya - Studio sendiri membukanya tanpa
 // bertanya). Password itu dicoba; kalau gagal, pengguna diarahkan ke ekspor LDraw.
+
+import { localLdrawManifestReady, resolveLocalLdrawPath } from './connectors.js';
+
+const CDN_LDRAW = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 
 const u16 = (v, o) => v.getUint16(o, true);
 const u32 = (v, o) => v.getUint32(o, true);
@@ -102,6 +108,66 @@ async function readEntry(buf, e) {
   throw new Error(`metode kompresi zip ${e.method} tidak didukung`);
 }
 
+// --- Part Studio yang tidak ada di pustaka ---
+const normName = (n) => String(n).trim().replace(/\\/g, '/').toLowerCase();
+const cdnProbe = new Map();
+
+/** Ada di salinan lokal atau cermin CDN? Gagal jaringan dianggap ada: lebih baik tidak menimpa. */
+async function libraryHas(name) {
+  await localLdrawManifestReady.catch(() => {});
+  if (resolveLocalLdrawPath(`parts/${name}`)) return true;
+  if (!cdnProbe.has(name)) {
+    const paths = /^s\//.test(name) ? [`parts/${name}`]
+      : /^(?:48|8)\//.test(name) ? [`p/${name}`]
+        : [`parts/${name}`, `p/${name}`];
+    cdnProbe.set(name, (async () => {
+      try {
+        for (const rel of paths) {
+          const res = await fetch(CDN_LDRAW + rel, { method: 'HEAD' });
+          if (res.ok) return true;
+        }
+        return false;
+      } catch { return true; }
+    })());
+  }
+  return cdnProbe.get(name);
+}
+
+/** Pecah teks MPD jadi { nama(normal) -> teks blok `0 FILE ... 0 NOFILE` }. */
+function splitMpdBlocks(text) {
+  const blocks = new Map();
+  let name = null;
+  let buf = [];
+  const flush = () => { if (name && !blocks.has(name)) blocks.set(name, buf.join('\n')); };
+  text.replace(/\r\n?/g, '\n').split('\n').forEach((line) => {
+    const m = /^\s*0\s+FILE\s+(.+?)\s*$/i.exec(line);
+    if (m) { flush(); name = normName(m[1]); buf = [line]; return; }
+    if (name) buf.push(line);
+  });
+  flush();
+  return blocks;
+}
+
+const refsOf = (blockText) => [...blockText.matchAll(/^\s*1(?:\s+\S+){13}\s+(.+?)\s*$/gm)].map((m) => normName(m[1]));
+
+/** Blok model2.ldr untuk part yang dipakai model.ldr tapi tidak dikenal pustaka mana pun. */
+async function missingPartBlocks(modelText, model2Text) {
+  const defined = splitMpdBlocks(modelText);
+  const studio = splitMpdBlocks(model2Text);
+  const queue = refsOf(modelText).filter((n) => !defined.has(n) && studio.has(n));
+  const take = new Map();
+  while (queue.length) {
+    const batch = [...new Set(queue.splice(0)).values()].filter((n) => !take.has(n) && !defined.has(n));
+    const has = await Promise.all(batch.map((n) => libraryHas(n)));
+    batch.forEach((n, i) => {
+      if (has[i]) return;
+      take.set(n, studio.get(n));
+      refsOf(studio.get(n)).forEach((r) => { if (studio.has(r)) queue.push(r); });
+    });
+  }
+  return [...take.values()];
+}
+
 /** Teks LDraw dari sebuah .io. */
 export async function readStudioIo(file) {
   const buf = await file.arrayBuffer();
@@ -110,8 +176,17 @@ export async function readStudioIo(file) {
   const pick = entries.find((e) => base(e) === 'model.ldr')
     || entries.find((e) => /\.(ldr|mpd)$/.test(base(e)) && base(e) !== 'model2.ldr' && base(e) !== 'modelv2.ldr');
   if (!pick) throw new Error('tidak ada model.ldr di dalam berkas .io');
-  const bytes = await readEntry(buf, pick);
-  return new TextDecoder('utf-8').decode(bytes).replace(/^﻿/, '');
+  const dec = new TextDecoder('utf-8');
+  const text = dec.decode(await readEntry(buf, pick)).replace(/^﻿/, '');
+  const m2 = entries.find((e) => base(e) === 'model2.ldr');
+  if (!m2 || pick === m2) return text;
+  try {
+    const extra = await missingPartBlocks(text, dec.decode(await readEntry(buf, m2)));
+    return extra.length ? `${text.replace(/\s*$/, '')}\n${extra.join('\n')}\n` : text;
+  } catch (err) {
+    console.warn('model2.ldr tidak bisa dipakai untuk part yang hilang:', err);
+    return text;
+  }
 }
 
 /** Teks model dari berkas apa pun yang diterima aplikasi. */
