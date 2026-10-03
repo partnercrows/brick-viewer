@@ -19,8 +19,11 @@ import { localLdrawManifestReady, resolveLocalLdrawPath } from './connectors.js'
 import {
   parseDocument, serializeDocument, refsOf, rootFileNames, findFile, isSubfileRef, refToLine,
   setRefColour, setRefFile, translateRef, removeRefs, addRef, snapshotDocument, restoreDocument,
-  mergeDocumentAsGroup, ungroupRef, groupRefs, rotateRefsAbout,
+  mergeDocumentAsGroup, ungroupRef, groupRefs, rotateRefsAbout, setRefDecals,
 } from './mpd.js';
+import {
+  DECAL_DEFAULTS, DECAL_FACES, normalizeDecal, attachDecals, detachDecals, localBoxOf, imageFileToDecalData,
+} from './decals.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { initTracer } from './tracer.js';
 import { readModelText } from './io.js';
@@ -770,6 +773,9 @@ function instantiateTree(ref, inherited, pathPrefix, depth, stack, stats) {
   // "ikut warna induk", jadi hanya nilai yang sudah diselesaikan ini yang bisa menjawab
   // "keping mana lagi yang warnanya sama dengan ini".
   node.userData.effColour = colour;
+  // Label teks di part ini (lihat decals.js). Dipasang SEBELUM transform part diterapkan:
+  // ukurannya dihitung di ruang lokal part, jadi tidak bergantung di mana part berada.
+  if (ref.decals && ref.decals.length) attachDecals(node, ref.decals);
   applyRefTransform(node, ref, { updateWorld: false });
   instances.set(pathKey, node);
   nodeToRef.set(node, ref);
@@ -1080,6 +1086,7 @@ function setSelection(ids) {
   refreshSelectionVisuals();
   updateSelectionInfo();
   syncSelectionDependentUI();
+  labelOnSelectionChange();
 }
 
 function toggleSelection(id) {
@@ -1088,6 +1095,7 @@ function toggleSelection(id) {
   refreshSelectionVisuals();
   updateSelectionInfo();
   syncSelectionDependentUI();
+  labelOnSelectionChange();
 }
 
 // Hanya keping sungguhan. Kalau grup perantara ikut terpilih, satu operasi akan mengenai
@@ -1516,6 +1524,7 @@ function copySelection() {
     sourceWorkspaceId: activeWs ? activeWs.id : null,
     items: refs.map((ref) => ({
       file: ref.file, colour: ref.colour, pos: { ...ref.pos }, mat: Array.from(ref.mat),
+      decals: ref.decals ? ref.decals.map((d) => ({ ...d })) : undefined,
     })),
   };
   setStatusText(`${refs.length} piece disalin`);
@@ -2041,6 +2050,234 @@ paletteSearchEl.addEventListener('input', () => renderPalette(paletteSearchEl.va
 document.getElementById('paletteClose').addEventListener('click', closePalette);
 paletteEl.addEventListener('click', (e) => { if (e.target === paletteEl) closePalette(); });
 
+// --- Label teks ---
+//
+// Label menempel di SATU part terpilih (lihat decals.js untuk bentuknya dan mpd.js untuk cara
+// disimpan). Panel bekerja pada salinan kerja (`labelDraft`): setiap perubahan hanya membangun
+// ulang label di node itu supaya hasilnya langsung terlihat, dan baru "Simpan" yang menulisnya
+// ke dokumen lewat commit() - jadi satu langkah undo per penyimpanan, bukan per ketikan.
+const labelPanelEl = document.getElementById('labelPanel');
+const labelEls = Object.fromEntries([
+  'Target', 'List', 'New', 'NewImage', 'ImageInput', 'Text', 'Font', 'Face', 'Color', 'H', 'Bold', 'Italic', 'BgOn', 'Bg',
+  'OutlineOn', 'Outline', 'U', 'V', 'Rot', 'UVal', 'VVal', 'RotVal', 'Save', 'Delete', 'Close',
+].map((k) => [k, document.getElementById(`label${k}`)]));
+let labelRef = null; // ref dokumen yang sedang diberi label
+let labelDraft = []; // daftar label kerja (sudah dinormalisasi)
+let labelIndex = 0;
+let labelPristine = false; // satu-satunya label adalah teks bawaan yang belum disentuh
+
+Object.entries(DECAL_FACES).forEach(([key, f]) => {
+  const opt = document.createElement('option');
+  opt.value = key;
+  opt.textContent = f.label;
+  labelEls.Face.appendChild(opt);
+});
+
+const labelPanelOpen = () => labelPanelEl.style.display !== 'none';
+const labelNode = () => {
+  if (!labelRef) return null;
+  const key = pathKeysForRefs([labelRef])[0];
+  return key === undefined ? null : instances.get(key);
+};
+
+/** Bangun ulang label di node sesuai draf, tanpa menyentuh dokumen. */
+function labelPreview() {
+  const node = labelNode();
+  if (!node) return;
+  detachDecals(node);
+  attachDecals(node, labelDraft);
+}
+
+function labelRestorePreview() {
+  const node = labelNode();
+  if (!node || !labelRef) return;
+  detachDecals(node);
+  attachDecals(node, labelRef.decals);
+}
+
+const labelFormFields = () => [
+  labelEls.Text, labelEls.Font, labelEls.Face, labelEls.Color, labelEls.H, labelEls.Bold,
+  labelEls.Italic, labelEls.BgOn, labelEls.Bg, labelEls.OutlineOn, labelEls.Outline,
+  labelEls.U, labelEls.V, labelEls.Rot, labelEls.Delete,
+];
+
+function labelFillForm() {
+  const d = labelDraft[labelIndex];
+  labelFormFields().forEach((el) => { el.disabled = !d; });
+  // Kolom khusus teks disembunyikan untuk label gambar - tidak ada artinya di sana.
+  labelPanelEl.querySelectorAll('.onlyText').forEach((el) => {
+    el.style.display = d && d.type === 'image' ? 'none' : '';
+  });
+  if (!d) return;
+  labelEls.Face.value = d.face;
+  labelEls.H.value = d.h;
+  if (d.type === 'text') {
+    labelEls.Text.value = d.text;
+    labelEls.Font.value = d.font;
+    labelEls.Color.value = d.color;
+    labelEls.Bold.checked = d.bold;
+    labelEls.Italic.checked = d.italic;
+    labelEls.BgOn.checked = !!d.bg;
+    if (d.bg) labelEls.Bg.value = d.bg;
+    labelEls.OutlineOn.checked = !!d.outline;
+    if (d.outline) labelEls.Outline.value = d.outline;
+  }
+  const node = labelNode();
+  const size = node ? localBoxOf(node).getSize(new THREE.Vector3()) : null;
+  const span = Math.ceil(Math.max(size ? size.x : 0, size ? size.y : 0, size ? size.z : 0, 40) * 1.2);
+  [labelEls.U, labelEls.V].forEach((el) => { el.min = -span; el.max = span; });
+  labelEls.U.value = d.u;
+  labelEls.V.value = d.v;
+  labelEls.Rot.value = d.rot;
+  labelEls.UVal.textContent = Math.round(d.u);
+  labelEls.VVal.textContent = Math.round(d.v);
+  labelEls.RotVal.textContent = `${Math.round(d.rot)}°`;
+}
+
+function labelFillList() {
+  labelEls.List.innerHTML = '';
+  if (!labelDraft.length) {
+    const opt = document.createElement('option');
+    opt.textContent = '(belum ada label)';
+    labelEls.List.appendChild(opt);
+  }
+  labelDraft.forEach((d, i) => {
+    const opt = document.createElement('option');
+    opt.value = String(i);
+    const first = d.type === 'image' ? '[gambar]' : d.text.split('\n')[0];
+    opt.textContent = `${i + 1}. ${first.length > 28 ? `${first.slice(0, 28)}…` : first || '(kosong)'}`;
+    labelEls.List.appendChild(opt);
+  });
+  labelEls.List.value = String(labelIndex);
+  labelEls.List.disabled = !labelDraft.length;
+}
+
+function labelRefresh() {
+  labelFillList();
+  labelFillForm();
+}
+
+function openLabelPanel() {
+  const refs = selectedRefsInOrder();
+  if (refs.length !== 1) {
+    setStatusText('Pilih satu piece untuk diberi label.');
+    return;
+  }
+  if (labelPanelOpen()) labelRestorePreview();
+  labelRef = refs[0];
+  labelDraft = (labelRef.decals || []).map((d) => normalizeDecal(d));
+  labelIndex = 0;
+  labelEls.Target.textContent = `Piece: ${labelRef.file}`;
+  labelPanelEl.style.display = 'flex';
+  labelPristine = false;
+  if (!labelDraft.length) {
+    labelDraft.push(normalizeDecal(DECAL_DEFAULTS));
+    labelPristine = true;
+    labelPreview();
+  }
+  labelRefresh();
+  labelEls.Text.focus();
+  labelEls.Text.select();
+}
+
+function closeLabelPanel() {
+  if (!labelPanelOpen()) return;
+  labelRestorePreview(); // yang belum disimpan dibuang
+  labelPanelEl.style.display = 'none';
+  labelRef = null;
+  labelDraft = [];
+}
+
+/** Dipanggil setiap seleksi berubah: panel hanya berlaku untuk piece yang sama. */
+function labelOnSelectionChange() {
+  if (!labelPanelOpen()) return;
+  const refs = selectedRefsInOrder();
+  if (refs.length === 1 && refs[0] === labelRef) return;
+  labelPanelEl.style.display = 'none';
+  labelRef = null;
+  labelDraft = [];
+}
+
+function labelEdit(patch) {
+  if (!labelDraft[labelIndex]) return;
+  labelPristine = false;
+  const d = normalizeDecal({ ...labelDraft[labelIndex], ...patch });
+  labelDraft[labelIndex] = d;
+  labelPreview();
+  labelFillList();
+  labelEls.UVal.textContent = Math.round(d.u);
+  labelEls.VVal.textContent = Math.round(d.v);
+  labelEls.RotVal.textContent = `${Math.round(d.rot)}°`;
+}
+
+const onLabel = (el, evt, fn) => el.addEventListener(evt, fn);
+onLabel(labelEls.Text, 'input', () => labelEdit({ text: labelEls.Text.value }));
+onLabel(labelEls.Font, 'change', () => labelEdit({ font: labelEls.Font.value }));
+onLabel(labelEls.Face, 'change', () => labelEdit({ face: labelEls.Face.value, u: 0, v: 0 }));
+onLabel(labelEls.Color, 'input', () => labelEdit({ color: labelEls.Color.value }));
+onLabel(labelEls.H, 'input', () => labelEdit({ h: Number(labelEls.H.value) }));
+onLabel(labelEls.Bold, 'change', () => labelEdit({ bold: labelEls.Bold.checked }));
+onLabel(labelEls.Italic, 'change', () => labelEdit({ italic: labelEls.Italic.checked }));
+const labelBgSync = () => labelEdit({ bg: labelEls.BgOn.checked ? labelEls.Bg.value : '' });
+onLabel(labelEls.BgOn, 'change', labelBgSync);
+onLabel(labelEls.Bg, 'input', () => { labelEls.BgOn.checked = true; labelBgSync(); });
+const labelOutlineSync = () => labelEdit({ outline: labelEls.OutlineOn.checked ? labelEls.Outline.value : '' });
+onLabel(labelEls.OutlineOn, 'change', labelOutlineSync);
+onLabel(labelEls.Outline, 'input', () => { labelEls.OutlineOn.checked = true; labelOutlineSync(); });
+onLabel(labelEls.U, 'input', () => labelEdit({ u: Number(labelEls.U.value) }));
+onLabel(labelEls.V, 'input', () => labelEdit({ v: Number(labelEls.V.value) }));
+onLabel(labelEls.Rot, 'input', () => labelEdit({ rot: Number(labelEls.Rot.value) }));
+onLabel(labelEls.List, 'change', () => { labelIndex = Number(labelEls.List.value) || 0; labelFillForm(); });
+onLabel(labelEls.NewImage, 'click', () => labelEls.ImageInput.click());
+onLabel(labelEls.ImageInput, 'change', async () => {
+  const file = labelEls.ImageInput.files && labelEls.ImageInput.files[0];
+  labelEls.ImageInput.value = '';
+  if (!file || !labelRef) return;
+  try {
+    const { src, ar } = await imageFileToDecalData(file);
+    if (!labelRef) return; // panel ditutup selagi gambar diproses
+    if (labelPristine && labelDraft.length === 1) { labelDraft = []; labelIndex = 0; }
+    labelPristine = false;
+    const face = labelDraft[labelIndex] ? labelDraft[labelIndex].face : 'z+';
+    labelDraft.push(normalizeDecal({ type: 'image', src, ar, face }));
+    labelIndex = labelDraft.length - 1;
+    labelPreview();
+    labelRefresh();
+  } catch (err) {
+    console.error(err);
+    setStatusText(`Gambar tidak bisa dipakai: ${err.message || err}`);
+  }
+});
+onLabel(labelEls.New, 'click', () => {
+  labelDraft.push(normalizeDecal({ ...DECAL_DEFAULTS, text: 'LABEL' }));
+  labelIndex = labelDraft.length - 1;
+  labelPreview();
+  labelRefresh();
+  labelEls.Text.focus();
+  labelEls.Text.select();
+});
+onLabel(labelEls.Save, 'click', () => {
+  if (!labelRef) return;
+  const ref = labelRef;
+  const list = labelDraft.map((d) => ({ ...d }));
+  commit(`Label teks pada ${ref.file}`, () => setRefDecals(ref, list)).then(() => {
+    setStatusText('Label disimpan.');
+    if (labelRef === ref) { labelDraft = (ref.decals || []).map((d) => normalizeDecal(d)); labelRefresh(); }
+  });
+});
+onLabel(labelEls.Delete, 'click', () => {
+  if (!labelRef || !labelDraft[labelIndex]) return;
+  const ref = labelRef;
+  labelDraft.splice(labelIndex, 1);
+  labelIndex = Math.max(0, Math.min(labelIndex, labelDraft.length - 1));
+  const list = labelDraft.map((d) => ({ ...d }));
+  commit(`Hapus label pada ${ref.file}`, () => setRefDecals(ref, list)).then(() => {
+    if (labelRef === ref) { labelDraft = (ref.decals || []).map((d) => normalizeDecal(d)); labelIndex = 0; labelRefresh(); }
+  });
+});
+onLabel(labelEls.Close, 'click', closeLabelPanel);
+document.getElementById('miLabel').addEventListener('click', openLabelPanel);
+
 // --- Ganti Piece ---
 //
 // Menukar part di baris tipe-1 yang terpilih. Hanya nama berkasnya yang berubah: matriks,
@@ -2409,7 +2646,7 @@ const focusButtons = [document.getElementById('navFocus'), document.getElementBy
 const selectionOnlyItems = [
   'miSelectSameColour', 'miColour', 'miMoveGizmo', 'miDelete', 'miDuplicate', 'miCopy',
   'miRotateX', 'miRotateY', 'miRotateZ',
-  'actColour', 'actDelete', 'actDuplicate', 'miSwapPart', 'actSwapPart',
+  'actColour', 'actDelete', 'actDuplicate', 'miSwapPart', 'actSwapPart', 'miLabel',
 ].map((id) => document.getElementById(id));
 function syncSelectionDependentUI() {
   const hasModel = !!model && instances.size > 0;

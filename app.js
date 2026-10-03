@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { readModelText } from './io.js';
+import { parseDocument, refsOf } from './mpd.js';
+import { attachDecals } from './decals.js';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -1309,7 +1311,7 @@ function frameModel(object) {
 // stranded 62-154 units up — the "badan dan helm melayang" report.
 function isAssemblyUnit(node) {
   if (node.userData && node.userData.type === 'Part') return true;
-  return node.children.some((c) => c.isMesh);
+  return node.children.some((c) => c.isMesh && !c.userData.isDecal);
 }
 
 // Only the OUTERMOST unit is independently scattered/assembled. A unit nested inside
@@ -1434,7 +1436,7 @@ const _jitterHsl = { h: 0, s: 0, l: 0 };
 // MeshPhysicalMaterial with clearcoat intact — no other call site needs to change.
 function upgradeMaterialsToClearcoat(root) {
   root.traverse((node) => {
-    if (!node.isMesh) return;
+    if (!node.isMesh || node.userData.isDecal) return;
     const upgrade = (m) => {
       if (!m || m.isMeshPhysicalMaterial) return m;
       const phys = new THREE.MeshPhysicalMaterial();
@@ -1477,7 +1479,7 @@ function upgradeMaterialsToClearcoat(root) {
 // highlighted parts keep respecting the chosen finish too ---
 function applyMaterialFinish(root, roughness) {
   root.traverse((node) => {
-    if (!node.isMesh) return;
+    if (!node.isMesh || node.userData.isDecal) return;
     // Jitter per-mesh (lihat upgradeMaterialsToClearcoat) ditambahkan di atas nilai
     // slider, bukan ditimpa — kalau tidak, tiap geser Glossy/Doff akan menyeragamkan
     // roughness lagi dan variasi antar-keping yang sengaja dibuat langsung hilang.
@@ -2633,7 +2635,7 @@ function getRestWorldVertices(part) {
   const out = [];
   const v = new THREE.Vector3();
   part.traverse((node) => {
-    if (!node.isMesh || !node.geometry || node.isLineSegments) return;
+    if (!node.isMesh || !node.geometry || node.isLineSegments || node.userData.isDecal) return;
     const pos = node.geometry.getAttribute('position');
     if (!pos) return;
     // The part's own rest matrix already covers the whole chain down to it, so a mesh nested
@@ -4383,7 +4385,7 @@ ensureMeshBVHLoaded();
 function collectExactMeshes(part) {
   if (part.userData.__exactMeshes) return part.userData.__exactMeshes;
   const list = [];
-  part.traverse((node) => { if (node.isMesh && node.geometry && !node.isLineSegments) list.push(node); });
+  part.traverse((node) => { if (node.isMesh && node.geometry && !node.isLineSegments && !node.userData.isDecal) list.push(node); });
   part.userData.__exactMeshes = list;
   return list;
 }
@@ -5765,7 +5767,7 @@ function flushRecordingAudioQueue() {
 
 // --- Selection & highlight ---
 function getSelectableMeshes(partNode) {
-  return partNode.children.filter((c) => c.isMesh);
+  return partNode.children.filter((c) => c.isMesh && !c.userData.isDecal);
 }
 
 function setPartHighlighted(partNode, on) {
@@ -5989,6 +5991,42 @@ function substituteUnknownParts(text) {
   return { text: out, replaced };
 }
 
+// --- Label teks (decal) ---
+// Label disimpan di teks MPD sebagai `0 !EIL_DECAL {json}` setelah baris part-nya (lihat
+// mpd.js dan decals.js). LDrawLoader mengabaikannya, jadi di sini baris-baris itu dipetakan ke
+// node hasil parse: anak sebuah model dibuat satu per baris tipe-1 dengan urutan yang sama
+// dan `userData.fileName` yang sama, lalu label dipasang sebagai anak node part-nya sehingga
+// ikut bergerak, beranimasi, dan terekam bersama part.
+const normaliseDecalFile = (n) => String(n).replace(/\\/g, '/').toLowerCase();
+
+function applyDecalsFromText(group, text) {
+  if (!/^\s*0\s+!EIL_DECAL\s/m.test(text)) return 0;
+  let doc;
+  try { doc = parseDocument(text); } catch (err) { console.warn('Label dilewati:', err); return 0; }
+  const files = new Map(doc.files.map((f) => [normaliseDecalFile(f.name), f]));
+  let attached = 0;
+  const walk = (node, file, depth) => {
+    if (depth > 8) return;
+    const kids = node.children.filter((c) => c.userData && c.userData.fileName !== undefined);
+    let from = 0;
+    refsOf(file).forEach((ref) => {
+      const want = normaliseDecalFile(ref.file);
+      let k = -1;
+      for (let i = from; i < kids.length; i += 1) {
+        if (normaliseDecalFile(kids[i].userData.fileName) === want) { k = i; break; }
+      }
+      if (k < 0) return; // loader tidak membuat node untuk baris ini: lewati, jangan salah tempel
+      const kid = kids[k];
+      from = k + 1;
+      if (ref.decals && ref.decals.length) attached += attachDecals(kid, ref.decals).length;
+      const sub = files.get(want);
+      if (sub) walk(kid, sub, depth + 1);
+    });
+  };
+  walk(group, doc.files[0], 0);
+  return attached;
+}
+
 function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
   const substituted = substituteUnknownParts(text);
   text = substituted.text;
@@ -6040,8 +6078,9 @@ function loadLDrawText(text, fileLabel, recordingBaseName, opts = {}) {
           console.timeEnd('import:loader.parse');
           hideLoading();
           group.rotation.x = Math.PI; // LDraw uses Y-down; flip for a natural upright view
+          applyDecalsFromText(group, text);
           group.traverse((node) => {
-            if (node.isMesh) node.castShadow = true;
+            if (node.isMesh && !node.userData.isDecal) node.castShadow = true;
           });
           presentImportPreview(group, fileLabel || 'Model', recordingBaseName || fileLabel || 'brick-model', text);
           // restoring the last session's model after a refresh is not a "new import"
@@ -6091,7 +6130,7 @@ function disposeObjectResources(root) {
     if (node.isMesh || node.isLineSegments) {
       node.geometry?.dispose();
       const mats = Array.isArray(node.material) ? node.material : [node.material];
-      mats.forEach((m) => m?.dispose());
+      mats.forEach((m) => { m?.map?.dispose?.(); m?.dispose(); });
     }
   });
 }
@@ -9233,7 +9272,7 @@ const AUDIT_PRESNAP_BAND = 0.25;             // the tail of t those extra sample
 function auditCollectMeshes(part) {
   const meshes = [];
   part.traverse((node) => {
-    if (node.isMesh && node.geometry && !node.isLineSegments) meshes.push(node);
+    if (node.isMesh && node.geometry && !node.isLineSegments && !node.userData.isDecal) meshes.push(node);
   });
   return meshes;
 }
@@ -10774,7 +10813,7 @@ function applyPremiumTransparency(root) {
     m.opacity = on ? m.userData.baseOpacity * factor : m.userData.baseOpacity;
   };
   root.traverse((node) => {
-    if (!node.isMesh) return;
+    if (!node.isMesh || node.userData.isDecal) return;
     [node.material, node.userData.originalMaterial, node.userData.baseMaterial].forEach((m) => {
       (Array.isArray(m) ? m : [m]).forEach(fix);
     });

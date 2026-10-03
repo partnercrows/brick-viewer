@@ -26,6 +26,31 @@ export function formatNumber(value) {
   return s;
 }
 
+// --- Label (decal) ---
+//
+// Label teks/gambar yang menempel di sebuah part disimpan sebagai baris meta tepat SETELAH
+// baris tipe-1 miliknya: `0 !EIL_DECAL {json}`. LDraw mengabaikan meta yang tidak dikenal, jadi
+// berkasnya tetap terbuka di aplikasi lain (labelnya saja yang tidak tampil). Di dokumen,
+// label menjadi `ref.decals` - bukan item tersendiri - supaya ikut pindah/dihapus/diduplikat
+// bersama partnya tanpa operasi lain perlu tahu. Isi label sengaja DATAR (hanya angka,
+// string, boolean) supaya `{ ...d }` sudah salinan yang lepas dari sumbernya.
+export const DECAL_META = '!EIL_DECAL';
+
+export function parseDecalRaw(trimmed) {
+  const m = /^0\s+!EIL_DECAL\s+(\{.*\})\s*$/.exec(trimmed);
+  if (!m) return null;
+  try {
+    const obj = JSON.parse(m[1]);
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : null;
+  } catch { return null; }
+}
+
+export function decalToRaw(decal) {
+  return `0 ${DECAL_META} ${JSON.stringify(decal)}`;
+}
+
+const cloneDecals = (decals) => (decals && decals.length ? decals.map((d) => ({ ...d })) : undefined);
+
 /**
  * Satu baris tipe-1 (referensi part atau submodel) yang sudah diurai.
  * Urutan angka LDraw: 1 <colour> x y z a b c d e f g h i <file>
@@ -95,6 +120,14 @@ export function parseDocument(text) {
     // Berkas .ldr tunggal tidak punya `0 FILE` sama sekali — buat wadah tanpa nama
     // supaya isinya tetap punya tempat.
     if (!current) startFile('');
+    if (/^0\s+!EIL_DECAL\s/.test(trimmed)) {
+      const prev = current.items[current.items.length - 1];
+      const decal = parseDecalRaw(trimmed);
+      if (prev && prev.kind === 'ref' && decal) {
+        (prev.decals || (prev.decals = [])).push(decal);
+        return;
+      }
+    }
     if (/^1\s/.test(trimmed)) {
       const ref = parseRefLine(trimmed, nextId);
       if (ref) {
@@ -119,6 +152,7 @@ export function serializeDocument(doc) {
       if (item.kind === 'ref') {
         // Inilah aturan kesetiaan: hanya baris yang benar-benar diubah yang diformat ulang.
         out.push(item.dirty || item.raw === undefined ? refToLine(item) : item.raw);
+        if (item.decals) item.decals.forEach((d) => out.push(decalToRaw(d)));
       } else {
         out.push(item.raw);
       }
@@ -187,6 +221,8 @@ export function setRefMatrix(ref, mat9) {
   ref.dirty = true;
 }
 
+export const setRefDecals = (ref, decals) => { ref.decals = decals && decals.length ? decals : undefined; };
+
 export function removeRefs(doc, ids) {
   const kill = new Set(ids);
   let removed = 0;
@@ -212,6 +248,7 @@ export function addRef(doc, file, ref) {
     mat: Array.from(ref.mat),
     file: ref.file,
     dirty: true, // baris baru: tidak punya `raw` asli untuk ditulis ulang
+    decals: cloneDecals(ref.decals),
   };
   // Disisipkan sebelum baris penutup `0 NOFILE` kalau ada, supaya struktur .mpd tetap sah.
   const closeIdx = file.items.findIndex((item) => item.kind === 'raw' && /^\s*0\s+NOFILE\b/i.test(item.raw));
@@ -329,6 +366,7 @@ export function mergeDocumentAsGroup(target, source, intoFile, { groupName } = {
           file: mapped,
           raw: mapped === item.file ? item.raw : undefined,
           dirty: mapped !== item.file,
+          decals: cloneDecals(item.decals),
         };
       }),
     };
@@ -375,6 +413,7 @@ export function ungroupRef(doc, ref) {
       mat,
       file: child.file,
       dirty: true,
+      decals: cloneDecals(child.decals),
     };
   });
   owner.items.splice(index, 1, ...created);
@@ -425,7 +464,7 @@ export function snapshotDocument(doc) {
       name: file.name,
       items: file.items.map((item) => (
         item.kind === 'ref'
-          ? { ...item, pos: { ...item.pos }, mat: Array.from(item.mat) }
+          ? { ...item, pos: { ...item.pos }, mat: Array.from(item.mat), decals: cloneDecals(item.decals) }
           : { ...item }
       )),
     })),
@@ -439,7 +478,7 @@ export function restoreDocument(doc, snapshot) {
     name: file.name,
     items: file.items.map((item) => (
       item.kind === 'ref'
-        ? { ...item, pos: { ...item.pos }, mat: Array.from(item.mat) }
+        ? { ...item, pos: { ...item.pos }, mat: Array.from(item.mat), decals: cloneDecals(item.decals) }
         : { ...item }
     )),
   }));
