@@ -17,3 +17,4 @@ scripts/audit-results/*
 # Screenshot dan JSON hasil probe saat mengembangkan editor. Ini keluaran alat ukur sekali
 # pakai, bukan sumber - sama sifatnya dengan scripts/audit-results per-tahap di atas.
 scratchpad-editor/
+scripts/.bounds-cache/

@@ -6,7 +6,8 @@
 // menanam definisi part versi Studio sendiri dan, kalau dimuat, menggantikan geometri pustaka
 // dengan hasil yang kacau. Satu pengecualian: part yang TIDAK ADA di pustaka mana pun (salinan
 // lokal maupun cermin CDN - mis. 5843, 7126, 77845, yang Studio punya tapi LDraw belum) diambil
-// definisinya dari model2.ldr; tanpa itu part tersebut hilang dari model.
+// definisinya dari model2.ldr; tanpa itu part tersebut hilang dari model. Pengecualian kedua:
+// part yang ADA di pustaka tapi titik asalnya berbeda dari versi Studio (lihat studioFrameParts).
 //
 // Tanpa pustaka zip: pembaca zip di bawah cuma mengerti apa yang dibutuhkan (direktori pusat,
 // simpan/deflate), dan deflate dikerjakan DecompressionStream milik browser.
@@ -150,6 +151,76 @@ function splitMpdBlocks(text) {
 
 const refsOf = (blockText) => [...blockText.matchAll(/^\s*1(?:\s+\S+){13}\s+(.+?)\s*$/gm)].map((m) => normName(m[1]));
 
+// --- Part yang titik asalnya berbeda di Studio ---
+//
+// Posisi part di model.ldr mengikuti part versi STUDIO. Untuk sebagian part, titik asal di Studio
+// berbeda dari di LDraw (pelek 6014b: pusatnya 13,75 LDU lebih rendah), jadi memakai part pustaka
+// membuat pelek tenggelam di dalam bannya. Pusat kotak pembatas kedua versi dibandingkan: versi
+// pustaka dari data/partBounds.json (dibuat scripts/generate-part-bounds.mjs), versi Studio
+// dihitung dari model2.ldr. Part yang pusatnya bergeser lebih dari ambang memakai definisi Studio.
+const ORIGIN_SHIFT_LDU = 3;
+
+let partBoundsPromise = null;
+function loadPartBounds() {
+  if (!partBoundsPromise) {
+    partBoundsPromise = fetch('data/partBounds.json')
+      .then((r) => (r.ok ? r.json() : {}))
+      .catch(() => ({}));
+  }
+  return partBoundsPromise;
+}
+
+/** Semua titik segitiga/segiempat sebuah blok model2.ldr, setelah transformasi bersarang. */
+function studioVertices(name, blocks, memo, depth = 0) {
+  if (memo.has(name)) return memo.get(name);
+  const text = blocks.get(name);
+  if (text === undefined || depth > 14) return [];
+  const out = [];
+  text.split('\n').forEach((raw) => {
+    const t = raw.trim().split(/\s+/);
+    if (t[0] === '1' && t.length >= 15) {
+      const m = t.slice(2, 14).map(Number);
+      const child = studioVertices(normName(t.slice(14).join(' ')), blocks, memo, depth + 1);
+      for (let i = 0; i < child.length; i += 3) {
+        const x = child[i]; const y = child[i + 1]; const z = child[i + 2];
+        out.push(
+          m[3] * x + m[4] * y + m[5] * z + m[0],
+          m[6] * x + m[7] * y + m[8] * z + m[1],
+          m[9] * x + m[10] * y + m[11] * z + m[2],
+        );
+      }
+    } else if (t[0] === '3' || t[0] === '4') {
+      for (let i = 2; i < t.length; i += 1) out.push(Number(t[i]));
+    }
+  });
+  memo.set(name, out);
+  return out;
+}
+
+/** Nama part (di model) yang pusat geometrinya di Studio bergeser dari versi pustakanya. */
+async function studioFrameParts(names, studio) {
+  const bounds = await loadPartBounds();
+  const memo = new Map();
+  const shifted = new Set();
+  names.forEach((n) => {
+    const lib = bounds[n];
+    if (!lib || !studio.has(n)) return;
+    const v = studioVertices(n, studio, memo);
+    if (v.length < 9) return;
+    const lo = [Infinity, Infinity, Infinity];
+    const hi = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < v.length; i += 3) {
+      for (let k = 0; k < 3; k += 1) {
+        if (v[i + k] < lo[k]) lo[k] = v[i + k];
+        if (v[i + k] > hi[k]) hi[k] = v[i + k];
+      }
+    }
+    const shift = Math.max(...[0, 1, 2].map((k) => Math.abs((lo[k] + hi[k]) / 2 - (lib[k] + lib[k + 3]) / 2)));
+    if (shift > ORIGIN_SHIFT_LDU) shifted.add(n);
+  });
+  return shifted;
+}
+
 /**
  * Part BrickLink-only dinamai `bl_<id>.dat` di model.ldr, tapi model2.ldr mendefinisikannya
  * tanpa awalan (`70682.dat`), atau tanpa akhiran varian (`bl_973pb5782c01_torso` -> `973pb5782`).
@@ -169,17 +240,26 @@ function aliasCandidates(name) {
 async function missingPartBlocks(modelText, model2Text) {
   const defined = splitMpdBlocks(modelText);
   const studio = splitMpdBlocks(model2Text);
-  const queue = refsOf(modelText).filter((n) => !defined.has(n) && (studio.has(n) || n.startsWith('bl_')));
+  const used = [...new Set(refsOf(modelText))].filter((n) => !defined.has(n));
+  const force = await studioFrameParts(used, studio); // ada di pustaka, tapi titik asalnya beda
+  if (force.size) console.warn('Part memakai definisi Studio (titik asal berbeda dari LDraw):', [...force]);
+  const queue = used.filter((n) => studio.has(n) || n.startsWith('bl_'));
   const take = new Map();
   while (queue.length) {
     const batch = [...new Set(queue.splice(0)).values()].filter((n) => !take.has(n) && !defined.has(n));
     const has = await Promise.all(batch.map((n) => libraryHas(n)));
     for (let i = 0; i < batch.length; i += 1) {
       const n = batch[i];
-      if (has[i]) continue;
+      if (has[i] && !force.has(n)) continue;
       if (studio.has(n)) {
         take.set(n, studio.get(n));
-        refsOf(studio.get(n)).forEach((r) => { if (studio.has(r) || r.startsWith('bl_')) queue.push(r); });
+        refsOf(studio.get(n)).forEach((r) => {
+          if (!studio.has(r) && !r.startsWith('bl_')) return;
+          // Subpart (`s/...`) sebuah part yang dipaksa ikut versi Studio: ia dirancang untuk
+          // kerangka part itu, jadi versi pustakanya tidak boleh dipasangkan.
+          if (force.has(n) && r.startsWith('s/')) force.add(r);
+          queue.push(r);
+        });
         continue;
       }
       // Tak ada definisi bernama persis ini: cari nama kembarannya, lalu buat berkas pengarah
