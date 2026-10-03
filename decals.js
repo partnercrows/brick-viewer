@@ -271,6 +271,27 @@ export function disposeDecalMesh(mesh) {
   mesh.material?.dispose();
 }
 
+/**
+ * Sisi part yang paling menghadap kamera. Label hanya terlihat dari luar permukaannya, jadi
+ * sisi bawaan yang asal (+Z) sering berakhir di belakang part - label "tidak muncul" padahal
+ * ada. Memakai sisi yang sedang terlihat membuat label baru langsung tampak.
+ */
+export function faceTowardCamera(node, cameraPosition) {
+  node.updateWorldMatrix(true, false);
+  const box = localBoxOf(node);
+  if (box.isEmpty()) return DECAL_DEFAULTS.face;
+  const centre = box.getCenter(new THREE.Vector3()).applyMatrix4(node.matrixWorld);
+  const toCamera = cameraPosition.clone().sub(centre).normalize();
+  let best = DECAL_DEFAULTS.face;
+  let bestScore = -Infinity;
+  Object.entries(DECAL_FACES).forEach(([key, f]) => {
+    const n = new THREE.Vector3(...f.n).transformDirection(node.matrixWorld);
+    const score = n.dot(toCamera);
+    if (score > bestScore) { bestScore = score; best = key; }
+  });
+  return best;
+}
+
 /** Pasang semua label sebuah part sebagai anak node-nya; mengembalikan mesh yang dibuat. */
 export function attachDecals(node, decals) {
   if (!decals || !decals.length) return [];

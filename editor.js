@@ -22,7 +22,7 @@ import {
   mergeDocumentAsGroup, ungroupRef, groupRefs, rotateRefsAbout, setRefDecals,
 } from './mpd.js';
 import {
-  DECAL_DEFAULTS, DECAL_FACES, normalizeDecal, attachDecals, detachDecals, localBoxOf, imageFileToDecalData,
+  DECAL_DEFAULTS, DECAL_FACES, normalizeDecal, attachDecals, detachDecals, localBoxOf, imageFileToDecalData, faceTowardCamera,
 } from './decals.js';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { initTracer } from './tracer.js';
@@ -2073,6 +2073,12 @@ Object.entries(DECAL_FACES).forEach(([key, f]) => {
   labelEls.Face.appendChild(opt);
 });
 
+/** Sisi yang sedang menghadap kamera untuk part yang sedang diberi label. */
+const labelVisibleFace = () => {
+  const node = labelNode();
+  return node ? faceTowardCamera(node, camera.position) : DECAL_DEFAULTS.face;
+};
+
 const labelPanelOpen = () => labelPanelEl.style.display !== 'none';
 const labelNode = () => {
   if (!labelRef) return null;
@@ -2171,7 +2177,7 @@ function openLabelPanel() {
   labelPanelEl.style.display = 'flex';
   labelPristine = false;
   if (!labelDraft.length) {
-    labelDraft.push(normalizeDecal(DECAL_DEFAULTS));
+    labelDraft.push(normalizeDecal({ ...DECAL_DEFAULTS, face: labelVisibleFace() }));
     labelPristine = true;
     labelPreview();
   }
@@ -2238,7 +2244,7 @@ onLabel(labelEls.ImageInput, 'change', async () => {
     if (!labelRef) return; // panel ditutup selagi gambar diproses
     if (labelPristine && labelDraft.length === 1) { labelDraft = []; labelIndex = 0; }
     labelPristine = false;
-    const face = labelDraft[labelIndex] ? labelDraft[labelIndex].face : 'z+';
+    const face = labelVisibleFace();
     labelDraft.push(normalizeDecal({ type: 'image', src, ar, face }));
     labelIndex = labelDraft.length - 1;
     labelPreview();
@@ -2249,7 +2255,7 @@ onLabel(labelEls.ImageInput, 'change', async () => {
   }
 });
 onLabel(labelEls.New, 'click', () => {
-  labelDraft.push(normalizeDecal({ ...DECAL_DEFAULTS, text: 'LABEL' }));
+  labelDraft.push(normalizeDecal({ ...DECAL_DEFAULTS, text: 'LABEL', face: labelVisibleFace() }));
   labelIndex = labelDraft.length - 1;
   labelPreview();
   labelRefresh();
