@@ -221,6 +221,45 @@ async function studioFrameParts(names, studio) {
   return shifted;
 }
 
+// --- Kode warna di blok part Studio ---
+//
+// Di definisi part buatan Studio (model2.ldr), warna eksplisit memakai ID warna BRICKLINK, bukan
+// kode LDraw: steering wheel hitam 3829c01 ditulis `1 11 ...` padahal di LDraw hitam = 0 (11 di
+// LDraw adalah Light Turquoise, jadi rodanya tampil turquoise). Terukur pada 792 part yang ada di
+// kedua sisi, di semua sampel: tiap pasangan cocok dengan tabel BrickLink (11->0 sebanyak 22
+// kali, 3->14, 8->6, 1->15, 12->47) dan tidak ada yang berupa kode LDraw yang sama.
+// Kode yang tidak ada di tabel dan juga tidak dikenal LDraw (mis. 91 di print kayu 63864pb049)
+// jatuh ke magenta; itu diganti 16 (ikut warna pemakai).
+const BRICKLINK_TO_LDRAW = {
+  1: 15, 2: 19, 3: 14, 4: 25, 5: 4, 6: 2, 7: 1, 8: 6, 9: 7, 10: 8, 11: 0, 12: 47,
+  14: 33, 15: 43, 17: 36, 18: 46, 20: 34, 34: 27, 36: 10, 38: 484, 42: 73, 49: 503,
+  59: 320, 62: 9, 63: 272, 69: 28, 80: 288, 85: 72, 86: 71, 88: 70, 98: 57,
+};
+
+let colourCodesPromise = null;
+function ldrawColourCodes() {
+  if (!colourCodesPromise) {
+    colourCodesPromise = fetch('ldraw-library/LDConfig.ldr')
+      .then((r) => (r.ok ? r.text() : ''))
+      .then((t) => new Set([...t.matchAll(/CODE\s+(\d+)/g)].map((m) => Number(m[1]))))
+      .catch(() => new Set());
+  }
+  return colourCodesPromise;
+}
+
+const COLOUR_FIELD = /^(\s*[1-5]\s+)(-?\d+)(?=\s)/gm;
+const DIRECT_COLOUR_MIN = 0x2000000; // 0x2RRGGBB: warna langsung, selalu sah
+
+function mapStudioColours(block, known) {
+  return block.replace(COLOUR_FIELD, (m, head, code) => {
+    const n = Number(code);
+    if (n === 16 || n === 24 || n >= DIRECT_COLOUR_MIN) return m;
+    if (BRICKLINK_TO_LDRAW[n] !== undefined) return `${head}${BRICKLINK_TO_LDRAW[n]}`;
+    if (!known.size || known.has(n)) return m; // LDConfig tidak terbaca: jangan menebak
+    return `${head}16`;
+  });
+}
+
 /**
  * Part BrickLink-only dinamai `bl_<id>.dat` di model.ldr, tapi model2.ldr mendefinisikannya
  * tanpa awalan (`70682.dat`), atau tanpa akhiran varian (`bl_973pb5782c01_torso` -> `973pb5782`).
@@ -278,7 +317,8 @@ async function missingPartBlocks(modelText, model2Text) {
   // segitiga part kustom jadi warna galat (merah jambu) alih-alih mengikuti warna pemakainya.
   // Begitu pula -2 (warna garis tepi) -> 24.
   const inherit = (b) => b.replace(/^(\s*[1-5]\s+)-([12])(?=\s)/gm, (_, a, c) => `${a}${c === '1' ? 16 : 24}`);
-  return [...take.values()].map(inherit);
+  const known = await ldrawColourCodes();
+  return [...take.values()].map(inherit).map((b) => mapStudioColours(b, known));
 }
 
 /**
