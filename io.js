@@ -250,14 +250,44 @@ function ldrawColourCodes() {
 const COLOUR_FIELD = /^(\s*[1-5]\s+)(-?\d+)(?=\s)/gm;
 const DIRECT_COLOUR_MIN = 0x2000000; // 0x2RRGGBB: warna langsung, selalu sah
 
+/**
+ * Warna tambahan Studio berpola 100000 + N (mis. 100040 untuk kaca asap di 60's Police Van)
+ * adalah warna N di LDraw (40 = Trans_Black) dengan nama lain. Kalau N tidak dikenal juga,
+ * `fallback` dipakai: 16 di dalam part (ikut pemakai), warna nyata di tingkat model.
+ */
+function extendedStudioColour(n, known, fallback) {
+  const base = n - 100000;
+  return base > 0 && base < 100000 && known.has(base) ? base : fallback;
+}
+
 function mapStudioColours(block, known) {
   return block.replace(COLOUR_FIELD, (m, head, code) => {
     const n = Number(code);
     if (n === 16 || n === 24 || n >= DIRECT_COLOUR_MIN) return m;
+    if (!known.size) return BRICKLINK_TO_LDRAW[n] !== undefined ? `${head}${BRICKLINK_TO_LDRAW[n]}` : m;
+    if (n >= 100000) return `${head}${extendedStudioColour(n, known, 16)}`;
     if (BRICKLINK_TO_LDRAW[n] !== undefined) return `${head}${BRICKLINK_TO_LDRAW[n]}`;
-    if (!known.size || known.has(n)) return m; // LDConfig tidak terbaca: jangan menebak
+    if (known.has(n)) return m;
     return `${head}16`;
   });
+}
+
+/**
+ * Warna di model.ldr sendiri memakai kode LDraw, tapi Studio menambahkan kode 1000NN. Yang tetap
+ * tidak dikenal diganti Light Bluish Gray (71) - lebih baik daripada magenta, dan dicatat.
+ */
+function normaliseModelColours(text, known) {
+  if (!known.size) return text;
+  const unknown = new Set();
+  const out = text.replace(COLOUR_FIELD, (m, head, code) => {
+    const n = Number(code);
+    if (n === 16 || n === 24 || n >= DIRECT_COLOUR_MIN || n < 0 || known.has(n)) return m;
+    const mapped = extendedStudioColour(n, known, 71);
+    if (mapped === 71 && n !== 71) unknown.add(n);
+    return `${head}${mapped}`;
+  });
+  if (unknown.size) console.warn('Kode warna tidak dikenal LDraw diganti abu-abu:', [...unknown]);
+  return out;
 }
 
 /**
@@ -266,13 +296,30 @@ function mapStudioColours(block, known) {
  * Urutan dari yang paling mirip.
  */
 function aliasCandidates(name) {
-  const m = /^bl_(.+)\.dat$/.exec(name);
-  if (!m) return [];
-  const trimmed = m[1].replace(/_[a-z]+$/, '').replace(/_\d+_\d+$/, '');
-  const noC = trimmed.replace(/c\d+$/, '');
-  const head = /^(\d+[a-z]?)/.exec(m[1]);
-  return [...new Set([m[1], trimmed, noC, trimmed.replace(/c(?=pb)/, ''), head && head[1]])]
-    .filter(Boolean).map((c) => `${c}.dat`).filter((c) => c !== name);
+  const ids = [];
+  const bl = /^bl_(.+)\.dat$/.exec(name);
+  if (bl) {
+    const trimmed = bl[1].replace(/_[a-z]+$/, '').replace(/_\d+_\d+$/, '');
+    const noC = trimmed.replace(/c\d+$/, '');
+    const head = /^(\d+[a-z]?)/.exec(bl[1]);
+    ids.push(bl[1], trimmed, noC, trimmed.replace(/c(?=pb)/, ''), head && head[1]);
+  } else {
+    const plain = /^(.+)\.dat$/.exec(name);
+    if (plain) {
+      ids.push(plain[1]);
+      // Sub-rakitan `103435c01` didefinisikan Studio sebagai part dasarnya `103435`.
+      const asm = /^(\d+[a-z]?)c\d+$/.exec(plain[1]);
+      if (asm) ids.push(asm[1]);
+    }
+  }
+  // Studio menulis cetakan sebagai `pb02`, LDraw sebagai `p02` (65834p02 <-> 65834pb02).
+  const printed = ids.filter(Boolean).map((c) => c.replace(/(\d)p(\d+)$/, '$1pb$2'));
+  const full = [...new Set([...ids, ...printed])].filter(Boolean).map((c) => `${c}.dat`);
+  // Bentuk lain di model2.ldr: blok tanpa `.dat` (`0 FILE 7547`) dan blok berawalan `rename_`.
+  const extra = [];
+  full.forEach((f) => { extra.push(f.replace(/\.dat$/, ''), `rename_${f}`); });
+  extra.push(`rename_${name}`, name.replace(/\.dat$/, ''));
+  return [...new Set([...full, ...extra])].filter((c) => c !== name);
 }
 
 /** Blok model2.ldr untuk part yang dipakai model.ldr tapi tidak dikenal pustaka mana pun. */
@@ -282,7 +329,7 @@ async function missingPartBlocks(modelText, model2Text) {
   const used = [...new Set(refsOf(modelText))].filter((n) => !defined.has(n));
   const force = await studioFrameParts(used, studio); // ada di pustaka, tapi titik asalnya beda
   if (force.size) console.warn('Part memakai definisi Studio (titik asal berbeda dari LDraw):', [...force]);
-  const queue = used.filter((n) => studio.has(n) || n.startsWith('bl_'));
+  const queue = [...used];
   const take = new Map();
   while (queue.length) {
     const batch = [...new Set(queue.splice(0)).values()].filter((n) => !take.has(n) && !defined.has(n));
@@ -329,7 +376,10 @@ function substituteCandidates(name) {
   const out = [];
   const legacy = /^(.+?)bp([a-z0-9]+)\.dat$/.exec(name);
   if (legacy) out.push(`${legacy[1]}p${legacy[2]}.dat`);
-  const base = /^(\d+[a-z]?)(?:b?p[a-z0-9]+|pb\d+[a-z0-9]*|c\d+[a-z0-9]*)\.dat$/.exec(name);
+  // Huruf versi pada part polos (`30124b` -> `30124`): LDraw dan Studio tidak selalu punya versi yang sama.
+  const versioned = /^(\d+)[a-z]\.dat$/.exec(name);
+  if (versioned) out.push(`${versioned[1]}.dat`);
+  const base = /^(\d+[a-z]?)(?:b?p[a-z0-9]+|pb\d+[a-z0-9]*|c\d+[a-z0-9]*|d[a-z0-9]{2,3})\.dat$/.exec(name);
   if (base) out.push(`${base[1]}.dat`, `${base[1].replace(/[a-z]$/, '')}.dat`);
   return [...new Set(out)].filter((c) => c !== name);
 }
@@ -367,7 +417,10 @@ export async function readStudioIo(file) {
     || entries.find((e) => /\.(ldr|mpd)$/.test(base(e)) && base(e) !== 'model2.ldr' && base(e) !== 'modelv2.ldr');
   if (!pick) throw new Error('tidak ada model.ldr di dalam berkas .io');
   const dec = new TextDecoder('utf-8');
-  const text = dec.decode(await readEntry(buf, pick)).replace(/^﻿/, '');
+  const text = normaliseModelColours(
+    dec.decode(await readEntry(buf, pick)).replace(/^﻿/, ''),
+    await ldrawColourCodes(),
+  );
   const m2 = entries.find((e) => base(e) === 'model2.ldr');
   if (!m2 || pick === m2) return text;
   try {
