@@ -12,6 +12,7 @@ import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { parseColorIntent, describeColorDirective } from './ai-color-intent.js';
 import { selectFewShotExample } from './ai-fewshot.js';
+import { startPhotoRender } from './photo.js';
 import { computeAABB, detectOverlaps, detectFloating, findRestingSurfaceY, xzOverlapFraction } from './ai-geometry.js';
 import {
   KIND, kindsMate, isAxialKind, deriveSocketField, getConnectorProfile,
@@ -10274,6 +10275,114 @@ function downloadBlob(blob, filename) {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
+}
+
+// --- Preset Studio & Render foto -------------------------------------------------------
+// Preset: satu tombol yang menyetel kontrol yang sudah ada ke tampilan foto produk. Lewat
+// event `change`/`input` yang sama dengan jika pengguna menyetelnya sendiri, jadi tidak ada
+// jalur terpisah yang bisa menyimpang dari kontrolnya.
+function setControl(el, value) {
+  if (!el) return;
+  if (el.type === 'checkbox') el.checked = !!value; else el.value = value;
+  el.dispatchEvent(new Event(el.type === 'range' ? 'input' : 'change', { bubbles: true }));
+}
+const studioPresetBtn = document.getElementById('studioPresetBtn');
+if (studioPresetBtn) {
+  studioPresetBtn.addEventListener('click', () => {
+    setControl(showEdgesEl, false);
+    setControl(premiumRenderEl, true);
+    setControl(backgroundPatternEl, 'none');
+    setControl(materialRoughnessEl, 0.22);
+    setControl(exposureEl, 0.9);
+    setStatus('Preset Studio dipakai: tanpa garis tepi, AO nyala, plastik mengilap.', 'ready');
+  });
+}
+
+// Render foto: path tracing di kanvas terpisah (lihat photo.js). Ukuran, latar transparan,
+// dan kamera mengikuti ekspor PNG supaya hasilnya persis bingkai yang sedang terlihat.
+const photoRenderBtn = document.getElementById('photoRenderBtn');
+const photoOverlayEl = document.getElementById('photoOverlay');
+const photoStatusEl = document.getElementById('photoStatus');
+const photoBarFillEl = document.getElementById('photoBarFill');
+const photoHostEl = document.getElementById('photoCanvasHost');
+const photoCancelBtn = document.getElementById('photoCancelBtn');
+const photoSaveBtn = document.getElementById('photoSaveBtn');
+const photoCloseBtn = document.getElementById('photoCloseBtn');
+let photoJob = null;
+
+// Kanvas hasil dipaskan ke layar dengan menyetel ukuran CSS-nya langsung: max-width dan
+// max-height pada elemen kanvas bekerja sendiri-sendiri dan merusak rasio gambar.
+function fitPhotoCanvas() {
+  const c = photoHostEl.firstElementChild;
+  if (!c || !c.width) return;
+  const k = Math.min((window.innerWidth - 32) / c.width, (window.innerHeight - 120) / c.height, 1);
+  c.style.width = `${Math.floor(c.width * k)}px`;
+  c.style.height = `${Math.floor(c.height * k)}px`;
+}
+window.addEventListener('resize', fitPhotoCanvas);
+
+function closePhotoOverlay() {
+  if (photoJob) { photoJob.dispose(); photoJob = null; }
+  photoHostEl.replaceChildren();
+  photoOverlayEl.hidden = true;
+}
+
+async function runPhotoRender() {
+  if (!model) { setStatus('Muat model dulu sebelum render foto.', 'error'); return; }
+  if (photoJob) return;
+  const { w, h } = exportSizeFor(exportSizeEl.value);
+  const total = parseInt(document.getElementById('photoSamples').value, 10) || 256;
+  photoOverlayEl.hidden = false;
+  photoSaveBtn.disabled = true;
+  photoCancelBtn.disabled = false;
+  photoBarFillEl.style.width = '0%';
+  photoStatusEl.textContent = 'Menyiapkan...';
+  const onProgress = ({ samples, total: t, phase }) => {
+    photoBarFillEl.style.width = `${Math.min(100, (samples / t) * 100)}%`;
+    photoStatusEl.textContent = samples > 0 ? `${phase} ${samples}/${t} sampel (${w}x${h})` : phase;
+    if (samples > 0) photoSaveBtn.disabled = false;
+  };
+  let job;
+  try {
+    job = await startPhotoRender({
+      model, camera, groundY: ground.position.y, modelMaxDim, keyDir: LIGHT_DIR,
+      background: skyMat.color, transparent: exportTransparentEl.checked,
+      width: w, height: h, samples: total, exposure: renderer.toneMappingExposure,
+      bevel: document.getElementById('photoBevel').checked, onProgress,
+    });
+  } catch (err) {
+    photoStatusEl.textContent = `Gagal: ${err.message}`;
+    return;
+  }
+  photoJob = job;
+  photoHostEl.replaceChildren(job.canvas);
+  fitPhotoCanvas();
+  try {
+    const finished = await job.done;
+    if (photoJob !== job) return; // ditutup selagi berjalan
+    photoStatusEl.textContent = finished
+      ? `Selesai: ${total} sampel, ${w}x${h}.`
+      : `Dihentikan di ${Math.floor(job.samples)} sampel; masih bisa disimpan.`;
+    photoSaveBtn.disabled = job.samples < 1;
+    photoCancelBtn.disabled = true;
+  } catch (err) {
+    photoStatusEl.textContent = `Gagal merender: ${err.message}`;
+    photoCancelBtn.disabled = true;
+  }
+}
+
+if (photoRenderBtn) {
+  photoRenderBtn.addEventListener('click', runPhotoRender);
+  photoCancelBtn.addEventListener('click', () => { if (photoJob) photoJob.cancel(); });
+  photoCloseBtn.addEventListener('click', closePhotoOverlay);
+  photoSaveBtn.addEventListener('click', async () => {
+    if (!photoJob) return;
+    const blob = await photoJob.toBlob();
+    if (!blob) { photoStatusEl.textContent = 'Gagal membuat PNG.'; return; }
+    const base = (currentModelFileName || 'brick-model').replace(/\.[^.]+$/, '');
+    const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+    downloadBlob(blob, `${base}-foto-${Math.floor(photoJob.samples)}spp-${stamp}.png`);
+  });
 }
 
 // --- Drive mode -----------------------------------------------------------------------

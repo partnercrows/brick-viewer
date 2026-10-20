@@ -11,7 +11,7 @@ const VERSION = 'v1';
 const SHELL = `eil-shell-${VERSION}`;
 const ASSETS = `eil-assets-${VERSION}`;
 const SHELL_FILES = [
-  './', './index.html', './editor.html', './app.js', './editor.js', './io.js', './mpd.js', './decals.js',
+  './', './index.html', './editor.html', './app.js', './editor.js', './io.js', './mpd.js', './decals.js', './photo.js',
   './connectors.js', './tracer.js', './ai-color-intent.js', './ai-fewshot.js', './ai-geometry.js',
   './ui-bricks.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png',
 ];

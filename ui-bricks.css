@@ -393,3 +393,14 @@ button:disabled,
   filter: none;
   cursor: default;
 }
+
+/* Render foto (path tracing): lapisan layar penuh dengan kanvas hasil render. */
+#photoOverlay { position: fixed; inset: 0; z-index: 9999; background: rgba(10, 12, 16, 0.86); display: flex; align-items: center; justify-content: center; padding: 16px; }
+#photoOverlay[hidden] { display: none; }
+#photoOverlay .photoBox { display: flex; flex-direction: column; gap: 8px; max-width: 100%; max-height: 100%; }
+#photoOverlay .photoHead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; color: #fff; }
+#photoOverlay .photoHead span { flex: 1; min-width: 120px; font-size: 13px; opacity: 0.85; }
+#photoOverlay .photoBar { height: 4px; background: rgba(255, 255, 255, 0.18); border-radius: 2px; overflow: hidden; }
+#photoOverlay #photoBarFill { height: 100%; width: 0; background: #ffd23f; transition: width 0.15s linear; }
+#photoOverlay #photoCanvasHost { min-height: 0; display: flex; justify-content: center; }
+#photoOverlay #photoCanvasHost canvas { border-radius: 6px; background: repeating-conic-gradient(#808080 0% 25%, #999 0% 50%) 50% / 20px 20px; }
