@@ -10,6 +10,8 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { FLOORS, floorTexture, roadTexture } from './floor.js';
+import { SkyLayers, Rain, WEATHER } from './sky.js';
 
 export const SKY_RADIUS = 9000;
 const COVE_FALLOFF = 1600;      // makin besar makin lebar cahaya di sekitar kota
@@ -23,7 +25,7 @@ export const THEMES = {
   kustom: { label: 'Kustom', mode: 'sky', a: '#5d93c9', b: '#cfe0ee', ground: '#8a8f98', light: 1, grid: true },
 };
 
-export const defaultLook = () => ({ theme: 'siang', ...THEMES.siang, ao: false, shadows: true });
+export const defaultLook = () => ({ theme: 'siang', ...THEMES.siang, ao: false, shadows: true, floor: 'plain', floorScale: 1, weather: 'clear' });
 
 export class Look {
   constructor({ scene, renderer, camera, sun, hemi, grid }) {
@@ -50,6 +52,13 @@ export class Look {
     );
     this.catcher.receiveShadow = true;
     this.ground.add(this.catcher);
+    // Lantai bertekstur, penanda jalan, awan/matahari, dan hujan.
+    this.roadGroup = new THREE.Group();
+    this.roadGroup.visible = false;
+    scene.add(this.roadGroup);
+    this.layers = new SkyLayers(scene, SKY_RADIUS);
+    this.rain = new Rain(scene);
+    this.rainDensity = 0.6;     // diatur dari preset kualitas
     this.composer = null;
     this.size = new THREE.Vector2();
     this.baseExposure = renderer.toneMappingExposure;
@@ -95,14 +104,128 @@ export class Look {
     this.skyGroundMat.color.set(l.ground);
     this.catcher.visible = cove;
     this.ground.receiveShadow = !cove;
-    this.scene.fog = cove ? null : new THREE.Fog(new THREE.Color(l.b), 3500, 9000);
     this.scene.background = null;
     this.grid.visible = !!l.grid;
-    this.sun.intensity = 1.1 * l.light;
-    this.hemi.intensity = 0.35 * l.light;
+    // Cuaca hanya untuk gaya "Langit + tanah"; di studio tidak ada langit.
+    const w = cove ? WEATHER.clear : (WEATHER[l.weather] || WEATHER.clear);
+    this.applyFloor(l, cove, w);
+    this.applyWeather(l, cove, w);
+    this.sun.intensity = 1.1 * l.light * w.light;
+    this.hemi.intensity = 0.35 * l.light * (1 + 0.25 * w.desat);
     this.renderer.toneMappingExposure = this.baseExposure * (0.6 + 0.4 * l.light);
     this.setShadows(l.shadows !== false);
     return this.look;
+  }
+
+  /** Lantai: tekstur prosedural (dan penanda jalan raya) atau warna polos. */
+  applyFloor(l, cove, w) {
+    const kind = FLOORS[l.floor] ? l.floor : 'plain';
+    const def = FLOORS[kind];
+    const useMap = !cove && kind !== 'plain';
+    const baseKind = useMap ? (def.base || kind) : null;
+    const tex = useMap ? floorTexture(baseKind) : null;
+    const mat = this.skyGroundMat;
+    const wet = w.rain ? 1 : 0;
+    if (tex) {
+      const tile = (FLOORS[baseKind].tile || 700) * (l.floorScale || 1);
+      tex.repeat.set((SKY_RADIUS * 2) / tile, (SKY_RADIUS * 2) / tile);
+      mat.map = tex;
+      mat.color.setScalar(1 - 0.28 * wet);
+      mat.roughness = Math.max(0.2, (FLOORS[baseKind].roughness ?? 1) - 0.4 * wet);
+    } else {
+      mat.map = null;
+      mat.color.set(l.ground);
+      if (wet) mat.color.multiplyScalar(0.72);
+      mat.roughness = 1 - 0.4 * wet;
+    }
+    mat.needsUpdate = true;
+    this.buildRoad(useMap && def.roadAxes ? def.roadAxes : 0, wet);
+  }
+
+  buildRoad(axes, wet) {
+    const key = `${axes}`;
+    if (this.roadKey !== key) {
+      this.roadKey = key;
+      while (this.roadGroup.children.length) {
+        const c = this.roadGroup.children.pop();
+        c.geometry.dispose();
+        if (c.material.map && c.material.map !== roadTexture()) c.material.map.dispose();
+        c.material.dispose();
+      }
+      if (axes) {
+        const W = 960;
+        const half = SKY_RADIUS;
+        const mk = (len, rotY, cx, cz, tex) => {
+          const t = tex.clone();
+          t.needsUpdate = true;
+          t.wrapS = THREE.ClampToEdgeWrapping;
+          t.wrapT = THREE.RepeatWrapping;
+          t.repeat.set(1, len / 1920);
+          const m = new THREE.Mesh(new THREE.PlaneGeometry(W, len), new THREE.MeshStandardMaterial({
+            map: t, roughness: 0.92, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+          }));
+          m.rotation.set(-Math.PI / 2, 0, rotY, 'YXZ');
+          m.position.set(cx, 0.4, cz);
+          m.receiveShadow = true;
+          this.roadGroup.add(m);
+        };
+        const road = roadTexture();
+        if (axes === 1) {
+          mk(half * 2, 0, 0, 0, road);
+        } else {
+          const arm = half - W / 2;
+          mk(arm, 0, 0, -(W / 2 + arm / 2), road);      // utara
+          mk(arm, 0, 0, W / 2 + arm / 2, road);         // selatan
+          mk(arm, Math.PI / 2, -(W / 2 + arm / 2), 0, road);   // barat
+          mk(arm, Math.PI / 2, W / 2 + arm / 2, 0, road);      // timur
+          const center = floorTexture('asphalt').clone();
+          center.needsUpdate = true;
+          center.repeat.set(W / 900, W / 900);
+          const c = new THREE.Mesh(new THREE.PlaneGeometry(W, W), new THREE.MeshStandardMaterial({
+            map: center, roughness: 0.92, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2,
+          }));
+          c.rotation.x = -Math.PI / 2;
+          c.position.set(0, 0.4, 0);
+          c.receiveShadow = true;
+          this.roadGroup.add(c);
+        }
+      }
+    }
+    this.roadGroup.visible = axes > 0;
+    this.roadGroup.children.forEach((m) => { m.material.color.setScalar(1 - 0.25 * wet); m.material.roughness = 0.92 - 0.4 * wet; });
+  }
+
+  /** Awan, matahari/bulan/bintang, kabut, warna langit, dan hujan menurut cuaca. */
+  applyWeather(l, cove, w) {
+    this.layers.visible = !cove;
+    this.rain.visible = !cove && w.rain > 0;
+    this.rain.setDensity(w.rain ? this.rainDensity : 0);
+    if (cove) { this.scene.fog = null; return; }
+    const night = THREE.MathUtils.clamp((0.7 - l.light) / 0.35, 0, 1);      // malam = 1
+    // Langit memudar ke abu-abu saat mendung/hujan; kecerahan abu mengikuti terang tema.
+    const grayTop = new THREE.Color('#6a7079').multiplyScalar(0.3 + 0.7 * l.light);
+    const grayHor = new THREE.Color('#a2a8b0').multiplyScalar(0.3 + 0.7 * l.light);
+    const top = new THREE.Color(l.a).lerp(grayTop, w.desat);
+    const hor = new THREE.Color(l.b).lerp(grayHor, w.desat);
+    this.paintSky({ ...l, a: `#${top.getHexString()}`, b: `#${hor.getHexString()}`, mode: 'sky' });
+    const fogNear = 3500 * w.fog;
+    const fogFar = 9000 * w.fog;
+    this.scene.fog = new THREE.Fog(hor.clone(), fogNear, fogFar);
+    const bright = 0.3 + 0.7 * l.light;
+    const lit = new THREE.Color(1, 1, 1).lerp(hor.clone().multiplyScalar(1.4), l.theme === 'senja' ? 0.45 : 0.12).multiplyScalar(bright * (1 - 0.35 * w.desat));
+    const shade = lit.clone().multiplyScalar(0.62 - 0.22 * w.dark).lerp(new THREE.Color(0.36, 0.4, 0.48).multiplyScalar(bright), 0.35);
+    this.layers.configure({
+      cover: night > 0.5 ? Math.min(w.cover, 0.5) : w.cover, dark: w.dark, lit, shade,
+      sunVis: night > 0.5 ? 0 : w.sunVis, night: night * (1 - 0.8 * w.desat),
+    });
+  }
+
+  /** Dipanggil tiap frame: gerak awan, hujan, dan arah matahari. */
+  tick(dt) {
+    const sunDir = new THREE.Vector3().subVectors(this.sun.position, this.sun.target.position).normalize();
+    this.layers.update(dt, sunDir, this.camera.position);
+    this.sky.position.set(this.camera.position.x, 0, this.camera.position.z);
+    this.rain.update(dt, this.camera.position);
   }
 
   setShadows(on) {

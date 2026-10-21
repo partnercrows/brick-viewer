@@ -388,7 +388,32 @@ export class VehicleAudio {
   }
 
   /** Mematikan semua suara kendaraan (keluar dari Play). */
+  /** Suara hujan: derau putih yang disaring (desis lebat) di atas suara kendaraan; level 0 = mati. */
+  setRain(level) {
+    const ctx = this.ctx;
+    if (!ctx || !this.master) return;
+    if (!this.rainNode) {
+      const len = Math.floor(ctx.sampleRate * 3);
+      const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      let lp = 0;
+      for (let i = 0; i < len; i += 1) { const w = Math.random() * 2 - 1; lp += (w - lp) * 0.55; d[i] = lp; }
+      // sambungan loop mulus: 200 sampel terakhir dicampur ke awal
+      for (let i = 0; i < 200; i += 1) { const t = i / 200; d[i] = d[i] * t + d[len - 200 + i] * (1 - t); }
+      const src = ctx.createBufferSource();
+      src.buffer = buf; src.loop = true;
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 650;
+      const lpf = ctx.createBiquadFilter(); lpf.type = 'lowpass'; lpf.frequency.value = 8200;
+      const g = ctx.createGain(); g.gain.value = 0;
+      src.connect(hp).connect(lpf).connect(g).connect(this.master);
+      src.start();
+      this.rainNode = { src, g };
+    }
+    this.rainNode.g.gain.setTargetAtTime(level * 0.3, ctx.currentTime, 0.6);
+  }
+
   silence() {
+    if (this.rainNode) this.rainNode.g.gain.setTargetAtTime(0, this.ctx.currentTime, 0.1);
     this.voices.forEach((v) => this.disposeVoice(v));
     this.voices.clear();
     this.building = null;

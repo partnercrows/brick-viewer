@@ -15,6 +15,8 @@ import { Look, THEMES, defaultLook } from './scene/look.js';
 import { mergeActor } from './scene/merge.js';
 import { bakeEdits } from './scene/exportMpd.js';
 import { createCraft, stepBoat, stepPlane, floatBoat, flyPlanePath, resetAttitude, inWater } from './scene/craft.js';
+import { FLOORS } from './scene/floor.js';
+import { WEATHER } from './scene/sky.js';
 import { SPIN_DEFAULT, prepareSpin, stepSpin, resetSpin, spinNodesOf } from './scene/spin.js';
 import { prepareRig, resetRig, rigParts, animateRig, poseSeated, createWalker, stepWalker, summarizeRig, MINIFIG_LDR, MINIFIG_CAPE_LDR } from './scene/person.js';
 import { Recorder, outputSize } from './scene/recorder.js';
@@ -719,7 +721,7 @@ function setActorKind(a, kindIn) {
   const kind = motion === 'water' ? 'static' : (motion ? 'vehicle' : kindIn);
   a.kind = kind;
   a.motion = motion;
-  if (motion === 'boat' || motion === 'plane') a.audio.preset = 'truck';
+  if (motion === 'boat' || motion === 'plane') a.audio.preset = motion;
   if (person) {
     a.vehicle.forward = a.vehicle.forward === 'auto' ? '+z' : a.vehicle.forward;   // minifig LDraw menghadap -Z, setelah dibalik menjadi +Z
     a.audio.preset = 'none';
@@ -2919,10 +2921,10 @@ $('pathRecBtn').addEventListener('click', () => { togglePathRec(); $('pathRecBtn
 // ---------------------------------------------------------------- kualitas grafis (R5)
 // Satu pilihan menggantikan tiga saklar terpisah: bayangan, AO, dan batas kerapatan piksel.
 const QUALITY = {
-  low: { label: 'Rendah', shadows: false, ao: false, pr: 1, hint: 'Paling ringan: tanpa bayangan, piksel 1x. Untuk komputer lemah atau scene besar.' },
-  mid: { label: 'Sedang', shadows: true, ao: false, pr: 2, hint: 'Seimbang: bayangan menyala, tanpa AO. Pilihan awal.' },
-  auto: { label: 'Otomatis', shadows: true, ao: false, pr: 2, auto: true, hint: 'Bayangan menyala; kerapatan piksel naik-turun sendiri mengikuti beban supaya tetap lancar (gambar sedikit buram saat berat, tajam lagi saat ringan). Dikunci saat merekam.' },
-  high: { label: 'Tinggi', shadows: true, ao: true, pr: 2, hint: 'Paling indah: bayangan dan AO, piksel penuh. Berat; kurang cocok untuk merekam.' },
+  low: { label: 'Rendah', rain: 0.3, shadows: false, ao: false, pr: 1, hint: 'Paling ringan: tanpa bayangan, piksel 1x. Untuk komputer lemah atau scene besar.' },
+  mid: { label: 'Sedang', rain: 0.6, shadows: true, ao: false, pr: 2, hint: 'Seimbang: bayangan menyala, tanpa AO. Pilihan awal.' },
+  auto: { label: 'Otomatis', rain: 0.6, shadows: true, ao: false, pr: 2, auto: true, hint: 'Bayangan menyala; kerapatan piksel naik-turun sendiri mengikuti beban supaya tetap lancar (gambar sedikit buram saat berat, tajam lagi saat ringan). Dikunci saat merekam.' },
+  high: { label: 'Tinggi', rain: 1, shadows: true, ao: true, pr: 2, hint: 'Paling indah: bayangan dan AO, piksel penuh. Berat; kurang cocok untuk merekam.' },
 };
 let quality = (() => { try { const q = localStorage.getItem('sceneQuality'); return QUALITY[q] ? q : 'mid'; } catch { return 'mid'; } })();
 
@@ -2946,6 +2948,7 @@ function setQuality(q) {
   quality = q;
   autoScale = 1;
   try { localStorage.setItem('sceneQuality', q); } catch { /* tanpa penyimpanan */ }
+  looks.rainDensity = p.rain;
   setLook({ shadows: p.shadows, ao: logDepth ? false : p.ao });
   applyPixelRatio();
   if (q === 'high' && logDepth) setInfo('AO tidak tersedia karena presisi kedalaman tinggi menyala.');
@@ -2965,7 +2968,14 @@ function syncLookUI() {
   $('lookA').value = look.a;
   $('lookB').value = look.b;
   $('lookGround').value = look.ground;
-  $('lookGroundRow').style.display = look.mode === 'cove' ? 'none' : '';
+  const cove = look.mode === 'cove';
+  $('lookFloor').value = look.floor || 'plain';
+  $('lookFloorScale').value = look.floorScale || 1;
+  $('lookWeather').value = look.weather || 'clear';
+  $('lookGroundRow').style.display = cove || (look.floor && look.floor !== 'plain') ? 'none' : '';
+  $('lookFloorRow').style.display = cove ? 'none' : '';
+  $('lookFloorScaleRow').style.display = cove || !look.floor || look.floor === 'plain' ? 'none' : '';
+  $('lookWeatherRow').style.display = cove ? 'none' : '';
   $('lookGrid').checked = !!look.grid;
   $('lookShadows').checked = look.shadows !== false;
   $('lookAO').checked = !!look.ao;
@@ -2995,6 +3005,11 @@ function bindLookUI() {
   $('lookB').addEventListener('input', () => custom({ b: $('lookB').value }));
   $('lookGround').addEventListener('input', () => custom({ ground: $('lookGround').value }));
   $('lookGrid').addEventListener('change', () => setLook({ grid: $('lookGrid').checked }));
+  $('lookFloor').innerHTML = Object.entries(FLOORS).map(([k, f]) => `<option value="${k}">${f.label}</option>`).join('');
+  $('lookWeather').innerHTML = Object.entries(WEATHER).map(([k, w]) => `<option value="${k}">${w.label}</option>`).join('');
+  $('lookFloor').addEventListener('change', () => setLook({ floor: $('lookFloor').value, grid: $('lookFloor').value === 'plain' ? look.grid : false }));
+  $('lookFloorScale').addEventListener('input', () => setLook({ floorScale: Number($('lookFloorScale').value) }));
+  $('lookWeather').addEventListener('change', () => setLook({ weather: $('lookWeather').value }));
   $('lookShadows').addEventListener('change', () => setLook({ shadows: $('lookShadows').checked }));
   $('lookLog').checked = logDepth;
   if (logDepth) { $('lookAO').disabled = true; $('lookAO').parentElement.title = 'AO tidak tersedia saat presisi kedalaman tinggi menyala'; setLook({ ao: false }); }
@@ -3497,6 +3512,8 @@ function frame() {
   if (sp) partHelper.setFromObject(sp);
   if (!playing) orbit.update();
   updateVehicleLights();
+  looks.tick(dt);
+  if (playing && audio.ctx) audio.setRain(look.mode !== 'cove' && look.weather === 'rain' ? 1 : 0);
   const gq = gpuBegin();
   looks.render();
   gpuEnd(gq);
