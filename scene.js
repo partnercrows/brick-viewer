@@ -2793,6 +2793,75 @@ function stepAutoQuality(now) {
   } else autoOk = 0;
 }
 
+// ---------------------------------------------------------------- lampu depan kendaraan (tema gelap)
+// Saat tema gelap (cahaya <= 0,5, mis. Malam) tiga kendaraan terdekat dari kamera menyalakan dua lampu depan (SpotLight).
+// Jumlah lampu dibuat tetap (kolam) supaya shader tidak dikompilasi ulang tiap berganti kendaraan; di luar tema gelap
+// semua lampu dilepas dari scene.
+const HEAD_MAX = 3;
+const glowTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const g = c.getContext('2d');
+  const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  grad.addColorStop(0, 'rgba(255,248,220,1)'); grad.addColorStop(0.25, 'rgba(255,240,190,.55)'); grad.addColorStop(1, 'rgba(255,230,160,0)');
+  g.fillStyle = grad; g.fillRect(0, 0, 64, 64);
+  return new THREE.CanvasTexture(c);
+})();
+const headPool = [];     // { spots:[SpotLight,SpotLight], targets:[Object3D,Object3D], actor }
+function headPoolEntry(i) {
+  if (!headPool[i]) {
+    const spots = [0, 1].map(() => {
+      const l = new THREE.SpotLight(0xfff0c8, 1400000, 3000, 0.5, 0.65, 2);
+      l.castShadow = false;
+      return l;
+    });
+    const glows = [0, 1].map(() => {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+      sp.scale.setScalar(70);
+      return sp;
+    });
+    headPool[i] = { spots, glows, targets: [new THREE.Object3D(), new THREE.Object3D()], actor: null };
+    spots.forEach((l, k) => { l.target = headPool[i].targets[k]; });
+  }
+  return headPool[i];
+}
+function releaseHeadlights(e) {
+  [...e.spots, ...e.glows, ...e.targets].forEach((o) => { if (o.parent) o.parent.remove(o); });
+  e.actor = null;
+}
+const _hp = new THREE.Vector3();
+function updateVehicleLights() {
+  const dark = look.light !== undefined && look.light <= 0.5;
+  if (!dark) { headPool.forEach((e) => { if (e.actor) releaseHeadlights(e); }); return; }
+  const list = [...actors.values()].filter((a) => a.kind === 'vehicle' && a.vehicle.forwardVec && a.vehicle.modelSize)
+    .map((a) => ({ a, d: camera.position.distanceToSquared(a.root.getWorldPosition(_hp)) }))
+    .sort((x, y) => x.d - y.d).slice(0, HEAD_MAX).map((x) => x.a);
+  for (let i = 0; i < HEAD_MAX; i += 1) {
+    const e = headPoolEntry(i);
+    const a = list[i] || null;
+    if (!a) { if (e.actor) releaseHeadlights(e); continue; }
+    if (e.actor !== a) {
+      if (e.actor) releaseHeadlights(e);
+      e.actor = a;
+      [...e.spots, ...e.glows, ...e.targets].forEach((o) => a.root.add(o));
+    }
+    const v = a.vehicle;
+    const f = v.forwardVec;
+    const alongX = Math.abs(f.x) > Math.abs(f.z);
+    const half = (alongX ? v.modelSize.x : v.modelSize.z) / 2;
+    const width = alongX ? v.modelSize.z : v.modelSize.x;
+    const lat = new THREE.Vector3(-f.z, 0, f.x);
+    [-1, 1].forEach((side, k) => {
+      const p = v.modelCentre.clone().addScaledVector(f, half * 0.96).addScaledVector(lat, side * width * 0.3);
+      p.y = v.modelSize.y * 0.3;
+      p.add(a.model.position);
+      e.spots[k].position.copy(p);
+      e.glows[k].position.copy(p);
+      e.targets[k].position.copy(p).addScaledVector(f, 900).setY(0);
+    });
+  }
+}
+
 let fpsFrames = 0;
 let fpsT = performance.now();
 function tickFps(now) {
@@ -3086,6 +3155,7 @@ function frame() {
   pathGroup.visible = !recording;
   if (sp) partHelper.setFromObject(sp);
   if (!playing) orbit.update();
+  updateVehicleLights();
   const gq = gpuBegin();
   looks.render();
   gpuEnd(gq);

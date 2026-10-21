@@ -211,3 +211,6 @@ Pengguna minta catatan ini disimpan untuk **review terakhir** setelah semua fase
 - L3: titik jalur punya "Tunggu di titik" (detik; elemen ke-3 titik), kendaraan melambat, berhenti, menunggu, lanjut; titik bertunggu berwarna oranye. Teruji: van berhenti ±4 dtk di titik lalu lanjut. Belum: penghitung mundur visual, tunggu di mode bolak-balik belum diuji.
 - L7: panel Pengaturan dilipat per bagian (ingat keadaan). L5: CSS layar sempit (<=1100px dan <=760px) ditambahkan tetapi belum dicoba di jendela/ponsel nyata. L9: GAME_MODE_DESIGN.md diperbarui. Panel performa dipindah ke kanan atas agar tak menimpa bar petunjuk.
 - Tersisa (besar): L1 decal, L2 Edit brick menulis MPD, L4 kotak tabrakan non-persegi, L6 lampu kendaraan/jalan untuk tema Malam.
+
+**L6 lampu depan kendaraan - 2026-10-21**
+- Saat tema gelap (look.light <= 0,5, yaitu Malam) tiga kendaraan terdekat dari kamera menyalakan dua SpotLight depan + sprite cahaya (kolam 3 entri, dilepas dari scene di tema terang). Teruji tampilan atas dan samping: dua kolam cahaya di depan van dan titik cahaya di lampu. Belum: lampu jalan/bangunan, lampu rem, lampu pada kendaraan >3, dampak FPS pada scene besar (GPU uji 8 ms); posisi lampu = ujung depan kotak model (bukan lampu asli model); Senja (0,8) tidak menyalakan lampu.
