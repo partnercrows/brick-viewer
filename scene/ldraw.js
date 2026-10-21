@@ -7,6 +7,8 @@ import * as THREE from 'three';
 import { LDrawLoader } from 'three/addons/loaders/LDrawLoader.js';
 import { localLdrawManifestReady, resolveLocalLdrawPath } from '../connectors.js';
 import { resolveCoplanar } from './coplanar.js';
+import { parseDocument, refsOf } from '../mpd.js';
+import { attachDecals } from '../decals.js';
 
 const PARTS_LIBRARY_PATH = 'https://raw.githubusercontent.com/gkjohnson/ldraw-parts-library/master/complete/ldraw/';
 // Sama dengan viewer: di atas ambang ini smoothNormals terlalu mahal untuk thread utama.
@@ -60,6 +62,38 @@ function releaseSubfiles() {
   subfileBlobs = null;
 }
 
+// Label (decal) disimpan sebagai baris `0 !EIL_DECAL {json}` setelah baris part-nya (lihat mpd.js). LDrawLoader
+// mengabaikannya, jadi dipetakan ke node hasil parse seperti di viewer: anak sebuah model dibuat satu per baris
+// tipe-1 dengan urutan yang sama, lalu label dipasang sebagai anak node part-nya.
+const normaliseDecalFile = (n) => String(n).replace(/\\/g, '/').toLowerCase();
+function applyDecalsFromText(group, text) {
+  if (!/^\s*0\s+!EIL_DECAL\s/m.test(text)) return 0;
+  let doc;
+  try { doc = parseDocument(text); } catch (err) { console.warn('Label dilewati:', err); return 0; }
+  const files = new Map(doc.files.map((f) => [normaliseDecalFile(f.name), f]));
+  let attached = 0;
+  const walk = (node, file, depth) => {
+    if (depth > 8) return;
+    const kids = node.children.filter((c) => c.userData && c.userData.fileName !== undefined);
+    let from = 0;
+    refsOf(file).forEach((ref) => {
+      const want = normaliseDecalFile(ref.file);
+      let k = -1;
+      for (let i = from; i < kids.length; i += 1) {
+        if (normaliseDecalFile(kids[i].userData.fileName) === want) { k = i; break; }
+      }
+      if (k < 0) return;
+      const kid = kids[k];
+      from = k + 1;
+      if (ref.decals && ref.decals.length) attached += attachDecals(kid, ref.decals).length;
+      const sub = files.get(want);
+      if (sub) walk(kid, sub, depth + 1);
+    });
+  };
+  walk(group, doc.files[0], 0);
+  return attached;
+}
+
 let loaderPromise = null;
 function getLoader() {
   if (!loaderPromise) {
@@ -111,6 +145,8 @@ export function parseLDraw(text) {
       });
       // Permukaan sebidang yang bertumpuk dipisahkan sedikit supaya tidak berkedip (lihat coplanar.js).
       holder.userData.coplanar = resolveCoplanar(holder);
+      // Setelah coplanar (label memang sebidang dengan permukaan keping); berlaku untuk Part maupun submodel.
+      holder.userData.decals = applyDecalsFromText(raw, text);
       return holder;
     } finally {
       releaseSubfiles();

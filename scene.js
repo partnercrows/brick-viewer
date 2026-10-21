@@ -178,7 +178,7 @@ const origMaterial = new WeakMap(); // mesh -> material asli (userData tidak dip
 const ownMaterial = new WeakSet();  // mesh yang materialnya sudah dikloning milik sendiri
 function repaint(actor) {
   actor.model.traverse((n) => {
-    if (!n.isMesh) return;
+    if (!n.isMesh || n.userData.isDecal) return;      // label bertekstur tidak ikut diwarnai
     if (!origMaterial.has(n)) origMaterial.set(n, n.material);
     const part = meshPart.get(n);
     const e = part === undefined ? null : actor.edits[part];

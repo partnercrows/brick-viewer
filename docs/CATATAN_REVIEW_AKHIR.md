@@ -214,3 +214,7 @@ Pengguna minta catatan ini disimpan untuk **review terakhir** setelah semua fase
 
 **L6 lampu depan kendaraan - 2026-10-21**
 - Saat tema gelap (look.light <= 0,5, yaitu Malam) tiga kendaraan terdekat dari kamera menyalakan dua SpotLight depan + sprite cahaya (kolam 3 entri, dilepas dari scene di tema terang). Teruji tampilan atas dan samping: dua kolam cahaya di depan van dan titik cahaya di lampu. Belum: lampu jalan/bangunan, lampu rem, lampu pada kendaraan >3, dampak FPS pada scene besar (GPU uji 8 ms); posisi lampu = ujung depan kotak model (bukan lampu asli model); Senja (0,8) tidak menyalakan lampu.
+
+**L1 label (decal) tampil di scene - 2026-10-21**
+- Baris `0 !EIL_DECAL {json}` di MPD/LDR (label teks dan gambar dari editor) sekarang dipetakan ke part saat model dimuat (scene/ldraw.js, logika sama dengan viewer), dipasang setelah coplanar. Dilewati oleh penggabungan LOD/Play (merge.js) dan pewarnaan actor (repaint). Teruji dengan MPD buatan sendiri: label "HOTEL" tampil di sisi bata, bertahan setelah LOD, simpan-muat scene, dan Play (tanpa error).
+- Batas: belum ada model bawaan yang berisi label untuk dicoba; label hanya tampil, tidak bisa diedit di scene (edit lewat editor); file .io (Studio) tidak membawa label ini; decal bawaan LDraw/Studio berupa tekstur cetak pada part (bukan !EIL_DECAL) tidak ditangani.

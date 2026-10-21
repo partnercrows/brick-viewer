@@ -30,6 +30,7 @@ export function mergeActor(actor, skip = new Set()) {
   let before = 0;
   model.traverse((n) => {
     if (!(n.isMesh || n.isLineSegments) || !n.geometry || !n.geometry.attributes.position) return;
+    if (n.userData.isDecal) return;                   // label bertekstur dibiarkan apa adanya (UV tidak ikut digabung)
     if (!visibleChain(n)) return;
     for (let a = n.parent; a; a = a.parent) if (skip.has(a)) return;
     if (Array.isArray(n.material)) return;            // multi-bahan: biarkan apa adanya
