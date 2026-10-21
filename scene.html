@@ -149,6 +149,10 @@
   .slide output { text-align:right; color:var(--fg); font-variant-numeric:tabular-nums; }
   .psl { margin:12px 0 4px; grid-template-columns:130px 1fr 36px; }
 
+  #perf { position:absolute; right:12px; bottom:12px; z-index:4; display:none; padding:8px 12px; border-radius:10px; background:rgba(20,22,26,.88); border:1px solid var(--line); font:12px/1.5 'Rubik', sans-serif; color:var(--dim2); pointer-events:none; font-variant-numeric:tabular-nums; }
+  #perf b { color:var(--accent); font-size:14px; }
+  body.wizard #perf { display:none !important; }
+
   /* R5: pilihan kualitas grafis */
   .seg { display:flex; gap:4px; padding:4px; background:var(--panel2); border-radius:12px; }
   .seg button { flex:1; height:36px; border:0; border-radius:9px; background:transparent; color:var(--dim2); font:500 13px 'Rubik', sans-serif; }
@@ -229,9 +233,10 @@
       <p class="hint">Berlaku di Bangun dan Main. Geser ke kiri bila kamera terasa terlalu cepat.</p>
       <h3>Kualitas grafis</h3>
       <div id="qualSeg" class="seg" role="group" aria-label="Kualitas grafis">
-        <button type="button" data-q="low">Rendah</button><button type="button" data-q="mid">Sedang</button><button type="button" data-q="high">Tinggi</button>
+        <button type="button" data-q="low">Rendah</button><button type="button" data-q="mid">Sedang</button><button type="button" data-q="auto">Otomatis</button><button type="button" data-q="high">Tinggi</button>
       </div>
       <p class="hint" id="qualHint"></p>
+      <label class="chk" title="Juga bisa dengan tombol F3"><input id="perfChk" type="checkbox" /> Tampilkan panel performa (F3)</label>
       <h3>Tampilan</h3>
       <div class="row"><label>Tema</label><select id="lookTheme"></select></div>
       <div class="row"><label>Gaya</label><select id="lookMode"><option value="sky">Langit + tanah</option><option value="cove">Studio (menyatu)</option></select></div>
@@ -270,6 +275,7 @@
       <div id="drop">Lepas berkas model di sini</div>
       <div id="countdown"></div>
       <div id="toast"></div>
+      <div id="perf" role="status" aria-label="Performa"></div>
       <div id="hud"><span id="hudSwatch"></span><div><div id="hudName"></div><div id="hudChips"></div></div></div>
       <div id="floatbar" role="toolbar" aria-label="Alat objek terpilih">
         <button id="mMove" class="fb on" type="button" title="Pindah (1 atau G)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg><span>Pindah</span></button>
@@ -383,7 +389,7 @@
     </div>
   </div>
 </div>
-<div id="busy" role="alertdialog" aria-modal="true" aria-live="polite" aria-label="Memuat"><div class="spin" aria-hidden="true"></div><b>Please wait...</b><span class="msg" id="busyMsg"></span></div>
+<div id="busy" role="alertdialog" aria-modal="true" aria-live="polite" aria-label="Memuat"><div class="spin" aria-hidden="true"></div><b>Please wait...</b><span class="msg" id="busyMsg"></span><button id="busyClose" type="button" style="display:none;margin-top:6px;height:44px;padding:0 20px;border-radius:12px;font:500 14px 'Rubik',sans-serif">Terlalu lama? Tutup layar ini</button></div>
 <script type="importmap">
 { "imports": {
   "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",

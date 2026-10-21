@@ -294,12 +294,21 @@ function freeSpotNear(size) {
 }
 
 // ---------------------------------------------------------------- tambah / hapus / duplikat
+let busyTimer = 0;
 function setBusy(text) {
   const el = $('busy');
+  clearTimeout(busyTimer);
+  $('busyClose').style.display = 'none';
+  if (text) busyTimer = setTimeout(() => { $('busyClose').style.display = 'inline-block'; }, 20000);
   $('busyMsg').textContent = text || '';
   el.style.display = text ? 'flex' : 'none';
   if (text && document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
 }
+$('busyClose').addEventListener('click', () => {
+  // Proses mungkin masih berjalan di latar belakang; layar hanya dibuka supaya halaman tidak terkunci selamanya.
+  $('busy').style.display = 'none';
+  setInfo('Layar tunggu ditutup. Bila model yang dimuat tidak muncul, muat ulang halaman (F5).');
+});
 // Selama memuat, semua tombol keyboard diblokir (klik sudah diblokir oleh lapisan layar penuh).
 window.addEventListener('keydown', (e) => {
   if ($('busy').style.display !== 'none' && $('busy').style.display !== '') { e.preventDefault(); e.stopImmediatePropagation(); }
@@ -1112,13 +1121,15 @@ function setShadowExtent(half) {
 }
 
 let entering = false;
+let autoScale = 1;           // pengali kerapatan piksel kualitas Otomatis (0,5-1)
 let playMerges = [];          // pemulih penggabungan geometri selama Play
 
 // Kerapatan piksel render: di Play dibatasi 1,5 (layar resolusi tinggi dengan 2x membuat piksel 1,8x lebih banyak).
 function applyPixelRatio() {
   if (recording || recCounting) return;
   const cap = QUALITY[quality].pr;
-  renderer.setPixelRatio(Math.min(window.devicePixelRatio, playing ? Math.min(cap, 1.5 + (quality === 'high' ? 0.5 : 0)) : cap));
+  const base = Math.min(window.devicePixelRatio, playing ? Math.min(cap, 1.5 + (quality === 'high' ? 0.5 : 0)) : cap);
+  renderer.setPixelRatio(Math.max(0.5, base * (QUALITY[quality].auto ? autoScale : 1)));
   renderer.setSize(viewportEl.clientWidth, viewportEl.clientHeight, false);
 }
 
@@ -1329,7 +1340,7 @@ function stepPlay(dt) {
     const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
     for (let i = 0; i < steps; i += 1) stepDriver(player, d, input, dt / steps, solids, speedMul);
   }
-  samplePathRec();
+  samplePathRec(dt);
   vehicles().forEach((v) => {
     if (!hasPath(v) || (v === player && manual.has(v.id))) return;
     let r = runners.get(v.id);
@@ -1387,13 +1398,15 @@ function togglePathRec() {
   if (!player || player.kind !== 'vehicle') return;
   if (hasPath(player)) manual.add(player.id);       // jalur lama tidak boleh menyetir kendaraan selama merekam
   const p = player.root.position;
-  pathRec = { actor: player, start: { x: p.x, z: p.z, yaw: player.root.rotation.y }, pts: [] };
+  pathRec = { actor: player, start: { x: p.x, z: p.z, yaw: player.root.rotation.y }, pts: [], moveT: 0, moveSum: 0 };
   pendingPath.delete(player.id);
   toast('Merekam jalur: setir sampai selesai, lalu tekan J lagi.');
 }
 
-function samplePathRec() {
+function samplePathRec(dt) {
   if (!pathRec || player !== pathRec.actor) return;
+  const drv = drivers.get(player.id);
+  if (drv && Math.abs(drv.speed) > 20) { pathRec.moveT += dt; pathRec.moveSum += Math.abs(drv.speed) * dt; }
   const p = player.root.position;
   const last = pathRec.pts.length ? pathRec.pts[pathRec.pts.length - 1] : [pathRec.start.x, pathRec.start.z];
   if (Math.hypot(p.x - last[0], p.z - last[1]) >= REC_STEP) pathRec.pts.push([Math.round(p.x), Math.round(p.z)]);
@@ -1407,13 +1420,13 @@ function stopPathRec() {
   const last = r.pts.length ? r.pts[r.pts.length - 1] : [r.start.x, r.start.z];
   if (Math.hypot(p.x - last[0], p.z - last[1]) > 10) r.pts.push([Math.round(p.x), Math.round(p.z)]);
   if (r.pts.length < 2) { toast('Jalur terlalu pendek, tidak disimpan. Setir lebih jauh sebelum menekan J.'); return; }
-  pendingPath.set(r.actor.id, { start: r.start, pts: r.pts });
+  pendingPath.set(r.actor.id, { start: r.start, pts: r.pts, avg: r.moveT > 0.5 ? r.moveSum / r.moveT : 0 });
   toast(`Jalur direkam: ${r.pts.length} titik. Tekan Esc lalu Kembali ke Bangun (atau Enter) untuk memasangnya.`);
 }
 
 function applyPendingPaths() {
   const names = [];
-  pendingPath.forEach(({ start, pts }, id) => {
+  pendingPath.forEach(({ start, pts, avg }, id) => {
     const a = actors.get(id);
     if (!a) return;
     if (!names.length) pushUndo();
@@ -1422,7 +1435,9 @@ function applyPendingPaths() {
     a.root.position.x = start.x;
     a.root.position.z = start.z;
     a.root.rotation.y = start.yaw;
-    a.path = { ...old, mode: pts.length >= 4 && endGap < 300 ? 'loop' : 'once', points: pts };
+    // Kecepatan jalur = rata-rata kecepatan saat bergerak (pelari melambat di tikungan, jadi dinaikkan sedikit).
+    const speed = avg ? Math.max(3, Math.round((avg * 1.15) / 20)) : old.speed;
+    a.path = { ...old, mode: pts.length >= 4 && endGap < 300 ? 'loop' : 'once', points: pts, speed };
     names.push(a.name);
   });
   pendingPath.clear();
@@ -2496,12 +2511,15 @@ $('recBtn').addEventListener('click', toggleRecording);
 const QUALITY = {
   low: { label: 'Rendah', shadows: false, ao: false, pr: 1, hint: 'Paling ringan: tanpa bayangan, piksel 1x. Untuk komputer lemah atau scene besar.' },
   mid: { label: 'Sedang', shadows: true, ao: false, pr: 2, hint: 'Seimbang: bayangan menyala, tanpa AO. Pilihan awal.' },
+  auto: { label: 'Otomatis', shadows: true, ao: false, pr: 2, auto: true, hint: 'Bayangan menyala; kerapatan piksel naik-turun sendiri mengikuti beban supaya tetap lancar (gambar sedikit buram saat berat, tajam lagi saat ringan). Dikunci saat merekam.' },
   high: { label: 'Tinggi', shadows: true, ao: true, pr: 2, hint: 'Paling indah: bayangan dan AO, piksel penuh. Berat; kurang cocok untuk merekam.' },
 };
 let quality = (() => { try { const q = localStorage.getItem('sceneQuality'); return QUALITY[q] ? q : 'mid'; } catch { return 'mid'; } })();
 
 // Kualitas yang cocok dengan saklar sekarang, atau null bila diubah manual (Kustom).
 function matchQuality() {
+  const fits = (k) => (look.shadows !== false) === QUALITY[k].shadows && !!look.ao === QUALITY[k].ao;
+  if (fits(quality)) return quality;
   return Object.keys(QUALITY).find((k) => (look.shadows !== false) === QUALITY[k].shadows && !!look.ao === QUALITY[k].ao) || null;
 }
 
@@ -2516,6 +2534,7 @@ function setQuality(q) {
   const p = QUALITY[q];
   if (!p) return;
   quality = q;
+  autoScale = 1;
   try { localStorage.setItem('sceneQuality', q); } catch { /* tanpa penyimpanan */ }
   setLook({ shadows: p.shadows, ao: logDepth ? false : p.ao });
   applyPixelRatio();
@@ -2584,6 +2603,78 @@ const helpEl = $('help');
 $('helpBtn').addEventListener('click', () => { helpEl.style.display = 'grid'; });
 helpEl.addEventListener('click', (e) => { if (e.target === helpEl || e.target.id === 'helpClose') helpEl.style.display = 'none'; });
 window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && helpEl.style.display === 'grid') { helpEl.style.display = 'none'; e.stopPropagation(); } }, true);
+
+// ---------------------------------------------------------------- pengukuran performa dan kualitas otomatis
+// CPU = waktu kerja JS + submit render per frame; GPU = waktu eksekusi GPU lewat EXT_disjoint_timer_query_webgl2
+// (hanya tersedia di sebagian browser, terutama Chrome/Edge desktop). Tanpa itu, GPU tampil "n/a".
+renderer.info.autoReset = false;
+const glx = renderer.getContext();
+const gpuExt = (() => { try { return glx.getExtension('EXT_disjoint_timer_query_webgl2'); } catch { return null; } })();
+const perfStat = { cpu: 0, gpu: null, frame: 0, calls: 0, tris: 0 };
+const gpuQueries = [];
+let perfOn = (() => { try { return localStorage.getItem('scenePerf') === '1'; } catch { return false; } })();
+let perfDrawT = 0;
+const ema = (old, v, k = 0.1) => (old ? old + (v - old) * k : v);
+
+function gpuBegin() {
+  if (!gpuExt || gpuQueries.length > 3) return null;
+  const q = glx.createQuery();
+  glx.beginQuery(gpuExt.TIME_ELAPSED_EXT, q);
+  return q;
+}
+function gpuEnd(q) {
+  if (q) glx.endQuery(gpuExt.TIME_ELAPSED_EXT);
+  if (q) gpuQueries.push(q);
+  if (!gpuQueries.length) return;
+  const first = gpuQueries[0];
+  if (!glx.getQueryParameter(first, glx.QUERY_RESULT_AVAILABLE)) return;
+  const bad = glx.getParameter(gpuExt.GPU_DISJOINT_EXT);
+  if (!bad) perfStat.gpu = ema(perfStat.gpu, glx.getQueryParameter(first, glx.QUERY_RESULT) / 1e6);
+  glx.deleteQuery(first);
+  gpuQueries.shift();
+}
+
+function setPerfPanel(on) {
+  perfOn = on;
+  try { localStorage.setItem('scenePerf', on ? '1' : '0'); } catch { /* tanpa penyimpanan */ }
+  $('perf').style.display = on ? 'block' : 'none';
+  $('perfChk').checked = on;
+}
+function drawPerf(now) {
+  if (!perfOn || now - perfDrawT < 400) return;
+  perfDrawT = now;
+  const fps = 1000 / Math.max(perfStat.frame, 0.1);
+  const gpu = perfStat.gpu;
+  const worst = Math.max(perfStat.cpu, gpu || 0);
+  const verdict = fps >= 55 ? 'Lancar'
+    : (gpu !== null && gpu > perfStat.cpu * 1.3 ? 'Berat di GPU (kurangi piksel/bayangan)'
+      : (perfStat.calls > 800 || perfStat.cpu > (gpu || 0) * 1.3 ? 'Berat di CPU (terlalu banyak draw call)' : 'Seimbang / dibatasi layar'));
+  $('perf').innerHTML = `<b>${fps.toFixed(0)} fps</b> · ${verdict}<br>CPU ${perfStat.cpu.toFixed(1)} ms · GPU ${gpu === null ? 'n/a' : `${gpu.toFixed(1)} ms`}<br>`
+    + `${perfStat.calls} draw · ${(perfStat.tris / 1000).toFixed(0)}k segitiga · piksel ${renderer.getPixelRatio().toFixed(2)}x${QUALITY[quality].auto ? ` (otomatis ${Math.round(autoScale * 100)}%)` : ''}`
+    + (worst > 33 ? '<br>Perlu diringankan' : '');
+}
+setPerfPanel(perfOn);
+$('perfChk').addEventListener('change', () => setPerfPanel($('perfChk').checked));
+window.addEventListener('keydown', (e) => { if (e.key === 'F3') { e.preventDefault(); setPerfPanel(!perfOn); } });
+
+// Kualitas Otomatis: tiap 0,6 dtk bandingkan waktu frame dengan sasaran ~55 fps. Terlalu lambat -> turunkan kerapatan
+// piksel; ringan beberapa detik berturut-turut -> naikkan pelan. Turun cepat, naik pelan, supaya tidak berayun.
+let autoT = 0;
+let autoOk = 0;
+function stepAutoQuality(now) {
+  if (!QUALITY[quality].auto || recording || recCounting || document.hidden) return;
+  if (now - autoT < 600) return;
+  autoT = now;
+  const frame = perfStat.frame;
+  if (frame > 21 && autoScale > 0.5) {
+    autoScale = Math.max(0.5, autoScale - (frame > 40 ? 0.15 : 0.08));
+    autoOk = 0;
+    applyPixelRatio();
+  } else if (frame < 18.5) {
+    autoOk += 1;
+    if (autoOk >= 6 && autoScale < 1) { autoScale = Math.min(1, autoScale + 0.05); autoOk = 0; applyPixelRatio(); }
+  } else autoOk = 0;
+}
 
 let fpsFrames = 0;
 let fpsT = performance.now();
@@ -2813,6 +2904,8 @@ let shadowTick = 0;
 let editShadowSig = '';
 function frame() {
   const now = performance.now();
+  perfStat.frame = ema(perfStat.frame, Math.min(now - lastT, 200), 0.1);
+  renderer.info.reset();
   tickFps(now);
   const dt = Math.min((now - lastT) / 1000, 0.1);
   lastT = now;
@@ -2848,7 +2941,14 @@ function frame() {
   pathGroup.visible = !recording;
   if (sp) partHelper.setFromObject(sp);
   if (!playing) orbit.update();
+  const gq = gpuBegin();
   looks.render();
+  gpuEnd(gq);
+  perfStat.cpu = ema(perfStat.cpu, performance.now() - now);
+  perfStat.calls = renderer.info.render.calls;
+  perfStat.tris = renderer.info.render.triangles;
+  drawPerf(now);
+  stepAutoQuality(now);
   requestAnimationFrame(frame);
 }
 frame();

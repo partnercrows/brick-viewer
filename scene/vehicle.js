@@ -20,11 +20,14 @@ export function listParts(model) {
 }
 
 let wheelIds = null;
+let windscreenIds = new Set();
 export async function loadWheelIds() {
   if (wheelIds) return wheelIds;
   try {
     const data = await (await fetch('data/partsCatalog.json')).json();
     wheelIds = new Set((data.parts || []).filter((p) => p.category === 'wheel').map((p) => p.id.toLowerCase()));
+    // Kaca depan (windscreen) menunjukkan ujung depan kendaraan; dipakai deteksi arah otomatis.
+    windscreenIds = new Set((data.parts || []).filter((p) => /wind(screen|shield)/i.test(p.desc || '')).map((p) => p.id.toLowerCase()));
   } catch {
     wheelIds = new Set();
   }
@@ -57,15 +60,44 @@ function inModelFrame(actor, fn) {
   }
 }
 
+// Tebakan arah depan tanpa pilihan pengguna. Sumbu: poros panjang pusat roda yang menapak tanah (lebih tepat daripada
+// kotak model, yang menyesatkan pada kendaraan berbentuk L atau berbagai aksesori); bila roda kurang dari 3, sumbu
+// terpanjang kotak. Tanda: ke arah kaca depan (windscreen) dari pusat; tanpa kaca depan tetap positif.
+function guessForward(parts, box, centre, size) {
+  const centres = [];
+  parts.forEach((p) => {
+    if (!isWheelName(p.userData.fileName)) return;
+    const b = new THREE.Box3().setFromObject(p);
+    const h = b.max.y - b.min.y;
+    if (b.min.y > box.min.y + h * 0.35 + 1) return;       // bukan roda yang menapak
+    const c = b.getCenter(new THREE.Vector3());
+    if (!centres.some((o) => o.distanceTo(c) < 6)) centres.push(c);
+  });
+  let alongX = size.x >= size.z;
+  if (centres.length >= 3) {
+    const span = (k) => Math.max(...centres.map((c) => c[k])) - Math.min(...centres.map((c) => c[k]));
+    const sx = span('x');
+    const sz = span('z');
+    if (sx > sz * 1.1) alongX = true; else if (sz > sx * 1.1) alongX = false;
+  }
+  const k = alongX ? 'x' : 'z';
+  let sign = 1;
+  const glass = parts.filter((p) => windscreenIds.has(String(p.userData.fileName || '').toLowerCase()));
+  if (glass.length) {
+    const mean = glass.reduce((a, p) => a + new THREE.Box3().setFromObject(p).getCenter(new THREE.Vector3())[k], 0) / glass.length;
+    const off = mean - centre[k];
+    if (Math.abs(off) > size[k] * 0.03) sign = off > 0 ? 1 : -1;
+  }
+  return new THREE.Vector3(alongX ? sign : 0, 0, alongX ? 0 : sign);
+}
+
 function context(parts, choice) {
   const box = new THREE.Box3();
   parts.forEach((p) => box.union(new THREE.Box3().setFromObject(p)));
   const centre = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
   const chosen = FORWARD_VECTORS[choice];
-  const forward = chosen
-    ? new THREE.Vector3(...chosen)
-    : new THREE.Vector3(size.x >= size.z ? 1 : 0, 0, size.x >= size.z ? 0 : 1);
+  const forward = chosen ? new THREE.Vector3(...chosen) : guessForward(parts, box, centre, size);
   const forwardIsX = Math.abs(forward.x) > Math.abs(forward.z);
   const sign = (forwardIsX ? forward.x : forward.z) >= 0 ? 1 : -1;
   return { centre, size, forward, forwardIsX, sign, minY: box.min.y };

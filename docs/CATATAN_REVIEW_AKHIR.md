@@ -189,3 +189,10 @@ Pengguna minta catatan ini disimpan untuk **review terakhir** setelah semua fase
 
 **Layar tunggu saat memuat - 2026-10-21**
 - `#busy` jadi lapisan layar penuh (klik, keyboard, roda diblokir) dengan putaran dan "Please wait..." + keterangan proses; dipakai semua `setBusy` (kota contoh, tambah model, muat scene, persiapan Play). Teruji: lapisan menutup titik mana pun, hilang otomatis. Belum: tombol batal; bila proses macet layar tidak bisa ditutup (tidak ada batas waktu).
+
+**Prioritas tinggi H3-H5 + pengukur GPU - dikerjakan 2026-10-21**
+- Panel performa (F3 atau kotak centang di Pengaturan): fps, CPU ms, GPU ms (EXT_disjoint_timer_query_webgl2; terbukti jalan di browser uji, bisa n/a di Firefox/Safari), draw call, segitiga, kerapatan piksel, dan vonis "berat di CPU/GPU". Kualitas "Otomatis": kerapatan piksel turun cepat/naik pelan menurut waktu frame (sasaran ~55 fps, 50-100%), dikunci saat merekam. Teruji: turun ke 67% lalu naik ke 77% di browser uji.
+- H3: kecepatan jalur rekaman = rata-rata kecepatan saat bergerak x1,15 (stud/dtk). Belum diuji angka nyata berbanding kecepatan setir.
+- H4: arah depan otomatis memakai poros panjang pusat roda yang menapak (>=3 roda) dan tanda ke arah kaca depan (windscreen dari katalog); sebelumnya sumbu terpanjang kotak dan selalu positif. Teruji: Truk 10156 sekarang 6 roda, 2 berbelok, panah ke kabin (sebelumnya 4 berbelok); Camper tetap +Z. Batas: model tak sejajar sumbu tetap tidak didukung (hanya 4 arah); tanpa kaca depan tanda positif.
+- H5: setelah 20 dtk layar tunggu menampilkan tombol "Terlalu lama? Tutup layar ini" (tidak membatalkan proses, hanya membuka kunci).
+- H1/H2 (uji di PC pengguna, tombol Simpan) tetap menunggu pengguna.
