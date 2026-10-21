@@ -214,7 +214,7 @@ export class CameraRig {
     const lift = ctx.lift || 0;
     if (lift > 0.5) {
       if (mode === 'bumper' || mode === 'cockpit') { pos.y += lift; look.y += lift; }
-      else if (mode === 'tps' || mode === 'side' || mode === 'orbit') { pos.y += lift * 0.55; look.y += lift * 0.85; }
+      else if (mode === 'tps' || mode === 'side' || mode === 'orbit') { pos.y += lift * (ctx.liftFull ? 0.95 : 0.55); look.y += lift * (ctx.liftFull ? 1 : 0.85); }
     }
 
     if (smoothed) {
