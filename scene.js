@@ -9,7 +9,7 @@ import { readModelText } from './io.js';
 import { parseLDraw } from './scene/ldraw.js';
 import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode } from './scene/vehicle.js';
 import { createDriver, stepDriver, worldForward } from './scene/drive.js';
-import { isSolid, obbOf, clipSegment } from './scene/collision.js';
+import { isSolid, obbOf, obbsOf, ensureHull, clipSegment } from './scene/collision.js';
 import { CameraRig } from './scene/cameraRig.js';
 import { Look, THEMES, defaultLook } from './scene/look.js';
 import { mergeActor } from './scene/merge.js';
@@ -208,6 +208,7 @@ function applyColor(actor, hex) {
 const _off = new THREE.Vector3();
 const _inv = new THREE.Matrix4();
 function applyEdits(actor) {
+  actor.hull = undefined;     // jejak tabrakan dihitung ulang bila keping berubah
   actor.root.updateMatrixWorld(true);
   const modelInv = actor.model.matrixWorld.clone().invert();
   actor.parts.forEach((p, i) => {
@@ -1199,6 +1200,7 @@ async function enterPlay() {
   let stats = { before: 0, after: 0 };
   try {
     playMerges = [];
+    actors.forEach((a) => ensureHull(a));       // jejak denah dihitung sebelum keping digabung/disembunyikan
     actors.forEach((a) => {
       const skip = new Set(a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : []);
       const m = mergeActor(a, skip);
@@ -1335,7 +1337,7 @@ function updateColliders() {
   actors.forEach((a) => {
     let line = colliderLines.get(a.id);
     if (!line) {
-      line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([0, 1, 2, 3].map(() => new THREE.Vector3())),
+      line = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints([0, 1, 2, 3, 4, 5, 6, 7].map(() => new THREE.Vector3())),
         new THREE.LineBasicMaterial({ color: 0xff3366 }));
       line.frustumCulled = false;
       scene.add(line);
@@ -1343,10 +1345,14 @@ function updateColliders() {
     }
     line.visible = showColliders && playing && !recording;
     if (!line.visible) return;
-    const o = obbOf(a);
-    const pts = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => new THREE.Vector3(
-      o.cx + o.ux * o.hx * i + o.vx * o.hz * j, 3, o.cz + o.uz * o.hx * i + o.vz * o.hz * j));
-    line.geometry.setFromPoints(pts);
+    const pts = [];
+    obbsOf(a).forEach((o) => {
+      const c = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => new THREE.Vector3(
+        o.cx + o.ux * o.hx * i + o.vx * o.hz * j, 3, o.cz + o.uz * o.hx * i + o.vz * o.hz * j));
+      for (let k = 0; k < 4; k += 1) pts.push(c[k], c[(k + 1) % 4]);
+    });
+    line.geometry.dispose();
+    line.geometry = new THREE.BufferGeometry().setFromPoints(pts);
     line.material.color.set(isSolid(a) ? 0xff3366 : 0x66ff99);
   });
 }

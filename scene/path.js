@@ -6,7 +6,7 @@
 // depan berbelok sesuai kelengkungan kurva di titik itu.
 import * as THREE from 'three';
 import { rollWheels } from './vehicle.js';
-import { obbOf, overlap, isSolid } from './collision.js';
+import { obbOf, obbsOf, overlap, isSolid } from './collision.js';
 
 export const PATH_DEFAULTS = { speed: 12, mode: 'loop', delay: 0, radius: 120, patience: 6 };
 
@@ -207,7 +207,7 @@ export function stepRunner(actor, r, dt, solids) {
 
   // Penghalang: berhenti menunggu; kalau terlalu lama, menembus supaya lalu lintas tidak macet.
   const me = obbOf(actor);
-  const blocked = solids.some((o) => o !== actor && isSolid(o) && (overlap(me, obbOf(o)) || { depth: 0 }).depth > BLOCK_DEPTH);
+  const blocked = solids.some((o) => o !== actor && isSolid(o) && obbsOf(o).some((ob) => (overlap(me, ob) || { depth: 0 }).depth > BLOCK_DEPTH));
   if (blocked && r.blockedT < (path.patience ?? BLOCK_PATIENCE)) {
     pos.x = before.x; pos.z = before.z; actor.root.rotation.y = before.yaw; r.s = before.s;
     r.speed = 0;
