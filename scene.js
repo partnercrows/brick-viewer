@@ -8,7 +8,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { readModelText } from './io.js';
 import { parseLDraw } from './scene/ldraw.js';
 import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode, looksLikeVehicle, partDescOf } from './scene/vehicle.js';
-import { createDriver, stepDriver, worldForward } from './scene/drive.js';
+import { createDriver, stepDriver, worldForward, setSteerSensitivity } from './scene/drive.js';
 import { isSolid, obbOf, obbsOf, ensureHull, clipSegment } from './scene/collision.js';
 import { CameraRig } from './scene/cameraRig.js';
 import { Look, THEMES, defaultLook } from './scene/look.js';
@@ -3124,8 +3124,10 @@ let perfOn = (() => { try { return localStorage.getItem('scenePerf') === '1'; } 
 let perfDrawT = 0;
 const ema = (old, v, k = 0.1) => (old ? old + (v - old) * k : v);
 
+let gpuPoll = 0;
 function gpuBegin() {
-  if (!gpuExt || gpuQueries.length > 3) return null;
+  // Pengukur waktu GPU hanya saat panel performa terbuka: kueri dan getParameter bisa memaksa sinkronisasi dengan GPU.
+  if (!gpuExt || !perfOn || gpuQueries.length > 3) return null;
   const q = glx.createQuery();
   glx.beginQuery(gpuExt.TIME_ELAPSED_EXT, q);
   return q;
@@ -3134,6 +3136,8 @@ function gpuEnd(q) {
   if (q) glx.endQuery(gpuExt.TIME_ELAPSED_EXT);
   if (q) gpuQueries.push(q);
   if (!gpuQueries.length) return;
+  gpuPoll += 1;
+  if (gpuPoll % 6) return;                 // memeriksa hasil kueri juga sinkron; cukup sesekali
   const first = gpuQueries[0];
   if (!glx.getQueryParameter(first, glx.QUERY_RESULT_AVAILABLE)) return;
   const bad = glx.getParameter(gpuExt.GPU_DISJOINT_EXT);
@@ -3156,8 +3160,9 @@ function drawPerf(now) {
   const worst = Math.max(perfStat.cpu, gpu || 0);
   const verdict = fps >= 55 ? 'Lancar'
     : (gpu !== null && gpu > perfStat.cpu * 1.3 ? 'Berat di GPU (kurangi piksel/bayangan)'
-      : (perfStat.calls > 800 || perfStat.cpu > (gpu || 0) * 1.3 ? 'Berat di CPU (terlalu banyak draw call)' : 'Seimbang / dibatasi layar'));
-  $('perf').innerHTML = `<b>${fps.toFixed(0)} fps</b> · ${verdict}<br>CPU ${perfStat.cpu.toFixed(1)} ms · GPU ${gpu === null ? 'n/a' : `${gpu.toFixed(1)} ms`}<br>`
+      : (perfStat.calls > 800 ? 'Berat di CPU (terlalu banyak draw call)'
+        : (perfStat.cpu > (gpu || 0) * 1.3 ? (perfStat.logic > perfStat.submit ? 'Berat di CPU (logika permainan)' : 'Berat di CPU (pengiriman gambar ke GPU)') : 'Seimbang / dibatasi layar')));
+  $('perf').innerHTML = `<b>${fps.toFixed(0)} fps</b> · ${verdict}<br>CPU ${perfStat.cpu.toFixed(1)} ms (logika ${(perfStat.logic || 0).toFixed(1)}, gambar ${(perfStat.submit || 0).toFixed(1)}) · GPU ${gpu === null ? 'n/a' : `${gpu.toFixed(1)} ms`}<br>`
     + `${perfStat.calls} draw · ${(perfStat.tris / 1000).toFixed(0)}k segitiga · piksel ${renderer.getPixelRatio().toFixed(2)}x${QUALITY[quality].auto ? ` (otomatis ${Math.round(autoScale * 100)}%)` : ''}`
     + (worst > 33 ? '<br>Perlu diringankan' : '');
 }
@@ -3312,7 +3317,7 @@ function tickFps(now) {
 // ---------------------------------------------------------------- sensitivitas kamera
 // Tiga penggeser (gerak WASD, mouse, zoom) berlaku di Bangun dan Main; pilihan disimpan di browser.
 const sens = (() => {
-  const d = { move: 0.7, mouse: 0.7, zoom: 0.7 };
+  const d = { move: 0.7, mouse: 0.7, zoom: 0.7, steer: 1 };
   try { return { ...d, ...JSON.parse(localStorage.getItem('sceneSens') || '{}') }; } catch { return d; }
 })();
 function applySens() {
@@ -3322,12 +3327,13 @@ function applySens() {
   rig.sens = sens.mouse;
   rig.zoomMul = sens.zoom;
   rig.moveMul = sens.move;
-  [['sensMove', 'move'], ['sensMouse', 'mouse'], ['sensZoom', 'zoom'], ['pSens', 'mouse']].forEach(([id, k]) => {
+  setSteerSensitivity(sens.steer);
+  [['sensMove', 'move'], ['sensMouse', 'mouse'], ['sensZoom', 'zoom'], ['sensSteer', 'steer'], ['pSens', 'mouse']].forEach(([id, k]) => {
     $(id).value = sens[k];
     $(`${id}V`).textContent = `${Math.round(sens[k] * 100)}%`;
   });
 }
-[['sensMove', 'move'], ['sensMouse', 'mouse'], ['sensZoom', 'zoom'], ['pSens', 'mouse']].forEach(([id, k]) => {
+[['sensMove', 'move'], ['sensMouse', 'mouse'], ['sensZoom', 'zoom'], ['sensSteer', 'steer'], ['pSens', 'mouse']].forEach(([id, k]) => {
   $(id).addEventListener('input', () => {
     sens[k] = Number($(id).value);
     applySens();
@@ -3577,7 +3583,8 @@ function frame() {
   if (playing && !paused) {
     stepPlay(dt);
     shadowTick += 1;
-    if (shadowTick % (recording ? 3 : 2) === 0) renderer.shadowMap.needsUpdate = true;   // bayangan 30x (merekam: 20x) per detik cukup
+    // bayangan 30x per detik cukup; saat merekam atau frame berat (>18 ms) 20x per detik supaya gerak tetap lancar
+    if (shadowTick % (recording || perfStat.frame > 18 ? 3 : 2) === 0) renderer.shadowMap.needsUpdate = true;
   }
   if (!playing) {
     // Bangun: bayangan dihitung ulang hanya bila posisi/ukuran actor berubah (atau tiap ~0,5 dtk untuk perubahan lain).
@@ -3597,10 +3604,14 @@ function frame() {
   updateVehicleLights();
   looks.tick(dt);
   if (playing && audio.ctx) audio.setRain(look.mode !== 'cove' && look.weather === 'rain' ? 1 : 0);
+  const tLogic = performance.now();
   const gq = gpuBegin();
   looks.render();
   gpuEnd(gq);
-  perfStat.cpu = ema(perfStat.cpu, performance.now() - now);
+  const tEnd = performance.now();
+  perfStat.cpu = ema(perfStat.cpu, tEnd - now);
+  perfStat.logic = ema(perfStat.logic, tLogic - now);
+  perfStat.submit = ema(perfStat.submit, tEnd - tLogic);
   perfStat.calls = renderer.info.render.calls;
   perfStat.tris = renderer.info.render.triangles;
   drawPerf(now);

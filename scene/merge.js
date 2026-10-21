@@ -69,14 +69,34 @@ export function mergeActor(actor, skip = new Set()) {
     container.add(obj);
     after += 1;
   });
-  hidden.forEach((h) => { h.node.visible = false; });
+  // Simpul asli yang disembunyikan juga tidak dihitung ulang matriksnya tiap frame (ribuan keping di gedung besar).
+  hidden.forEach((h) => { h.node.visible = false; h.node.matrixWorldAutoUpdate = false; });
   model.add(container);
+  // Cabang yang seluruh isinya sudah digabung (tak ada mesh tampak, mis. bukan roda/anggota badan yang bergerak) tidak
+  // perlu dihitung ulang matriksnya tiap frame.
+  const frozen = [];
+  const live = (n) => {
+    if (n === container) return true;
+    if ((n.isMesh || n.isLineSegments || n.isSprite || n.isLight) && n.visible) return true;
+    let any = false;
+    n.children.forEach((c) => { if (live(c)) any = true; });
+    return any;
+  };
+  const freeze = (n) => {
+    n.children.forEach((c) => {
+      if (c === container) return;
+      if (!live(c)) { if (c.matrixWorldAutoUpdate) { c.matrixWorldAutoUpdate = false; frozen.push(c); } } else freeze(c);
+    });
+  };
+  freeze(model);
 
   return {
     before,
     after,
     restore() {
-      hidden.forEach((h) => { h.node.visible = h.visible; });
+      frozen.forEach((n) => { n.matrixWorldAutoUpdate = true; });
+      hidden.forEach((h) => { h.node.visible = h.visible; h.node.matrixWorldAutoUpdate = true; });
+      model.updateMatrixWorld(true);
       model.remove(container);
       container.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
     },
