@@ -95,10 +95,68 @@ export function curvatureAt(curve, s) {
   return wrapAngle(_s2.phi - _s1.phi) / (2 * d);
 }
 
+// Arah depan sebuah actor di ruang modelnya: kendaraan memakai arah depan yang sudah diatur, benda statis (gerbong)
+// memakai sumbu terpanjangnya.
+export function forwardOf(actor) {
+  if (actor.kind === 'vehicle' && actor.vehicle.forwardVec) return actor.vehicle.forwardVec;
+  return actor.size.z >= actor.size.x ? { x: 0, z: 1 } : { x: 1, z: 0 };
+}
+
 // Sudut yaw yang membuat arah depan kendaraan menghadap sudut phi (dari +Z menuju +X).
 function yawFor(actor, phi) {
-  const f = actor.vehicle.forwardVec;
+  const f = forwardOf(actor);
   return phi - Math.atan2(f.x, f.z);
+}
+
+/** Seperti sampleCurve, tetapi di luar ujung kurva (mode sekali/bolak-balik) diteruskan lurus menurut arah ujungnya. */
+export function sampleCurveExt(curve, s, out = {}) {
+  if (curve.closed || (s >= 0 && s <= curve.length)) return sampleCurve(curve, s, out);
+  const edge = s < 0 ? 0 : curve.length;
+  sampleCurve(curve, edge, out);
+  const extra = s < 0 ? s : s - curve.length;
+  out.x += Math.sin(out.phi) * extra;
+  out.z += Math.cos(out.phi) * extra;
+  return out;
+}
+
+/** Panjang actor sepanjang arah depannya (LDU dunia). */
+export function lengthAlong(actor) {
+  const f = forwardOf(actor);
+  const sc = actor.root.scale.x;
+  return (Math.abs(f.x) * actor.size.x + Math.abs(f.z) * actor.size.z) * sc;
+}
+
+/**
+ * Kereta: gerbong mengikuti kepala kereta di jalur yang sama. Pusat tiap gerbong diletakkan di kurva pada jarak tertentu di
+ * belakang pusat kepala (panjang kepala/2 + celah + panjang gerbong/2, dst.), searah kurva, dan rodanya ikut berputar.
+ */
+export function followTrailers(lead, r, trailers, gap = 8) {
+  const f = forwardOf(lead);
+  const wf = new THREE.Vector3(f.x, 0, f.z).applyAxisAngle(new THREE.Vector3(0, 1, 0), lead.root.rotation.y);
+  const c0 = obbOf(lead);
+  const ahead = (c0.cx - lead.root.position.x) * wf.x + (c0.cz - lead.root.position.z) * wf.z;
+  const sLead = r.s + r.dir * ahead;
+  let cum = lengthAlong(lead) / 2;
+  trailers.forEach((t) => {
+    const len = lengthAlong(t);
+    cum += gap + len / 2;
+    const o = sampleCurveExt(r.curve, sLead - r.dir * cum, {});
+    const phi = o.phi + (r.dir < 0 ? Math.PI : 0);
+    const before = { x: t.root.position.x, z: t.root.position.z };
+    t.root.rotation.y = yawFor(t, phi);
+    t.root.position.set(o.x, t.root.position.y, o.z);
+    const c = obbOf(t);
+    t.root.position.x += o.x - c.cx;
+    t.root.position.z += o.z - c.cz;
+    if (t.kind === 'vehicle' && t.vehicle.wheels && t.vehicle.wheels.length) {
+      const wt = new THREE.Vector3(f.x, 0, f.z);
+      const tf = forwardOf(t);
+      wt.set(tf.x, 0, tf.z).applyAxisAngle(new THREE.Vector3(0, 1, 0), t.root.rotation.y);
+      const travel = (t.root.position.x - before.x) * wt.x + (t.root.position.z - before.z) * wt.z;
+      if (Math.abs(travel) < 400) rollWheels(t.vehicle, travel / t.root.scale.x, 0);
+    }
+    cum += len / 2;
+  });
 }
 
 /** Jarak s pada kurva yang terdekat dengan posisi actor (untuk melanjutkan jalur). */

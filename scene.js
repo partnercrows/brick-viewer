@@ -14,10 +14,11 @@ import { CameraRig } from './scene/cameraRig.js';
 import { Look, THEMES, defaultLook } from './scene/look.js';
 import { mergeActor } from './scene/merge.js';
 import { bakeEdits } from './scene/exportMpd.js';
+import { SPIN_DEFAULT, prepareSpin, stepSpin, resetSpin, spinNodesOf } from './scene/spin.js';
 import { prepareRig, resetRig, rigParts, animateRig, poseSeated, createWalker, stepWalker, summarizeRig, MINIFIG_LDR, MINIFIG_CAPE_LDR } from './scene/person.js';
 import { Recorder, outputSize } from './scene/recorder.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
-import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig } from './scene/path.js';
+import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig, followTrailers } from './scene/path.js';
 
 const $ = (id) => document.getElementById(id);
 const viewportEl = $('viewport');
@@ -128,7 +129,7 @@ const FORWARD_CHOICES = ['auto', '+x', '-x', '+z', '-z'];
 
 // Titik mata kamera kokpit: f = maju dari tengah (x setengah panjang), h = tinggi (x tinggi kendaraan).
 const DEFAULT_EYE = { f: 0.25, h: 0.68 };
-function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, audio: audioCfg }) {
+function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, spin, trailers, audio: audioCfg }) {
   const root = new THREE.Group();
   root.add(model);
   const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
@@ -137,6 +138,8 @@ function makeActor({ id, name, kind, motion, sourceKey, model, transform, color,
     parts: listParts(model), partBase: [], edits: {}, pivot: null,
     vehicle: { forward: 'auto', cfg: null, wheels: [], eye: { ...DEFAULT_EYE } }, helpers: [], collide: collide || 'auto',
     path: path ? JSON.parse(JSON.stringify(path)) : null,
+    trailers: trailers ? [...trailers] : [],
+    spin: { ...SPIN_DEFAULT(), ...(spin || {}), parts: spin && spin.parts ? [...spin.parts] : [] },
     audio: { ...DEFAULT_AUDIO(), ...(audioCfg || {}), pitch: audioCfg && audioCfg.pitch ? [...audioCfg.pitch] : null },
   };
   actor.partBase = partBase ? partBase.map((v) => v.clone()) : actor.parts.map((p) => p.position.clone());
@@ -373,6 +376,8 @@ function duplicateSelected() {
     transform: { x: spot.x, z: spot.z, yaw: THREE.MathUtils.radToDeg(a.root.rotation.y), scale: a.root.scale.x },
     color: a.color, edits: a.edits, pivot: a.pivot, partBase: a.partBase, collide: a.collide,
     audio: a.audio,
+    spin: a.spin,
+    trailers: [],
     path: a.path ? { ...a.path, points: a.path.points.map((p) => [p[0] + spot.x - a.root.position.x, p[1] + spot.z - a.root.position.z, ...(p[2] ? [p[2]] : [])]) } : null,
     vehicle: { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye },
   });
@@ -440,6 +445,8 @@ function snapshot() {
       pivot: a.pivot ? { ...a.pivot } : null,
       collide: a.collide,
       path: a.path ? JSON.parse(JSON.stringify(a.path)) : null,
+      spin: { ...a.spin, parts: [...a.spin.parts] },
+      trailers: [...a.trailers],
       audio: { ...a.audio, pitch: a.audio.pitch ? [...a.audio.pitch] : null },
       forward: a.vehicle.forward,
       cfg: a.vehicle.cfg ? a.vehicle.cfg.map((c) => ({ ...c })) : null,
@@ -470,6 +477,8 @@ function restore(snap) {
     a.color = s.color;
     a.collide = s.collide || 'auto';
     a.path = s.path ? JSON.parse(JSON.stringify(s.path)) : null;
+    a.spin = { ...SPIN_DEFAULT(), ...(s.spin || {}), parts: s.spin && s.spin.parts ? [...s.spin.parts] : [] };
+    a.trailers = s.trailers ? [...s.trailers] : [];
     a.audio = { ...DEFAULT_AUDIO(), ...s.audio, pitch: s.audio && s.audio.pitch ? [...s.audio.pitch] : null };
     a.edits = JSON.parse(JSON.stringify(s.edits));
     a.vehicle.forward = s.forward;
@@ -785,6 +794,9 @@ function renderProps() {
     <div class="row"><label>Mode</label><select id="pathModeSel"><option value="loop">Berputar (loop)</option><option value="pingpong">Bolak-balik</option><option value="once">Sekali jalan</option></select></div>
     <div class="row"><label>Tunda (dtk)</label><input id="pathDelay" type="number" step="0.5" min="0" /></div>
     <div class="row" id="pathWaitRow" style="display:none"><label>Tunggu di titik</label><input id="pathWait" type="number" step="1" min="0" title="Kendaraan berhenti sekian detik di titik terpilih (lampu merah, halte). 0 = tidak berhenti." /></div>
+    <div class="row"><label>Gerbong</label><select id="trSel"></select></div>
+    <ul id="trList" class="trlist"></ul>
+    <p class="hint">Gerbong mengikuti kendaraan ini di jalurnya (kereta). Bergerak saat kendaraan berjalan otomatis di jalur.</p>
     <div class="row"><label>Sabar (dtk)</label><input id="pathPatience" type="number" step="1" min="0" title="Lama menunggu bila terhalang kendaraan lain sebelum menembus. 0 = langsung tembus." /></div>
     <div class="row"><label>Radius belok</label><input id="pathRadius" type="number" step="20" min="0" title="LDU; makin besar makin landai" /></div>
     <p class="hint" id="pathInfo"></p>
@@ -809,8 +821,17 @@ function renderProps() {
       <button data-a="z" data-d="-1">Z −</button><button data-a="z" data-d="1">Z +</button>
       <button data-a="y" data-d="1">Naik</button><button data-a="y" data-d="-1">Turun</button></div>
     <div class="btns"><button id="bHide">Sembunyikan</button><button id="bReset">Reset keping</button></div>
+    <div class="btns"><button id="bSpin"></button></div>
     ${wheelRow}
     <p class="hint">Panah keyboard menggeser X/Z, PageUp/PageDown naik-turun, Delete menyembunyikan.</p>`;
+  const spinPanel = `
+    <details class="sec" data-sec="spin" ${secOpen('spin')}><summary>Putar (kincir, bianglala)</summary>
+    <div class="row"><label>Mode</label><select id="spMode"><option value="off">Tidak berputar</option><option value="all">Seluruh objek</option><option value="parts">Keping pilihan</option></select></div>
+    <div class="row"><label>Sumbu</label><select id="spAxis"><option value="y">Y (tegak, seperti komidi putar)</option><option value="x">X (kincir menghadap Z)</option><option value="z">Z (kincir menghadap X)</option></select></div>
+    <div class="row"><label>Derajat/dtk</label><input id="spSpeed" type="number" step="5" title="Negatif = arah sebaliknya" /></div>
+    <p class="hint" id="spInfo"></p>
+    <p class="hint">Berputar mengelilingi pusat bagian yang berputar. Hanya bergerak saat Main. "Keping pilihan": pilih keping lewat Edit brick lalu tekan "Putar keping ini".</p>
+    </details>`;
   const brickPanel = brickMode ? `
     <details class="sec" data-sec="brick" ${secOpen('brick')}><summary>Edit brick</summary>
     ${partPanel}
@@ -832,6 +853,7 @@ function renderProps() {
     ${personPanel}
     ${vehiclePanel}
     ${pathPanel}
+    ${spinPanel}
     ${audioPanel}
     ${brickPanel}`;
 
@@ -876,7 +898,30 @@ function renderProps() {
 
   if (isVehicle) { bindVehiclePanel(a); bindPathPanel(a); bindAudioPanel(a); }
   if (isPerson) { bindPersonPanel(a); bindPathPanel(a); }
+  bindSpinPanel(a);
   if (brickMode) bindBrickPanel(a);
+}
+
+function bindSpinPanel(a) {
+  const sp = a.spin;
+  $('spMode').value = sp.mode;
+  $('spAxis').value = sp.axis;
+  $('spSpeed').value = sp.speed;
+  $('spInfo').textContent = sp.mode === 'parts' ? `${sp.parts.length} keping dipilih untuk berputar.` : (sp.mode === 'all' ? 'Seluruh objek berputar.' : 'Tidak ada yang berputar.');
+  const set = (patch) => { pushUndo(); Object.assign(a.spin, patch); renderProps(); };
+  $('spMode').addEventListener('change', () => set({ mode: $('spMode').value }));
+  $('spAxis').addEventListener('change', () => set({ axis: $('spAxis').value }));
+  $('spSpeed').addEventListener('change', () => { pushUndo(); a.spin.speed = Number($('spSpeed').value) || 0; });
+  if ($('bSpin') && selPart !== null) {
+    const on = sp.parts.includes(selPart);
+    $('bSpin').textContent = on ? 'Jangan putar keping ini' : 'Putar keping ini';
+    $('bSpin').addEventListener('click', () => {
+      pushUndo();
+      a.spin.parts = on ? a.spin.parts.filter((i) => i !== selPart) : [...a.spin.parts, selPart];
+      if (!on) a.spin.mode = 'parts';
+      renderProps();
+    });
+  }
 }
 
 function bindPersonPanel(a) {
@@ -1067,6 +1112,8 @@ function sceneToJSON() {
       pivot: a.pivot,
       collide: a.collide === 'auto' ? undefined : a.collide,
       path: a.path || undefined,
+      spin: a.spin.mode !== 'off' ? a.spin : undefined,
+      trailers: a.trailers.length ? a.trailers : undefined,
       audio: a.kind === 'vehicle' ? a.audio : undefined,
       edits: Object.keys(a.edits).length ? a.edits : undefined,
       vehicle: a.kind === 'vehicle' ? { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye } : undefined,
@@ -1130,7 +1177,7 @@ async function loadSceneJSON(data) {
       makeActor({
         id: s.id, name: s.name, kind: s.kind, motion: s.motion, sourceKey: s.source,
         model: base.clone(true), transform: s.transform, color: s.color,
-        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, audio: s.audio,
+        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, audio: s.audio,
       });
       idCounter = Math.max(idCounter, (Number(String(s.id).replace(/\D/g, '')) || 0) + 1);
     }
@@ -1250,9 +1297,10 @@ async function enterPlay() {
   try {
     playMerges = [];
     actors.forEach((a) => { if (a.motion === 'person') a.rig = prepareRig(a); });
+    actors.forEach((a) => { a.spinRig = prepareSpin(a); });
     actors.forEach((a) => ensureHull(a));       // jejak denah dihitung sebelum keping digabung/disembunyikan
     actors.forEach((a) => {
-      const skip = new Set(a.motion === 'person' ? rigParts(a.rig) : (a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : []));
+      const skip = new Set([...(a.motion === 'person' ? rigParts(a.rig) : (a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : [])), ...spinNodesOf(a.spinRig)]);
       const m = mergeActor(a, skip);
       playMerges.push(m);
       stats = { before: stats.before + m.before, after: stats.after + m.after };
@@ -1319,6 +1367,7 @@ function exitPlay(keep = false) {
   // dan keadaan sebelum Play menjadi satu langkah undo.
   actors.forEach((a) => { a.seat = null; a.rider = null; });
   actors.forEach((a) => { if (a.rig) { resetRig(a.rig); a.rig = null; } });
+  actors.forEach((a) => { if (a.spinRig) { resetSpin(a.spinRig); a.spinRig = null; } });
   const kept = keep ? snapshot() : null;
   if (kept) { undoStack.push(playSnap); redoStack.length = 0; }
   restore(kept || playSnap);
@@ -1364,6 +1413,7 @@ function updatePlayCamera(dt, d) {
     halfLen: (alongX ? a.size.x : a.size.z) * s / 2,
     speedFrac: Math.min(Math.abs(d.speed) / Math.max(d.length * s * 0.7 * speedMul, 1), 1.6),
     steer: d.steer,
+    lift: a.root.position.y,
     keys,
     eye: a.vehicle.eye,
     fixed: cameras,
@@ -1448,7 +1498,7 @@ function stepPlay(dt) {
   d.braking = !auto && player.motion !== 'person' && (input.brake || (input.fwd < 0 && d.speed > 20));
   samplePathRec(dt);
   vehicles().forEach((v) => {
-    if (v.seat || !hasPath(v) || (v === player && manual.has(v.id))) return;
+    if (v.seat || isTrailer(v) || !hasPath(v) || (v === player && manual.has(v.id))) return;
     let r = runners.get(v.id);
     if (!r || r.sig !== pathSig(v.path)) {
       const dv = driverOf(v);
@@ -1459,10 +1509,12 @@ function stepPlay(dt) {
       runners.set(v.id, r);
       everRan.add(v.id);
     }
-    stepRunner(v, r, dt, solids);
+    stepRunner(v, r, dt, v.trailers.length ? solids.filter((o) => !v.trailers.includes(o.id)) : solids);
+    if (v.trailers.length) followTrailers(v, r, v.trailers.map((id) => actors.get(id)).filter(Boolean));
     if (v.motion === 'person') animateRig(v, v.rig, r.speed, false, dt);
   });
   syncSeated();
+  actors.forEach((a) => { if (a.spinRig) stepSpin(a.spinRig, dt); });
   const pr = auto ? runners.get(player.id) : null;
   const view = auto ? { speed: pr ? pr.speed : 0, steer: pr ? pr.steer || 0 : 0, length: d.length } : d;
   updatePlayCamera(dt, view);
@@ -2098,7 +2150,7 @@ function setPaused(on) {
 function restartPlay() {
   setPaused(false);
   actors.forEach((a) => { a.seat = null; a.rider = null; });
-  actors.forEach((a) => { if (a.rig) resetRig(a.rig); });
+  actors.forEach((a) => { if (a.rig) resetRig(a.rig); if (a.spinRig) resetSpin(a.spinRig); });
   pathRec = null; pendingPath.clear(); syncPathRecBtn();
   restore(playSnap);
   select(null);                       // restore memilih ulang actor; di Main tidak boleh ada gizmo
@@ -2267,6 +2319,7 @@ function updatePassBy(dt) {
 let dragPoint = null;
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
+const isTrailer = (a) => [...actors.values()].some((x) => x.trailers.includes(a.id));
 const hasPath = (a) => a.kind === 'vehicle' && !!a.path && a.path.points.length > 0;
 const defaultPathSpeed = (a) => (a.motion === 'person'
   ? Math.max(3, Math.round((a.size.y * a.root.scale.x * 1.9) / 20))
@@ -2397,7 +2450,38 @@ function updatePathVisuals() {
   pathVis.forEach((v, id) => { if (!actors.has(id)) { disposeVis(v); pathVis.delete(id); } });
 }
 
+function bindTrailers(a) {
+  const taken = new Set([...actors.values()].flatMap((x) => x.trailers));
+  const sel = $('trSel');
+  sel.innerHTML = '<option value="">+ Tambah gerbong...</option>';
+  [...actors.values()].filter((x) => x !== a && !taken.has(x.id) && x.trailers.length === 0).forEach((x) => {
+    const o = document.createElement('option');
+    o.value = x.id; o.textContent = x.name;
+    sel.appendChild(o);
+  });
+  sel.addEventListener('change', () => {
+    if (!sel.value) return;
+    pushUndo();
+    a.trailers.push(sel.value);
+    renderProps();
+  });
+  const ul = $('trList');
+  a.trailers.forEach((id, i) => {
+    const t = actors.get(id);
+    if (!t) return;
+    const li = document.createElement('li');
+    const n = document.createElement('span');
+    n.textContent = `${i + 1}. ${t.name}`;
+    const del = document.createElement('button');
+    del.textContent = 'x'; del.className = 'danger'; del.title = 'Lepas gerbong';
+    del.addEventListener('click', () => { pushUndo(); a.trailers.splice(i, 1); renderProps(); });
+    li.append(n, del);
+    ul.appendChild(li);
+  });
+}
+
 function bindPathPanel(a) {
+  bindTrailers(a);
   const pp = a.path || { ...PATH_DEFAULTS, speed: defaultPathSpeed(a), points: [] };
   $('pathSpeed').value = pp.speed;
   $('pathModeSel').value = pp.mode;

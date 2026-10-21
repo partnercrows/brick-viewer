@@ -210,6 +210,13 @@ export class CameraRig {
       fov = cam.fov || 50;
     }
 
+    // Orang yang melompat: kamera ikut naik sebagian (ditunda oleh peredaman di bawah), bumper/kokpit penuh.
+    const lift = ctx.lift || 0;
+    if (lift > 0.5) {
+      if (mode === 'bumper' || mode === 'cockpit') { pos.y += lift; look.y += lift; }
+      else if (mode === 'tps' || mode === 'side' || mode === 'orbit') { pos.y += lift * 0.55; look.y += lift * 0.85; }
+    }
+
     if (smoothed) {
       const s = this.sm;
       if (!s.init) { s.pos.copy(pos); s.look.copy(look); s.fov = fov; s.init = true; } else {
