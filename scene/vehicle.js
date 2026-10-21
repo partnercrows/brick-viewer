@@ -21,12 +21,14 @@ export function listParts(model) {
 
 let wheelIds = null;
 let windscreenIds = new Set();
+let capeIds = new Set();
 export async function loadWheelIds() {
   if (wheelIds) return wheelIds;
   try {
     const data = await (await fetch('data/partsCatalog.json')).json();
     wheelIds = new Set((data.parts || []).filter((p) => p.category === 'wheel').map((p) => p.id.toLowerCase()));
     // Kaca depan (windscreen) menunjukkan ujung depan kendaraan; dipakai deteksi arah otomatis.
+    capeIds = new Set((data.parts || []).filter((p) => /(?:^|[^a-z])(?:cape|cloak)(?:[^a-z]|$)/i.test(p.desc || '') && !/figure friends/i.test(p.desc || '')).map((p) => p.id.toLowerCase()));
     windscreenIds = new Set((data.parts || []).filter((p) => /wind(screen|shield)/i.test(p.desc || '')).map((p) => p.id.toLowerCase()));
   } catch {
     wheelIds = new Set();
@@ -34,6 +36,12 @@ export async function loadWheelIds() {
   return wheelIds;
 }
 const isWheelName = (name) => !!wheelIds && wheelIds.has(String(name || '').toLowerCase());
+
+/** Apakah keping ini jubah (cape/cloak) menurut katalog part? */
+export const isCapePartNode = (part) => {
+  const n = String(part.userData.fileName || '').toLowerCase();
+  return capeIds.has(n) || /^(4524|522)\.dat$/.test(n);
+};
 
 /** Apakah keping ini bagian roda menurut katalog part (kategori wheel)? */
 export const isWheelPartNode = (part) => isWheelName(part.userData.fileName);

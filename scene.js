@@ -14,7 +14,7 @@ import { CameraRig } from './scene/cameraRig.js';
 import { Look, THEMES, defaultLook } from './scene/look.js';
 import { mergeActor } from './scene/merge.js';
 import { bakeEdits } from './scene/exportMpd.js';
-import { prepareRig, resetRig, rigParts, animateRig, createWalker, stepWalker, summarizeRig, MINIFIG_LDR } from './scene/person.js';
+import { prepareRig, resetRig, rigParts, animateRig, poseSeated, createWalker, stepWalker, summarizeRig, MINIFIG_LDR, MINIFIG_CAPE_LDR } from './scene/person.js';
 import { Recorder, outputSize } from './scene/recorder.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
 import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig } from './scene/path.js';
@@ -1317,6 +1317,7 @@ function exitPlay(keep = false) {
   runners.clear(); manual.clear(); everRan.clear(); playStarts.clear();
   // Esc: tata letak, roda, dan pivot kembali seperti sebelum Play. Enter: posisi sekarang dipertahankan
   // dan keadaan sebelum Play menjadi satu langkah undo.
+  actors.forEach((a) => { a.seat = null; a.rider = null; });
   actors.forEach((a) => { if (a.rig) { resetRig(a.rig); a.rig = null; } });
   const kept = keep ? snapshot() : null;
   if (kept) { undoStack.push(playSnap); redoStack.length = 0; }
@@ -1354,7 +1355,7 @@ function updatePlayCamera(dt, d) {
   const o = obbOf(a);
   worldForward(a, camFwd);
   const alongX = Math.abs(a.vehicle.forwardVec.x) > Math.abs(a.vehicle.forwardVec.z);
-  const solids = [...actors.values()];
+  const solids = [...actors.values()].filter((x) => !x.seat);
   rig.update(dt, {
     center: { x: o.cx, z: o.cz },
     fwd: camFwd,
@@ -1434,7 +1435,7 @@ function stepPlay(dt) {
     manual.add(player.id);
   }
   const auto = hasPath(player) && !manual.has(player.id);
-  const solids = [...actors.values()];
+  const solids = [...actors.values()].filter((x) => !x.seat);
   if (!auto) {
     // Langkah dipecah supaya frame lambat tidak menembus dinding tipis.
     const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
@@ -1447,7 +1448,7 @@ function stepPlay(dt) {
   d.braking = !auto && player.motion !== 'person' && (input.brake || (input.fwd < 0 && d.speed > 20));
   samplePathRec(dt);
   vehicles().forEach((v) => {
-    if (!hasPath(v) || (v === player && manual.has(v.id))) return;
+    if (v.seat || !hasPath(v) || (v === player && manual.has(v.id))) return;
     let r = runners.get(v.id);
     if (!r || r.sig !== pathSig(v.path)) {
       const dv = driverOf(v);
@@ -1461,6 +1462,7 @@ function stepPlay(dt) {
     stepRunner(v, r, dt, solids);
     if (v.motion === 'person') animateRig(v, v.rig, r.speed, false, dt);
   });
+  syncSeated();
   const pr = auto ? runners.get(player.id) : null;
   const view = auto ? { speed: pr ? pr.speed : 0, steer: pr ? pr.steer || 0 : 0, length: d.length } : d;
   updatePlayCamera(dt, view);
@@ -1583,6 +1585,7 @@ function playKey(e, down) {
     if (k === 'b') { showColliders = !showColliders; return; }
     if (k === 'p') { manual.delete(player.id); return; }
     if (k === 'j') { togglePathRec(); return; }
+    if (k === 'f') { toggleSeat(); return; }
     if (k === 'r') { toggleRecording(); return; }
     if (k === 'h') { audio.oneShot(player.id, 'horn'); return; }
     if (k === 'm') { audio.muted = !audio.muted; return; }
@@ -1854,6 +1857,109 @@ $('wizFlip').addEventListener('click', () => {
 $('wizRedetect').addEventListener('click', () => { const a = wizard.actor; a.vehicle.cfg = null; a.vehicle.wheels = []; refreshVehicle(a); renderWizard(); });
 $('wizRetest').addEventListener('click', startWizardTest);
 
+// ---------------------------------------------------------------- naik/turun kendaraan (F, seperti GTA)
+// Orang yang dekat kendaraan menekan F: ia duduk di dalam (terlihat lewat kaca) dan pemain berpindah mengendalikan
+// kendaraan itu. F lagi: orang turun di sisi pengemudi dan kembali dikendalikan. Orang yang duduk tidak ikut tabrakan.
+const _sv = new THREE.Vector3();
+function reachOf(p) { return Math.max(70, p.size.y * p.root.scale.x * 0.9); }
+
+function nearestRideable(person) {
+  let best = null;
+  const px = person.root.position.x;
+  const pz = person.root.position.z;
+  vehicles().forEach((v) => {
+    if (v.motion === 'person' || v.rider) return;
+    const o = obbOf(v);
+    const dx = px - o.cx;
+    const dz = pz - o.cz;
+    const lx = dx * o.ux + dz * o.uz;
+    const lz = dx * o.vx + dz * o.vz;
+    const d = Math.hypot(Math.max(Math.abs(lx) - o.hx, 0), Math.max(Math.abs(lz) - o.hz, 0));
+    if (d <= reachOf(person) && (!best || d < best.d)) best = { v, d };
+  });
+  return best ? best.v : null;
+}
+
+function toggleSeat() {
+  if (!player) return;
+  if (player.motion === 'person') {
+    const v = nearestRideable(player);
+    if (!v) { toast('Tidak ada kendaraan di dekat. Dekati mobil atau truk lalu tekan F.'); return; }
+    const p = player;
+    p.seat = v.id;
+    p.baseScale = p.root.scale.x;
+    v.rider = p.id;
+    runners.delete(p.id);
+    manual.add(p.id);
+    const d = drivers.get(p.id);
+    if (d) { d.speed = 0; d.vy = 0; d.grounded = true; }
+    manual.delete(v.id);
+    switchPlayer(v);
+    setInfo(`Masuk ${v.name}. Tekan F untuk turun.`);
+  } else if (player.rider) {
+    leaveSeat(player);
+  }
+}
+
+function leaveSeat(v) {
+  const p = actors.get(v.rider);
+  v.rider = null;
+  if (!p) return;
+  p.seat = null;
+  p.root.scale.setScalar(p.baseScale || 1);
+  const o = obbOf(v);
+  const wf = worldForward(v, new THREE.Vector3());
+  const lat = new THREE.Vector3(-wf.z, 0, wf.x);
+  const gap = Math.max(40, p.size.x * p.root.scale.x);
+  const solids = [...actors.values()].filter((a) => !a.seat);
+  const tries = [-1, 1].map((sg) => new THREE.Vector3(o.cx, 0, o.cz).addScaledVector(lat, sg * (Math.max(o.hx, o.hz) + gap)));
+  tries.push(new THREE.Vector3(o.cx, 0, o.cz).addScaledVector(wf, -(Math.max(o.hx, o.hz) + gap)));
+  let spot = tries[0];
+  for (const t of tries) {
+    p.root.position.set(t.x, 0, t.z);
+    const probe = obbOf(p);
+    const blocked = solids.some((a) => a !== p && a !== v && isSolid(a) && obbsOf(a).some((ob) => {
+      const dx = probe.cx - ob.cx; const dz = probe.cz - ob.cz;
+      return Math.abs(dx * ob.ux + dz * ob.uz) < ob.hx + probe.hx && Math.abs(dx * ob.vx + dz * ob.vz) < ob.hz + probe.hz;
+    }));
+    if (!blocked) { spot = t; break; }
+  }
+  p.root.position.set(spot.x, 0, spot.z);
+  p.root.rotation.y = v.root.rotation.y;
+  const d = drivers.get(p.id);
+  if (d) { d.speed = 0; d.vy = 0; d.grounded = true; }
+  switchPlayer(p);
+  setInfo('Turun dari kendaraan.');
+}
+
+// Menempatkan orang yang duduk di kursi pengemudi (kiri depan) dan mengikuti kendaraan tiap frame.
+function syncSeated() {
+  actors.forEach((p) => {
+    if (!p.seat) return;
+    const v = actors.get(p.seat);
+    if (!v || !v.vehicle.forwardVec || !v.vehicle.modelSize) { p.seat = null; return; }
+    const vv = v.vehicle;
+    const f = vv.forwardVec;
+    const alongX = Math.abs(f.x) > Math.abs(f.z);
+    const half = (alongX ? vv.modelSize.x : vv.modelSize.z) / 2;
+    const width = alongX ? vv.modelSize.z : vv.modelSize.x;
+    const lat = new THREE.Vector3(-f.z, 0, f.x);
+    _sv.copy(vv.modelCentre).addScaledVector(f, half * 0.28).addScaledVector(lat, -width * 0.16);
+    _sv.y = vv.modelSize.y * 0.16;
+    _sv.add(v.model.position);
+    v.root.updateMatrixWorld(true);
+    v.root.localToWorld(_sv);
+    // Orang yang lebih tinggi dari kabin dikecilkan selama duduk supaya muat.
+    const fit = Math.min(p.baseScale || 1, (vv.modelSize.y * v.root.scale.x * 0.5) / p.size.y);
+    p.root.scale.setScalar(fit);
+    p.root.position.copy(_sv);
+    const wf = worldForward(v, new THREE.Vector3());
+    const fp = p.vehicle.forwardVec;
+    p.root.rotation.y = Math.atan2(wf.x, wf.z) - Math.atan2(fp.x, fp.z);
+    poseSeated(p.rig);
+  });
+}
+
 // ---------------------------------------------------------------- HUD Main (R2): speedometer, kartu kendaraan, kamera, jeda
 let paused = false;
 let playT0 = 0;
@@ -1937,6 +2043,8 @@ function renderHud(view, input, auto, driving, modeText) {
   if (speedMul !== 1) chips.push([`Kecepatan x${speedMul.toFixed(2)}`, 'warn']);
   if (audio.muted) chips.push(['Suara mati', 'bad']);
   if (showColliders) chips.push(['Kotak tabrakan', '']);
+  if (player.motion === 'person') { const nv = nearestRideable(player); if (nv) chips.push([`F: masuk ${nv.name}`, 'go']); }
+  else if (player.rider) chips.push(['F: turun', 'go']);
   $('hudChips').innerHTML = chips.map(([t, c]) => `<span class="chip ${c}">${t}</span>`).join('');
 
   // pemilih kamera
@@ -1989,6 +2097,7 @@ function setPaused(on) {
 // Mengulang dari awal: semua actor ke tata letak saat Main dimulai, pengemudi dan jalur dimulai lagi.
 function restartPlay() {
   setPaused(false);
+  actors.forEach((a) => { a.seat = null; a.rider = null; });
   actors.forEach((a) => { if (a.rig) resetRig(a.rig); });
   pathRec = null; pendingPath.clear(); syncPathRecBtn();
   restore(playSnap);
@@ -2016,7 +2125,7 @@ $('pAO').addEventListener('click', () => { setLook({ ao: !look.ao }); $('pAO').c
 // ---------------------------------------------------------------- mode (tab) dan petunjuk tombol
 const HINTS = {
   bangun: [['WASD', 'geser kamera'], ['Q E', 'putar kamera'], ['Roda', 'zoom'], ['Klik', 'pilih'], ['1 2 3', 'alat'], ['Ctrl D', 'duplikat'], ['Home', 'lihat semua']],
-  main: [['WASD', 'jalan'], ['Spasi', 'rem / lompat'], ['Shift', 'ngebut'], ['H', 'klakson'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
+  main: [['WASD', 'jalan'], ['Spasi', 'rem / lompat'], ['Shift', 'ngebut'], ['H', 'klakson'], ['F', 'naik/turun'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
 };
 function setModeTabs() {
   $('tabBangun').classList.toggle('on', !playing);
@@ -3178,10 +3287,10 @@ $('builtin').addEventListener('change', async (e) => {
   const name = e.target.value;
   e.target.value = '';
   if (!name) return;
-  if (name === '__minifig') {
+  if (name === '__minifig' || name === '__minifig_cape') {
     setBusy('Menyiapkan orang...');
     try {
-      await addModelFromText(MINIFIG_LDR, 'Orang');
+      await addModelFromText(name === '__minifig_cape' ? MINIFIG_CAPE_LDR : MINIFIG_LDR, name === '__minifig_cape' ? 'Orang berjubah' : 'Orang');
       const a = [...actors.values()].pop();
       if (a) setActorKind(a, 'person');
     } catch (err) { console.error(err); setInfo(`Gagal menambah orang: ${err.message || err}`); } finally { setBusy(''); }
