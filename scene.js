@@ -14,6 +14,7 @@ import { CameraRig } from './scene/cameraRig.js';
 import { Look, THEMES, defaultLook } from './scene/look.js';
 import { mergeActor } from './scene/merge.js';
 import { bakeEdits } from './scene/exportMpd.js';
+import { prepareRig, resetRig, rigParts, animateRig, createWalker, stepWalker, summarizeRig, MINIFIG_LDR } from './scene/person.js';
 import { Recorder, outputSize } from './scene/recorder.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
 import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig } from './scene/path.js';
@@ -127,12 +128,12 @@ const FORWARD_CHOICES = ['auto', '+x', '-x', '+z', '-z'];
 
 // Titik mata kamera kokpit: f = maju dari tengah (x setengah panjang), h = tinggi (x tinggi kendaraan).
 const DEFAULT_EYE = { f: 0.25, h: 0.68 };
-function makeActor({ id, name, kind, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, audio: audioCfg }) {
+function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, audio: audioCfg }) {
   const root = new THREE.Group();
   root.add(model);
   const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
   const actor = {
-    id: id || nextId(), name, kind: kind || 'static', sourceKey, root, model, color: null, size,
+    id: id || nextId(), name, kind: kind || 'static', motion: motion || null, sourceKey, root, model, color: null, size,
     parts: listParts(model), partBase: [], edits: {}, pivot: null,
     vehicle: { forward: 'auto', cfg: null, wheels: [], eye: { ...DEFAULT_EYE } }, helpers: [], collide: collide || 'auto',
     path: path ? JSON.parse(JSON.stringify(path)) : null,
@@ -368,7 +369,7 @@ function duplicateSelected() {
   // Posisi kendaraan (pivot) bergeser dari pusat; salinan diletakkan di tempat kosong
   // dengan pivot yang sama, jadi titik yang diberi koordinat adalah pivotnya.
   const copy = makeActor({
-    name: uniqueName(a.name), kind: a.kind, sourceKey: a.sourceKey, model: a.model.clone(true),
+    name: uniqueName(a.name), kind: a.kind, motion: a.motion, sourceKey: a.sourceKey, model: a.model.clone(true),
     transform: { x: spot.x, z: spot.z, yaw: THREE.MathUtils.radToDeg(a.root.rotation.y), scale: a.root.scale.x },
     color: a.color, edits: a.edits, pivot: a.pivot, partBase: a.partBase, collide: a.collide,
     audio: a.audio,
@@ -432,7 +433,7 @@ function snapshot() {
   return {
     selected: selectedId,
     actors: [...actors.values()].map((a) => ({
-      id: a.id, name: a.name, kind: a.kind, color: a.color,
+      id: a.id, name: a.name, kind: a.kind, motion: a.motion, color: a.color,
       x: a.root.position.x, y: a.root.position.y, z: a.root.position.z,
       yaw: a.root.rotation.y, scale: a.root.scale.x,
       edits: JSON.parse(JSON.stringify(a.edits)),
@@ -462,6 +463,7 @@ function restore(snap) {
     if (!a) return;
     a.name = s.name;
     a.kind = s.kind;
+    a.motion = s.motion || null;
     a.root.position.set(s.x, s.y, s.z);
     a.root.rotation.y = s.yaw;
     a.root.scale.setScalar(s.scale);
@@ -647,7 +649,7 @@ function refreshList() {
     const n = document.createElement('span');
     n.textContent = a.name;
     const k = document.createElement('span');
-    k.textContent = a.kind === 'vehicle' ? 'mobil' : '';
+    k.textContent = a.kind === 'vehicle' ? (a.motion === 'person' ? 'orang' : 'mobil') : '';
     li.append(n, k);
     li.addEventListener('click', () => select(a.id));
     ul.appendChild(li);
@@ -698,10 +700,17 @@ $('props').addEventListener('toggle', (e) => {
 }, true);
 
 // Statis <-> kendaraan: kendaraan menyiapkan roda, arah depan, dan pivot.
-function setActorKind(a, kind) {
+function setActorKind(a, kindIn) {
   pushUndo();
   stopTest();
+  const person = kindIn === 'person';
+  const kind = person ? 'vehicle' : kindIn;
   a.kind = kind;
+  a.motion = person ? 'person' : null;
+  if (person) {
+    a.vehicle.forward = a.vehicle.forward === 'auto' ? '+z' : a.vehicle.forward;   // minifig LDraw menghadap -Z, setelah dibalik menjadi +Z
+    a.audio.preset = 'none';
+  }
   if (a.kind === 'vehicle') {
     a.vehicle.wheels = [];
     refreshVehicle(a);
@@ -744,7 +753,15 @@ function renderProps() {
   const el = $('props');
   const a = actors.get(selectedId);
   if (!a) { el.innerHTML = '<p class="hint">Pilih sebuah actor.</p>'; return; }
-  const isVehicle = a.kind === 'vehicle';
+  const isPerson = a.kind === 'vehicle' && a.motion === 'person';
+  const isVehicle = a.kind === 'vehicle' && !isPerson;
+  const isMover = a.kind === 'vehicle';
+  const personPanel = isPerson ? `
+    <details class="sec" data-sec="vehicle" ${secOpen('vehicle')}><summary>Orang</summary>
+    <p class="hint" id="perInfo"></p>
+    <div class="row"><label>Depan</label><select id="perForward"><option value="+x">+X</option><option value="-x">-X</option><option value="+z">+Z</option><option value="-z">-Z</option></select></div>
+    <p class="hint">WASD jalan dan berputar, Shift lari, Spasi lompat. Panah kuning = arah depan.</p>
+    </details>` : '';
   const vehiclePanel = isVehicle ? `
     <details class="sec" data-sec="vehicle" ${secOpen('vehicle')}><summary>Kendaraan</summary>
     <div class="wizCard"><div class="hint" id="vSummary"></div><button id="wizStart" class="primary" type="button">Atur kendaraan</button></div>
@@ -759,7 +776,8 @@ function renderProps() {
     <div class="btns"><button id="vPivDefault">Pivot ke poros belakang</button>
       <button id="vRedetect">Deteksi ulang roda</button><button id="vTest">Tes roda</button></div>
     <p class="hint">Panah kuning = arah depan. Kotak oranye = roda depan (belok), biru = roda lain. Pakai Edit brick untuk menandai roda yang salah.</p>
-    </details>
+    </details>` : '';
+  const pathPanel = isMover ? `
     <details class="sec" data-sec="path" ${secOpen('path')}><summary>Jalur</summary>
     <div class="btns"><button id="pathToggle" class="${pathMode ? 'on' : ''}">${pathMode ? 'Selesai menggambar' : 'Gambar jalur'}</button>
       <button id="pathLast">Hapus titik terakhir</button><button id="pathClear">Hapus jalur</button></div>
@@ -770,7 +788,8 @@ function renderProps() {
     <div class="row"><label>Sabar (dtk)</label><input id="pathPatience" type="number" step="1" min="0" title="Lama menunggu bila terhalang kendaraan lain sebelum menembus. 0 = langsung tembus." /></div>
     <div class="row"><label>Radius belok</label><input id="pathRadius" type="number" step="20" min="0" title="LDU; makin besar makin landai" /></div>
     <p class="hint" id="pathInfo"></p>
-    </details>
+    </details>` : '';
+  const audioPanel = isVehicle ? `
     <details class="sec" data-sec="audio" ${secOpen('audio')}><summary>Suara</summary>
     <div class="row"><label>Jenis</label><select id="aPreset">${Object.entries(PRESETS).map(([k, p]) => `<option value="${k}">${p ? p.label : 'Tanpa suara'}</option>`).join('')}</select></div>
     ${SLOTS.map(([k, label]) => `<div class="row"><label>${label}</label><select id="a_${k}"></select></div>`).join('')}
@@ -799,7 +818,7 @@ function renderProps() {
     </details>` : '';
   el.innerHTML = `
     <div class="row"><label>Nama</label><input id="pName" type="text" /></div>
-    <div class="row"><label>Jenis</label><select id="pKind"><option value="static">Statis (gedung, pohon)</option><option value="vehicle">Kendaraan</option></select></div>
+    <div class="row"><label>Jenis</label><select id="pKind"><option value="static">Statis (gedung, pohon)</option><option value="vehicle">Kendaraan</option><option value="person">Orang (minifig)</option></select></div>
     <div class="row"><label>X</label><input id="pX" type="number" step="20" /></div>
     <div class="row"><label>Z</label><input id="pZ" type="number" step="20" /></div>
     <div class="row"><label>Putar °</label><input id="pYaw" type="number" step="15" /></div>
@@ -810,11 +829,14 @@ function renderProps() {
     <div class="row"><label>Tabrakan</label><select id="pCollide"><option value="auto">Otomatis (pelat tembus)</option><option value="solid">Padat</option><option value="ghost">Tembus</option></select></div>
     <div class="btns"><button id="bToggle" class="${brickMode ? 'on' : ''}">${brickMode ? 'Selesai edit brick' : 'Edit brick'}</button>
       ${Object.keys(a.edits).length ? '<button id="bExport" title="Menulis geseran, sembunyi, dan warna per keping ke berkas MPD yang bisa dibuka di editor atau viewer">Unduh MPD hasil edit</button>' : ''}</div>
+    ${personPanel}
     ${vehiclePanel}
+    ${pathPanel}
+    ${audioPanel}
     ${brickPanel}`;
 
   $('pName').value = a.name;
-  $('pKind').value = a.kind;
+  $('pKind').value = isPerson ? 'person' : a.kind;
   if (a.color) $('pColor').value = a.color;
   $('pCollide').value = a.collide;
   syncProps();
@@ -823,7 +845,7 @@ function renderProps() {
   $('pName').addEventListener('change', commit((x) => { x.name = $('pName').value.trim() || x.name; }));
   $('pKind').addEventListener('change', () => {
     setActorKind(a, $('pKind').value);
-    if (a.kind === 'vehicle') startWizard(a);   // langsung bantu mengatur arah depan dan roda
+    if (a.kind === 'vehicle' && a.motion !== 'person') startWizard(a);   // langsung bantu mengatur arah depan dan roda
   });
   $('pX').addEventListener('change', commit((x) => { x.root.position.x = Number($('pX').value) || 0; }));
   $('pZ').addEventListener('change', commit((x) => { x.root.position.z = Number($('pZ').value) || 0; }));
@@ -853,7 +875,20 @@ function renderProps() {
   $('pCollide').addEventListener('change', commit((x) => { x.collide = $('pCollide').value; }));
 
   if (isVehicle) { bindVehiclePanel(a); bindPathPanel(a); bindAudioPanel(a); }
+  if (isPerson) { bindPersonPanel(a); bindPathPanel(a); }
   if (brickMode) bindBrickPanel(a);
+}
+
+function bindPersonPanel(a) {
+  $('perForward').value = a.vehicle.forward === 'auto' ? '+z' : a.vehicle.forward;
+  const rig = a.rig || prepareRig(a);
+  $('perInfo').textContent = `Terdeteksi: ${summarizeRig(rig)}. Kaki dan lengan hanya bergerak bila bagian itu berupa part terpisah (kaki 3816/3817, lengan 3818/3819).`;
+  $('perForward').addEventListener('change', () => {
+    pushUndo();
+    a.vehicle.forward = $('perForward').value;
+    a.vehicle.wheels = [];
+    refreshVehicle(a);
+  });
 }
 
 function bindVehiclePanel(a) {
@@ -1023,7 +1058,7 @@ function sceneToJSON() {
   const list = [...actors.values()].map((a) => {
     used.add(a.sourceKey);
     return {
-      id: a.id, name: a.name, kind: a.kind, source: a.sourceKey,
+      id: a.id, name: a.name, kind: a.kind, motion: a.motion || undefined, source: a.sourceKey,
       transform: {
         x: a.root.position.x, z: a.root.position.z,
         yaw: THREE.MathUtils.radToDeg(a.root.rotation.y), scale: a.root.scale.x,
@@ -1093,7 +1128,7 @@ async function loadSceneJSON(data) {
       const base = parsed.get(s.source);
       if (!base) { failed.push(`actor "${s.name}" dilewati (model gagal dimuat)`); continue; }
       makeActor({
-        id: s.id, name: s.name, kind: s.kind, sourceKey: s.source,
+        id: s.id, name: s.name, kind: s.kind, motion: s.motion, sourceKey: s.source,
         model: base.clone(true), transform: s.transform, color: s.color,
         pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, audio: s.audio,
       });
@@ -1214,9 +1249,10 @@ async function enterPlay() {
   let stats = { before: 0, after: 0 };
   try {
     playMerges = [];
+    actors.forEach((a) => { if (a.motion === 'person') a.rig = prepareRig(a); });
     actors.forEach((a) => ensureHull(a));       // jejak denah dihitung sebelum keping digabung/disembunyikan
     actors.forEach((a) => {
-      const skip = new Set(a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : []);
+      const skip = new Set(a.motion === 'person' ? rigParts(a.rig) : (a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : []));
       const m = mergeActor(a, skip);
       playMerges.push(m);
       stats = { before: stats.before + m.before, after: stats.after + m.after };
@@ -1281,6 +1317,7 @@ function exitPlay(keep = false) {
   runners.clear(); manual.clear(); everRan.clear(); playStarts.clear();
   // Esc: tata letak, roda, dan pivot kembali seperti sebelum Play. Enter: posisi sekarang dipertahankan
   // dan keadaan sebelum Play menjadi satu langkah undo.
+  actors.forEach((a) => { if (a.rig) { resetRig(a.rig); a.rig = null; } });
   const kept = keep ? snapshot() : null;
   if (kept) { undoStack.push(playSnap); redoStack.length = 0; }
   restore(kept || playSnap);
@@ -1375,7 +1412,7 @@ function stepPlay(dt) {
   if (!player || !actors.has(player.id)) { exitPlay(); return; }
   const driverOf = (a) => {
     let d = drivers.get(a.id);
-    if (!d) { d = createDriver(a); drivers.set(a.id, d); }
+    if (!d) { d = a.motion === 'person' ? createWalker(a) : createDriver(a); drivers.set(a.id, d); }
     return d;
   };
   const d = driverOf(player);
@@ -1387,6 +1424,7 @@ function stepPlay(dt) {
     turn: driving ? (down('a', 'arrowleft') ? 1 : 0) - (down('d', 'arrowright') ? 1 : 0) : 0,
     brake: driving && down('space'),
     boost: driving && down('shift'),
+    jump: driving && down('space'),
   };
   // Pemain yang kendaraannya berjalur mengikuti jalur sampai ia menyentuh kemudi (P = lanjut jalur).
   if (hasPath(player) && !manual.has(player.id) && (input.fwd || input.turn || input.brake)) {
@@ -1400,9 +1438,13 @@ function stepPlay(dt) {
   if (!auto) {
     // Langkah dipecah supaya frame lambat tidak menembus dinding tipis.
     const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
-    for (let i = 0; i < steps; i += 1) stepDriver(player, d, input, dt / steps, solids, speedMul);
+    for (let i = 0; i < steps; i += 1) {
+      if (player.motion === 'person') stepWalker(player, d, input, dt / steps, solids, speedMul);
+      else stepDriver(player, d, input, dt / steps, solids, speedMul);
+    }
+    if (player.motion === 'person') animateRig(player, player.rig, d.speed, !d.grounded, dt);
   }
-  d.braking = !auto && (input.brake || (input.fwd < 0 && d.speed > 20));
+  d.braking = !auto && player.motion !== 'person' && (input.brake || (input.fwd < 0 && d.speed > 20));
   samplePathRec(dt);
   vehicles().forEach((v) => {
     if (!hasPath(v) || (v === player && manual.has(v.id))) return;
@@ -1417,6 +1459,7 @@ function stepPlay(dt) {
       everRan.add(v.id);
     }
     stepRunner(v, r, dt, solids);
+    if (v.motion === 'person') animateRig(v, v.rig, r.speed, false, dt);
   });
   const pr = auto ? runners.get(player.id) : null;
   const view = auto ? { speed: pr ? pr.speed : 0, steer: pr ? pr.steer || 0 : 0, length: d.length } : d;
@@ -1436,7 +1479,7 @@ function stepPlay(dt) {
   }));
   updatePassBy(dt);
   const now = performance.now();
-  if (!auto && input.brake && Math.abs(view.speed) > d.length * player.root.scale.x * 0.28 && now - lastBrakeSound > 1800) {
+  if (!auto && player.motion !== 'person' && input.brake && Math.abs(view.speed) > d.length * player.root.scale.x * 0.28 && now - lastBrakeSound > 1800) {
     lastBrakeSound = now;
     audio.oneShot(player.id, 'brake');
   }
@@ -1769,7 +1812,7 @@ function goWizardStep(n) {
 }
 
 function startWizard(a) {
-  if (playing || !a || a.kind !== 'vehicle') return;
+  if (playing || !a || a.kind !== 'vehicle' || a.motion === 'person') return;
   brickMode = false; pathMode = false; selPart = null; selPoint = null;
   stopTest();
   if (selectedId !== a.id) select(a.id);
@@ -1866,15 +1909,19 @@ function vehicleState(v) {
 const swatchOf = (v) => v.color || '#f7d44c';
 
 function renderHud(view, input, auto, driving, modeText) {
-  const baseKmh = CRUISE_KMH[player.audio.preset] || 60;
+  const isPersonP = player.motion === 'person';
+  const baseKmh = isPersonP ? 6 : (CRUISE_KMH[player.audio.preset] || 60);
   const kmh = (Math.abs(view.speed) / Math.max(view.length * player.root.scale.x * 0.7, 1)) * baseKmh;
   const cruiseKmh = baseKmh * speedMul;
   const gaugeMax = Math.max(60, Math.ceil((cruiseKmh * 1.7) / 20) * 20);
   $('speedoArc').setAttribute('stroke-dashoffset', String(100 * (1 - Math.min(1, kmh / gaugeMax))));
   $('speedoVal').textContent = String(Math.round(kmh));
   const badges = [];
-  if (!auto && driving && input.brake) badges.push(['Rem', 'bad']);
-  else if (!auto && driving && input.boost && input.fwd) badges.push(['Ngebut', 'warn']);
+  if (!auto && driving && isPersonP && !drivers.get(player.id).grounded) badges.push(['Lompat', 'warn']);
+  else if (!auto && driving && isPersonP && input.boost && input.fwd > 0) badges.push(['Lari', 'warn']);
+  else if (!auto && driving && isPersonP && input.fwd) badges.push([input.fwd > 0 ? 'Jalan' : 'Mundur', 'go']);
+  else if (!auto && driving && input.brake && !isPersonP) badges.push(['Rem', 'bad']);
+  else if (!auto && driving && input.boost && input.fwd && !isPersonP) badges.push(['Ngebut', 'warn']);
   else if (!auto && driving && input.fwd > 0) badges.push(['Gas', 'go']);
   else if (!auto && driving && input.fwd < 0) badges.push(['Mundur', 'warn']);
   else if (auto) badges.push(['Otomatis', 'go']);
@@ -1942,6 +1989,7 @@ function setPaused(on) {
 // Mengulang dari awal: semua actor ke tata letak saat Main dimulai, pengemudi dan jalur dimulai lagi.
 function restartPlay() {
   setPaused(false);
+  actors.forEach((a) => { if (a.rig) resetRig(a.rig); });
   pathRec = null; pendingPath.clear(); syncPathRecBtn();
   restore(playSnap);
   select(null);                       // restore memilih ulang actor; di Main tidak boleh ada gizmo
@@ -1968,7 +2016,7 @@ $('pAO').addEventListener('click', () => { setLook({ ao: !look.ao }); $('pAO').c
 // ---------------------------------------------------------------- mode (tab) dan petunjuk tombol
 const HINTS = {
   bangun: [['WASD', 'geser kamera'], ['Q E', 'putar kamera'], ['Roda', 'zoom'], ['Klik', 'pilih'], ['1 2 3', 'alat'], ['Ctrl D', 'duplikat'], ['Home', 'lihat semua']],
-  main: [['WASD', 'jalan'], ['Spasi', 'rem'], ['Shift', 'ngebut'], ['H', 'klakson'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
+  main: [['WASD', 'jalan'], ['Spasi', 'rem / lompat'], ['Shift', 'ngebut'], ['H', 'klakson'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
 };
 function setModeTabs() {
   $('tabBangun').classList.toggle('on', !playing);
@@ -2111,7 +2159,9 @@ let dragPoint = null;
 const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 
 const hasPath = (a) => a.kind === 'vehicle' && !!a.path && a.path.points.length > 0;
-const defaultPathSpeed = (a) => Math.max(3, Math.round((Math.max(a.size.x, a.size.z) * a.root.scale.x * 0.4) / 20));
+const defaultPathSpeed = (a) => (a.motion === 'person'
+  ? Math.max(3, Math.round((a.size.y * a.root.scale.x * 1.9) / 20))
+  : Math.max(3, Math.round((Math.max(a.size.x, a.size.z) * a.root.scale.x * 0.4) / 20)));
 function ensurePath(a) {
   if (!a.path) a.path = { ...PATH_DEFAULTS, points: [], speed: defaultPathSpeed(a) };
   return a.path;
@@ -2865,7 +2915,7 @@ const _hp = new THREE.Vector3();
 function updateVehicleLights() {
   const dark = look.light !== undefined && look.light <= 0.5;
   if (!dark) { headPool.forEach((e) => { if (e.actor) releaseHeadlights(e); }); return; }
-  const list = [...actors.values()].filter((a) => a.kind === 'vehicle' && a.vehicle.forwardVec && a.vehicle.modelSize)
+  const list = [...actors.values()].filter((a) => a.kind === 'vehicle' && a.motion !== 'person' && a.vehicle.forwardVec && a.vehicle.modelSize)
     .map((a) => ({ a, d: camera.position.distanceToSquared(a.root.getWorldPosition(_hp)) }))
     .sort((x, y) => x.d - y.d).slice(0, HEAD_MAX).map((x) => x.a);
   for (let i = 0; i < HEAD_MAX; i += 1) {
@@ -3008,7 +3058,7 @@ function updateFloatbar() {
   const o = obbOf(a);
   const top = new THREE.Vector3(o.cx, a.size.y * a.root.scale.x, o.cz).project(camera);
   if (top.z > 1) { floatEl.style.display = 'none'; return; }
-  $('fbVehicle').style.display = a.kind === 'vehicle' ? '' : 'none';
+  $('fbVehicle').style.display = a.kind === 'vehicle' && a.motion !== 'person' ? '' : 'none';
   floatEl.style.display = 'flex';
   const r = viewportEl.getBoundingClientRect();
   const w = floatEl.offsetWidth;
@@ -3128,6 +3178,15 @@ $('builtin').addEventListener('change', async (e) => {
   const name = e.target.value;
   e.target.value = '';
   if (!name) return;
+  if (name === '__minifig') {
+    setBusy('Menyiapkan orang...');
+    try {
+      await addModelFromText(MINIFIG_LDR, 'Orang');
+      const a = [...actors.values()].pop();
+      if (a) setActorKind(a, 'person');
+    } catch (err) { console.error(err); setInfo(`Gagal menambah orang: ${err.message || err}`); } finally { setBusy(''); }
+    return;
+  }
   try {
     setBusy(`Mengunduh ${name}...`);
     const res = await fetch(`models/${encodeURIComponent(name)}`);
@@ -3209,4 +3268,4 @@ function frame() {
 frame();
 
 // Untuk pengujian dan debug dari console.
-window.__scene = { renderer, sources, bakeEdits, editPartFn: null, passState, looks, getLook: () => look, setLook, recorder, getLastRecording: () => lastRecording, startRecording, stopRecording, audio, soundLib, addSounds, runners, manual, pathState: () => ({ pathMode, selPoint }), setPathMode, addPathPoint, rig, cameras, saveCamera, THREE, enterPlay, exitPlay, keys, getPlay: () => ({ playing, player, drivers }), stepPlay, setBrickMode, editPart, getSel: () => ({ selectedId, selPart, brickMode }), pickPart: (i) => { selPart = i; renderProps(); }, actors, scene, camera, orbit, sceneToJSON, loadSceneJSON, addModelFromText, select };
+window.__scene = { renderer, drivers, sources, bakeEdits, editPartFn: null, passState, looks, getLook: () => look, setLook, recorder, getLastRecording: () => lastRecording, startRecording, stopRecording, audio, soundLib, addSounds, runners, manual, pathState: () => ({ pathMode, selPoint }), setPathMode, addPathPoint, rig, cameras, saveCamera, THREE, enterPlay, exitPlay, keys, getPlay: () => ({ playing, player, drivers }), stepPlay, setBrickMode, editPart, getSel: () => ({ selectedId, selPart, brickMode }), pickPart: (i) => { selPart = i; renderProps(); }, actors, scene, camera, orbit, sceneToJSON, loadSceneJSON, addModelFromText, select };
