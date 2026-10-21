@@ -22,12 +22,14 @@ export function listParts(model) {
 let wheelIds = null;
 let windscreenIds = new Set();
 let capeIds = new Set();
+const partDescs = new Map();   // id berkas (huruf kecil) -> deskripsi katalog
 export async function loadWheelIds() {
   if (wheelIds) return wheelIds;
   try {
     const data = await (await fetch('data/partsCatalog.json')).json();
     wheelIds = new Set((data.parts || []).filter((p) => p.category === 'wheel').map((p) => p.id.toLowerCase()));
     // Kaca depan (windscreen) menunjukkan ujung depan kendaraan; dipakai deteksi arah otomatis.
+    (data.parts || []).forEach((p) => partDescs.set(p.id.toLowerCase(), p.desc || ''));
     capeIds = new Set((data.parts || []).filter((p) => /(?:^|[^a-z])(?:cape|cloak)(?:[^a-z]|$)/i.test(p.desc || '') && !/figure friends/i.test(p.desc || '')).map((p) => p.id.toLowerCase()));
     windscreenIds = new Set((data.parts || []).filter((p) => /wind(screen|shield)/i.test(p.desc || '')).map((p) => p.id.toLowerCase()));
   } catch {
@@ -36,6 +38,9 @@ export async function loadWheelIds() {
   return wheelIds;
 }
 const isWheelName = (name) => !!wheelIds && wheelIds.has(String(name || '').toLowerCase());
+
+/** Deskripsi katalog sebuah keping (kosong bila tidak ada), mis. untuk mengenali senjata. */
+export const partDescOf = (part) => partDescs.get(String(part.userData.fileName || '').toLowerCase()) || '';
 
 /** Apakah keping ini jubah (cape/cloak) menurut katalog part? */
 export const isCapePartNode = (part) => {

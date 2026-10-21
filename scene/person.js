@@ -6,7 +6,7 @@
 import * as THREE from 'three';
 import { resolve, obbOf, obbsOf, overlap, isSolid } from './collision.js';
 import { worldForward } from './drive.js';
-import { isCapePartNode } from './vehicle.js';
+import { isCapePartNode, partDescOf } from './vehicle.js';
 
 const WORLD_LIMIT = 1950;
 const WALK_H = 1.9;          // kecepatan jalan = tinggi badan x ini per detik
@@ -54,6 +54,12 @@ export function prepareRig(actor) {
       const side = Math.sign(c.clone().sub(centre).dot(lat)) || 1;
       limbs.push({ part, kind: hit[1], side, box, centre: c });
     });
+    // Jubah part Studio/BrickLink sendiri (mis. 103435c01) tidak ada di katalog LDraw dan bertipe "Model", jadi tidak
+    // masuk daftar keping. Dikenali dari bentuknya: menggantung di belakang badan, menutupi dada sampai di bawah pinggang.
+    if (!limbs.some((l) => l.kind === 'cape')) {
+      const found = findLooseCape(actor, limbs, f, lat);
+      if (found) limbs.push(found);
+    }
     // Sendi: kaki dan lengan berputar di ujung atasnya; tangan ikut lengan di sisi yang sama.
     limbs.forEach((l) => {
       let top = null;
@@ -88,6 +94,40 @@ export function prepareRig(actor) {
     root.position.copy(saved.p); root.quaternion.copy(saved.q); root.scale.copy(saved.s);
     root.updateMatrixWorld(true);
   }
+}
+
+const NOT_CAPE_DESC = /(sword|katana|blade|gun|rifle|blaster|pistol|(?<![a-z])bow(?![a-z])|axe|spear|staff|wand|scabbard|shield|wing|backpack|jetpack|quiver)/i;
+const NOT_CAPE = /(973|3626|torso|head|hair|rambut|3815|3816|3817|3818|3819|3820|7320)/i;
+
+function findLooseCape(actor, limbs, f, lat) {
+  const { model } = actor;
+  const raw = model.children.find((c) => c.userData && c.userData.fileName !== undefined) || model.children[0];
+  if (!raw) return null;
+  const limbParts = limbs.map((l) => l.part);
+  const isAnc = (a, b) => { for (let n = b; n; n = n.parent) if (n === a) return true; return false; };
+  const within = (node, list) => list.some((o) => isAnc(node, o) || isAnc(o, node));
+  const nodes = [...raw.children].filter((c) => c.userData && c.userData.fileName !== undefined);
+  // Acuan badan: keping torso bila ada, jika tidak pusat seluruh model.
+  const torsoNode = nodes.find((n) => /(973|torso)/i.test(String(n.userData.fileName)));
+  const torso = torsoNode ? new THREE.Box3().setFromObject(torsoNode) : new THREE.Box3().setFromObject(model);
+  const tc = torso.getCenter(new THREE.Vector3());
+  let best = null;
+  nodes.forEach((n) => {
+    if (NOT_CAPE.test(String(n.userData.fileName))) return;
+    if (NOT_CAPE_DESC.test(partDescOf(n))) return;
+    if (within(n, limbParts)) return;
+    const box = new THREE.Box3().setFromObject(n);
+    if (box.isEmpty()) return;
+    const c = box.getCenter(new THREE.Vector3());
+    const height = box.max.y - box.min.y;
+    const torsoH = Math.max(torso.max.y - torso.min.y, 1);
+    const behind = tc.clone().sub(c).dot(f) > 2;                                    // pusatnya di belakang badan
+    const covers = box.max.y > tc.y && box.min.y < torso.min.y - 5 && height >= torsoH * 1.2;   // dari dada sampai di bawah pinggang
+    const centred = Math.abs(c.clone().sub(tc).dot(lat)) < 22;
+    if (behind && covers && centred && (!best || height > best.height)) best = { node: n, box, c, height };
+  });
+  if (!best) return null;
+  return { part: best.node, kind: 'cape', side: 1, box: best.box, centre: best.c };
 }
 
 // Jubah kaku (part LDraw) dilenturkan dengan menggeser titik-titiknya: makin ke bawah makin besar putarannya di sekitar
