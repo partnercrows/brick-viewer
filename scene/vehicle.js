@@ -104,6 +104,44 @@ function inModelFrame(actor, fn) {
 // Tebakan arah depan tanpa pilihan pengguna. Sumbu: poros panjang pusat roda yang menapak tanah (lebih tepat daripada
 // kotak model, yang menyesatkan pada kendaraan berbentuk L atau berbagai aksesori); bila roda kurang dari 3, sumbu
 // terpanjang kotak. Tanda: ke arah kaca depan (windscreen) dari pusat; tanpa kaca depan tetap positif.
+// Arah depan dari petunjuk di model, berurutan dari yang paling dapat dipercaya. Mengembalikan +1 (searah `along`),
+// -1 (berlawanan), atau 0 (tidak ada petunjuk):
+//  1. lampu belakang merah bening -> ujung belakang; lampu depan bening/putih/kuning -> ujung depan
+//  2. setir -> lebih dekat ke depan
+//  3. kaca depan -> ujung depan (kaca belakang juga sering berupa "windscreen", jadi ini petunjuk terlemah)
+function frontCue(parts, centre, along, size) {
+  const len = Math.abs(along.x) * size.x + Math.abs(along.z) * size.z;
+  const proj = (p) => {
+    const c = new THREE.Box3().setFromObject(p).getCenter(new THREE.Vector3());
+    return (c.x - centre.x) * along.x + (c.z - centre.z) * along.z;
+  };
+  const mean = (list) => list.reduce((a, p) => a + proj(p), 0) / list.length;
+  const clearEnough = (off) => Math.abs(off) > len * 0.08;
+  const red = [];
+  const white = [];
+  parts.forEach((p) => {
+    const b = new THREE.Box3().setFromObject(p);
+    const s = b.getSize(new THREE.Vector3());
+    if (Math.max(s.x, s.y, s.z) > 48) return;            // lampu itu kecil; kaca/panel bening besar bukan lampu
+    let col = null;
+    p.traverse((o) => { if (!col && o.isMesh && o.material && !Array.isArray(o.material) && o.material.transparent) col = o.material.color; });
+    if (!col) return;
+    const c = col.clone().convertLinearToSRGB();
+    if (c.r > 0.55 && c.g < 0.35 && c.b < 0.35) red.push(p);
+    else if (c.r > 0.75 && c.g > 0.65 && (c.b > 0.7 || c.b < 0.45)) white.push(p);
+  });
+  if (red.length && white.length) {
+    const off = mean(white) - mean(red);
+    if (clearEnough(off)) return off > 0 ? 1 : -1;
+  }
+  if (red.length) { const off = mean(red); if (clearEnough(off)) return off > 0 ? -1 : 1; }
+  const steer = parts.filter((p) => /steering/i.test(partDescs.get(String(p.userData.fileName || '').toLowerCase()) || ''));
+  if (steer.length) { const off = mean(steer); if (Math.abs(off) > len * 0.03) return off > 0 ? 1 : -1; }
+  const glass = parts.filter((p) => windscreenIds.has(String(p.userData.fileName || '').toLowerCase()));
+  if (glass.length) { const off = mean(glass); if (Math.abs(off) > len * 0.03) return off > 0 ? 1 : -1; }
+  return 0;
+}
+
 function guessForward(parts, box, centre, size) {
   // Rata-rata poros roda yang menapak (searah satu sama lain); depan = tegak lurus poros di bidang tanah.
   const axles = [];
@@ -134,14 +172,7 @@ function guessForward(parts, box, centre, size) {
   if (along) {
     // Bentuk baku: komponen terbesar positif (sama dengan aturan lama +X/+Z). Lalu dibalik ke arah kaca depan bila ada.
     if ((Math.abs(along.x) >= Math.abs(along.z) ? along.x : along.z) < 0) along.negate();
-    const glass = parts.filter((p) => windscreenIds.has(String(p.userData.fileName || '').toLowerCase()));
-    if (glass.length) {
-      const mean = new THREE.Vector3();
-      glass.forEach((p) => mean.add(new THREE.Box3().setFromObject(p).getCenter(new THREE.Vector3())));
-      mean.divideScalar(glass.length).sub(centre);
-      const off = mean.x * along.x + mean.z * along.z;
-      if (Math.abs(off) > Math.max(size.x, size.z) * 0.03 && off < 0) along.negate();
-    }
+    if (frontCue(parts, centre, along, size) < 0) along.negate();
     return along;
   }
   const centres = [];
@@ -160,15 +191,9 @@ function guessForward(parts, box, centre, size) {
     const sz = span('z');
     if (sx > sz * 1.1) alongX = true; else if (sz > sx * 1.1) alongX = false;
   }
-  const k = alongX ? 'x' : 'z';
-  let sign = 1;
-  const glass = parts.filter((p) => windscreenIds.has(String(p.userData.fileName || '').toLowerCase()));
-  if (glass.length) {
-    const mean = glass.reduce((a, p) => a + new THREE.Box3().setFromObject(p).getCenter(new THREE.Vector3())[k], 0) / glass.length;
-    const off = mean - centre[k];
-    if (Math.abs(off) > size[k] * 0.03) sign = off > 0 ? 1 : -1;
-  }
-  return new THREE.Vector3(alongX ? sign : 0, 0, alongX ? 0 : sign);
+  const base = new THREE.Vector3(alongX ? 1 : 0, 0, alongX ? 0 : 1);
+  if (frontCue(parts, centre, base, size) < 0) base.negate();
+  return base;
 }
 
 function context(parts, choice) {
