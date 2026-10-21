@@ -19,6 +19,11 @@ export const BUILTIN = {
   'builtin:motorcycle_engine': { name: 'Motor - mesin', url: 'audio/vehicles/motorcycle_engine.wav' },
   'builtin:motorcycle_idle': { name: 'Motor - idle', url: 'audio/vehicles/motorcycle_idle.wav' },
   'builtin:motorcycle_horn': { name: 'Motor - klakson', url: 'audio/vehicles/motorcycle_horn.wav' },
+  'builtin:boat_engine': { name: 'Perahu - mesin', url: 'audio/vehicles/boat_engine.wav' },
+  'builtin:boat_idle': { name: 'Perahu - idle', url: 'audio/vehicles/boat_idle.wav' },
+  'builtin:boat_horn': { name: 'Perahu - peluit', url: 'audio/vehicles/boat_horn.wav' },
+  'builtin:plane_engine': { name: 'Pesawat - mesin baling-baling', url: 'audio/vehicles/plane_engine.wav' },
+  'builtin:plane_idle': { name: 'Pesawat - idle', url: 'audio/vehicles/plane_idle.wav' },
   'builtin:brake': { name: 'Rem berdecit', url: 'audio/vehicles/brake.wav' },
   // Rekaman milik pengguna (audio/*.mp3) dan loop yang diturunkan darinya (scripts/make-loops.mjs).
   'builtin:rec_truck_engine': { name: 'Truk - mesin (rekamanmu)', url: 'audio/vehicles/truck_engine_real.wav' },
@@ -35,7 +40,7 @@ export const PASSBY = {
   car: { id: 'builtin:pass_car', peak: 1.45, gain: 0.85 },
   truck: { id: 'builtin:pass_truck', peak: 4.0, gain: 0.9 },
 };
-export const passKind = (preset) => (preset === 'truck' || preset === 'bus' ? 'truck' : (PRESETS[preset] ? 'car' : null));
+export const passKind = (preset) => (preset === 'truck' || preset === 'bus' ? 'truck' : (preset === 'car' || preset === 'motorcycle' ? 'car' : null));
 
 // `sounds` = sampel bawaan jenis ini bila slot dibiarkan "Bawaan". Rentang pitch menyesuaikan putaran
 // mesin tempat sampel direkam (diam -> ngebut).
@@ -49,6 +54,10 @@ export const PRESETS = {
     sounds: { engine: 'builtin:motorcycle_engine', idle: 'builtin:motorcycle_idle', horn: 'builtin:motorcycle_horn', brake: 'builtin:brake' } },
   bus: { label: 'Bus', pitch: [0.62, 1.35], freq: [42, 110], cut: [320, 1300], gain: 0.9,
     sounds: { engine: 'builtin:rec_truck_engine', idle: 'builtin:truck_idle', horn: 'builtin:rec_truck_horn', brake: 'builtin:brake' } },
+  boat: { label: 'Perahu', pitch: [0.7, 1.6], freq: [50, 140], cut: [600, 2400], gain: 0.85,
+    sounds: { engine: 'builtin:boat_engine', idle: 'builtin:boat_idle', horn: 'builtin:boat_horn', brake: null } },
+  plane: { label: 'Pesawat', pitch: [0.55, 1.7], freq: [45, 160], cut: [700, 3600], gain: 0.85,
+    sounds: { engine: 'builtin:plane_engine', idle: 'builtin:plane_idle', horn: null, brake: null } },
   none: null,
 };
 

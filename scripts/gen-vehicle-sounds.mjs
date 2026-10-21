@@ -93,6 +93,16 @@ const ENGINES = {
     formants: [[130, 4, 3], [300, 4, 2], [700, 3, 0]], rumble: 0.4, rumbleHz: 85, lp: 2200, hiss: 0.02, drive: 1.2, seed: 22, seconds: 3, match: { ref: 'car', strength: 0.5 } },
   motorcycle_engine: { fire: 125, gaps: [1.5, 2.5], levels: [1, 0.92], jitter: 0.02, ampVar: 0.08, knock: 0.12, knockHz: 3000,
     formants: [[260, 4, 3], [640, 4.5, 3], [1500, 4, 1], [3000, 3, -2]], rumble: 0.2, rumbleHz: 140, lp: 5200, hiss: 0.07, drive: 2.1, seed: 31, seconds: 2 },
+  // Perahu motor: dua langkah berdenyut cepat (gemuruh rendah) dengan desis air; idle lebih lambat dan gemericik.
+  boat_engine: { fire: 66, gaps: [1, 1], levels: [1, 0.88], jitter: 0.06, ampVar: 0.14, knock: 0.18, knockHz: 1900,
+    formants: [[110, 3.5, 4], [240, 4, 2], [560, 3, -1]], rumble: 0.7, rumbleHz: 85, lp: 2300, hiss: 0.16, drive: 1.7, seed: 41, seconds: 2 },
+  boat_idle: { fire: 20, gaps: [1, 1], levels: [1, 0.8], jitter: 0.1, ampVar: 0.22, knock: 0.22, knockHz: 1600,
+    formants: [[90, 3.5, 4], [200, 4, 2], [450, 3, -2]], rumble: 0.9, rumbleHz: 70, lp: 1700, hiss: 0.12, drive: 1.5, seed: 42, seconds: 3 },
+  // Pesawat baling-baling: denyut pembakaran rapat + desau baling-baling (desis tinggi yang mengikuti denyut).
+  plane_engine: { fire: 100, gaps: [1, 1, 1, 1, 1, 1, 1, 1, 1], levels: [1, 0.94, 1.02, 0.97, 1.03, 0.95, 1, 0.96, 1.01], jitter: 0.02, ampVar: 0.06, knock: 0.08, knockHz: 2600,
+    formants: [[170, 4, 3], [420, 4, 3], [900, 3.5, 2], [1900, 3, 0]], rumble: 0.45, rumbleHz: 100, lp: 4200, hiss: 0.3, drive: 1.5, seed: 51, seconds: 2 },
+  plane_idle: { fire: 24, gaps: [1, 1, 1, 1, 1, 1, 1, 1, 1], levels: [1, 0.85, 1.02, 0.9, 1.05, 0.82, 1, 0.88, 1.0], jitter: 0.07, ampVar: 0.2, knock: 0.12, knockHz: 2200,
+    formants: [[110, 4, 3], [260, 4, 3], [600, 3.5, 1]], rumble: 0.6, rumbleHz: 70, lp: 2400, hiss: 0.14, drive: 1.4, seed: 52, seconds: 3 },
   motorcycle_idle: { fire: 44, gaps: [1.5, 2.5], levels: [1, 0.8], jitter: 0.05, ampVar: 0.15, knock: 0.15, knockHz: 2800,
     formants: [[220, 4, 3], [520, 4.5, 2], [1200, 4, 0]], rumble: 0.3, rumbleHz: 100, lp: 3800, hiss: 0.03, drive: 1.6, seed: 32, seconds: 3 },
 };
@@ -257,6 +267,7 @@ files.truck_horn = tone(1.5, [219, 221.5], 14, { attack: 0.06, release: 0.2, bre
 files.bus_horn = tone(1.3, [196, 247], 12, { attack: 0.05, release: 0.15, breath: 0.08, seed: 4, drive: 2.2, tilt: -0.45, lp: 4800, bell: [1700, 2.2, 1.2] });
 files.car_horn = tone(0.7, [404, 490], 5, { attack: 0.07, release: 0.1, seed: 5, drive: 2.0, tilt: 0.2, lp: 4200 });
 files.motorcycle_horn = tone(0.5, [560, 700], 5, { attack: 0.01, release: 0.04, seed: 6, drive: 2.2 });
+files.boat_horn = tone(1.8, [124, 156], 14, { attack: 0.09, release: 0.35, breath: 0.12, seed: 7, drive: 2.2, tilt: -0.5, lp: 3600 });
 files.brake = brakeSqueal();
 let total = 0;
 Object.entries(files).forEach(([name, data]) => { total += writeWav(name, data); });
