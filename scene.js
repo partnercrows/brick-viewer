@@ -1402,6 +1402,7 @@ function stepPlay(dt) {
     const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
     for (let i = 0; i < steps; i += 1) stepDriver(player, d, input, dt / steps, solids, speedMul);
   }
+  d.braking = !auto && (input.brake || (input.fwd < 0 && d.speed > 20));
   samplePathRec(dt);
   vehicles().forEach((v) => {
     if (!hasPath(v) || (v === player && manual.has(v.id))) return;
@@ -2840,14 +2841,25 @@ function headPoolEntry(i) {
       sp.scale.setScalar(70);
       return sp;
     });
-    headPool[i] = { spots, glows, targets: [new THREE.Object3D(), new THREE.Object3D()], actor: null };
+    const tails = [0, 1].map(() => {
+      const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: 0xff2a1a, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+      sp.scale.setScalar(40);
+      return sp;
+    });
+    headPool[i] = { spots, glows, tails, targets: [new THREE.Object3D(), new THREE.Object3D()], actor: null };
     spots.forEach((l, k) => { l.target = headPool[i].targets[k]; });
   }
   return headPool[i];
 }
 function releaseHeadlights(e) {
-  [...e.spots, ...e.glows, ...e.targets].forEach((o) => { if (o.parent) o.parent.remove(o); });
+  [...e.spots, ...e.glows, ...e.tails, ...e.targets].forEach((o) => { if (o.parent) o.parent.remove(o); });
   e.actor = null;
+}
+function isBraking(a) {
+  const d = drivers.get(a.id);
+  if (a === player && manual.has(a.id) || (a === player && !hasPath(a))) return !!(d && d.braking);
+  const r = runners.get(a.id);
+  return !!(r && (r.waitLeft > 0 || r.blockedT > 0 || r.finished));
 }
 const _hp = new THREE.Vector3();
 function updateVehicleLights() {
@@ -2863,7 +2875,7 @@ function updateVehicleLights() {
     if (e.actor !== a) {
       if (e.actor) releaseHeadlights(e);
       e.actor = a;
-      [...e.spots, ...e.glows, ...e.targets].forEach((o) => a.root.add(o));
+      [...e.spots, ...e.glows, ...e.tails, ...e.targets].forEach((o) => a.root.add(o));
     }
     const v = a.vehicle;
     const f = v.forwardVec;
@@ -2877,6 +2889,14 @@ function updateVehicleLights() {
       p.add(a.model.position);
       e.spots[k].position.copy(p);
       e.glows[k].position.copy(p);
+      // Lampu belakang merah; lebih besar dan terang saat mengerem (pemain: rem/mundur; kendaraan berjalur: berhenti atau terhalang)
+      const t = v.modelCentre.clone().addScaledVector(f, -half * 0.97).addScaledVector(lat, side * width * 0.32);
+      t.y = v.modelSize.y * 0.32;
+      t.add(a.model.position);
+      e.tails[k].position.copy(t);
+      const brake = isBraking(a);
+      e.tails[k].scale.setScalar(brake ? 95 : 42);
+      e.tails[k].material.opacity = brake ? 1 : 0.6;
       e.targets[k].position.copy(p).addScaledVector(f, 900).setY(0);
     });
   }

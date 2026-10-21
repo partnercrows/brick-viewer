@@ -147,8 +147,48 @@ export const pathSig = (path) => JSON.stringify([path.points, path.mode, path.ra
 
 function placeOnCurve(actor, r) {
   const o = sampleCurve(r.curve, r.s, {});
-  actor.root.position.set(o.x, actor.root.position.y, o.z);
+  // Geser menyamping (menghindar): tegak lurus arah jalan; r.dir menentukan arah jalan sebenarnya.
+  const phi = o.phi + (r.dir < 0 ? Math.PI : 0);
+  const lat = r.lat || 0;
+  actor.root.position.set(o.x + Math.cos(phi) * lat, actor.root.position.y, o.z - Math.sin(phi) * lat);
   actor.root.rotation.y = yawFor(actor, o.phi + (r.dir < 0 ? Math.PI : 0));
+}
+
+const isFreeAt = (actor, x, z, solids) => {
+  const p = actor.root.position;
+  const save = { x: p.x, z: p.z };
+  p.x = x; p.z = z;
+  const me = obbOf(actor);
+  const free = !solids.some((o) => o !== actor && isSolid(o) && obbsOf(o).some((ob) => (overlap(me, ob) || { depth: 0 }).depth > BLOCK_DEPTH));
+  p.x = save.x; p.z = save.z;
+  return free;
+};
+
+// Menghindar: bila terhalang lebih dari 0,8 dtk, geser ke samping selebar kendaraan bila ruangnya kosong, lalu
+// kembali ke jalur begitu jalur aslinya di titik itu sudah bebas.
+function stepDetour(actor, r, dt, solids, blocked) {
+  if (r.latGoal === undefined) { r.latGoal = 0; r.lat = 0; r.checkT = 0; }
+  const sc = actor.root.scale.x;
+  const width = Math.min(actor.size.x, actor.size.z) * sc;
+  if (blocked && r.latGoal === 0 && r.blockedT > 0.8) {
+    const o = sampleCurve(r.curve, r.s, {});
+    const phi = o.phi + (r.dir < 0 ? Math.PI : 0);
+    for (const sign of [1, -1]) {
+      const off = sign * width * 1.15;
+      if (isFreeAt(actor, o.x + Math.cos(phi) * off, o.z - Math.sin(phi) * off, solids)) { r.latGoal = off; r.blockedT = 0; break; }
+    }
+  } else if (r.latGoal !== 0) {
+    r.checkT += dt;
+    if (r.checkT > 0.4) {
+      r.checkT = 0;
+      const o = sampleCurve(r.curve, r.s, {});
+      // jalur asli bebas untuk kendaraan selebar dirinya + sedikit ruang di depan
+      const ahead = sampleCurve(r.curve, r.s + r.dir * width * 1.2, {});
+      if (isFreeAt(actor, o.x, o.z, solids) && isFreeAt(actor, ahead.x, ahead.z, solids)) r.latGoal = 0;
+    }
+  }
+  r.lat += (r.latGoal - r.lat) * (1 - Math.exp(-2.5 * dt));
+  if (Math.abs(r.lat) < 0.5 && r.latGoal === 0) r.lat = 0;
 }
 
 /** Satu langkah gerak otomatis. `solids` = semua actor (penghalang dipilih di dalam). */
@@ -212,9 +252,11 @@ export function stepRunner(actor, r, dt, solids) {
     pos.x = before.x; pos.z = before.z; actor.root.rotation.y = before.yaw; r.s = before.s;
     r.speed = 0;
     r.blockedT += dt;
+    stepDetour(actor, r, dt, solids, true);
     return;
   }
   r.blockedT = blocked ? r.blockedT : 0;
+  stepDetour(actor, r, dt, solids, blocked);
 
   const steer = Math.atan(r.wheelbase * sc * kappa);
   r.steer = steer;
