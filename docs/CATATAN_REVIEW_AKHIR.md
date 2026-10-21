@@ -196,3 +196,12 @@ Pengguna minta catatan ini disimpan untuk **review terakhir** setelah semua fase
 - H4: arah depan otomatis memakai poros panjang pusat roda yang menapak (>=3 roda) dan tanda ke arah kaca depan (windscreen dari katalog); sebelumnya sumbu terpanjang kotak dan selalu positif. Teruji: Truk 10156 sekarang 6 roda, 2 berbelok, panah ke kabin (sebelumnya 4 berbelok); Camper tetap +Z. Batas: model tak sejajar sumbu tetap tidak didukung (hanya 4 arah); tanpa kaca depan tanda positif.
 - H5: setelah 20 dtk layar tunggu menampilkan tombol "Terlalu lama? Tutup layar ini" (tidak membatalkan proses, hanya membuka kunci).
 - H1/H2 (uji di PC pengguna, tombol Simpan) tetap menunggu pengguna.
+
+**Prioritas sedang M1-M6, M8 - dikerjakan 2026-10-21 (M7 menunggu pengguna)**
+- M1: pustaka suara dicerminkan ke IndexedDB `kotaBrickSounds` (dipulihkan saat halaman dibuka; muat scene mengganti isinya). Teruji: unggah, muat ulang, suara masih ada.
+- M2: kendaraan berjalur sekarang menunggu 6 dtk (bukan 2,5) sebelum menembus; bisa diatur per jalur ("Sabar (dtk)", 0 = langsung tembus). Belum ada penghindaran lateral.
+- M3: warna seluruh objek tidak menimpa bahan bening (teruji: 42 kaca tetap, 1410 buram berwarna); warna per keping tetap menang.
+- M4: lintasan AO menyembunyikan mesh bening sementara (scene/look.js), gambar akhir tetap menampilkan kaca. Teruji hanya "tanpa error" dengan AO nyala; hasil visual (kaca tak lagi berkabut) belum dibandingkan secara berdampingan.
+- M5: tombol "Rekam jalur / Hentikan jalur" di bar Main; toast ditutup saat keluar dari Main.
+- M6: actor terhapus: hanya 6 terakhir disimpan untuk undo, sisanya dilepas dari GPU (geometri/bahan yang dipakai actor lain tidak disentuh). Undo ke actor yang sudah dilepas diabaikan. Teruji 9x duplikat+hapus tanpa error; penggunaan memori GPU tidak diukur.
+- M8: titik mata kokpit per kendaraan (Mata maju %, Mata tinggi %) di panel Kendaraan, tersimpan di scene, ikut undo/duplikat. Belum dicoba visual dengan kamera Kokpit pada model nyata; kamera masih bisa menembus kabin (near 20).

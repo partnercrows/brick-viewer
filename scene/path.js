@@ -8,11 +8,11 @@ import * as THREE from 'three';
 import { rollWheels } from './vehicle.js';
 import { obbOf, overlap, isSolid } from './collision.js';
 
-export const PATH_DEFAULTS = { speed: 12, mode: 'loop', delay: 0, radius: 120 };
+export const PATH_DEFAULTS = { speed: 12, mode: 'loop', delay: 0, radius: 120, patience: 6 };
 
 const ARC_STEPS = 10;           // titik per sudut yang dibulatkan
 const TURNAROUND = 0.9;         // detik, putar balik di ujung mode bolak-balik
-const BLOCK_PATIENCE = 2.5;     // detik menunggu sebelum menembus penghalang
+const BLOCK_PATIENCE = 6;       // detik menunggu sebelum menembus penghalang (bawaan; bisa diatur per jalur, 0 = langsung tembus)
 const BLOCK_DEPTH = 4;          // tumpang tindih (LDU) yang dianggap menghalangi
 
 const dist = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
@@ -194,7 +194,7 @@ export function stepRunner(actor, r, dt, solids) {
   // Penghalang: berhenti menunggu; kalau terlalu lama, menembus supaya lalu lintas tidak macet.
   const me = obbOf(actor);
   const blocked = solids.some((o) => o !== actor && isSolid(o) && (overlap(me, obbOf(o)) || { depth: 0 }).depth > BLOCK_DEPTH);
-  if (blocked && r.blockedT < BLOCK_PATIENCE) {
+  if (blocked && r.blockedT < (path.patience ?? BLOCK_PATIENCE)) {
     pos.x = before.x; pos.z = before.z; actor.root.rotation.y = before.yaw; r.s = before.s;
     r.speed = 0;
     r.blockedT += dt;

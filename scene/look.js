@@ -136,6 +136,19 @@ export class Look {
     // tempat kedalaman melonjak dari tanah jauh ke langit.
     gtao.updateGtaoMaterial({ radius: 26, distanceExponent: 1, thickness: 10, scale: 2, samples: 8, distanceFallOff: 0.2 });
     gtao.updatePdMaterial({ lumaPhi: 10, depthPhi: 60, normalPhi: 6, radius: 8, rings: 2, samples: 12 });
+    // AO membaca kedalaman/normal seluruh scene; kaca ikut membuat gelap sehingga tampak berkabut. Selama lintasan itu
+    // saja, mesh bening disembunyikan (gambar akhirnya tetap menampilkan kaca).
+    const aoRender = gtao.render.bind(gtao);
+    const isGlass = (o) => {
+      if (!o.isMesh || !o.visible) return false;
+      const m = Array.isArray(o.material) ? o.material[0] : o.material;
+      return m && m.transparent && m.opacity < 1 && (m.isMeshStandardMaterial || m.isMeshPhongMaterial || m.isMeshLambertMaterial);
+    };
+    gtao.render = (...args) => {
+      const hidden = [];
+      this.scene.traverse((o) => { if (isGlass(o)) { o.visible = false; hidden.push(o); } });
+      try { aoRender(...args); } finally { hidden.forEach((o) => { o.visible = true; }); }
+    };
     this.composer.addPass(gtao);
     this.composer.addPass(new OutputPass());
     this.gtao = gtao;

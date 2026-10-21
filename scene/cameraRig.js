@@ -168,8 +168,9 @@ export class CameraRig {
       topUp = fwd.clone().applyAxisAngle(UP, this.look.yaw);
     } else if (mode === 'bumper' || mode === 'cockpit') {
       const cockpit = mode === 'cockpit';
-      pos.set(center.x, height * (cockpit ? 0.68 : 0.28), center.z)
-        .addScaledVector(fwd, cockpit ? ctx.halfLen * 0.25 : ctx.halfLen + 10);
+      const eye = ctx.eye || { f: 0.25, h: 0.68 };
+      pos.set(center.x, height * (cockpit ? eye.h : 0.28), center.z)
+        .addScaledVector(fwd, cockpit ? ctx.halfLen * eye.f : ctx.halfLen + 10);
       // Pandangan sedikit condong ke arah belokan dan bisa digeser dengan mouse.
       const dir = fwd.clone().applyAxisAngle(UP, this.look.yaw + ctx.steer * 0.35);
       dir.y = Math.tan(this.look.pitch * 0.8);

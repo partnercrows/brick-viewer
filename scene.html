@@ -176,6 +176,9 @@
   .keycap { min-width:28px; height:24px; padding:0 7px; display:inline-flex; align-items:center; justify-content:center; border:1px solid #5a6272; border-bottom-width:3px; border-radius:6px; background:var(--panel2); color:#fff; font:600 12px 'Rubik', sans-serif; }
   #recBtn { display:none; height:34px; padding:0 14px; border-radius:10px; font:600 14px 'Rubik', sans-serif; }
   body.playing #recBtn { display:inline-flex; align-items:center; gap:8px; }
+  #pathRecBtn { display:none; height:34px; padding:0 14px; border-radius:10px; font:500 14px 'Rubik', sans-serif; }
+  body.playing #pathRecBtn { display:inline-flex; align-items:center; gap:8px; }
+  #pathRecBtn.on { background:var(--rec); border-color:var(--rec); color:#fff; }
   body.playing #toolstrip, body.playing #left, body.playing #right { display:none; } body.playing main { grid-template-columns:1fr; }
 
   /* layar sambutan */
@@ -334,6 +337,7 @@
         </div>
       </div>
       <div id="hintbar" role="note" aria-label="Petunjuk tombol"><div id="hintItems"></div>
+        <button id="pathRecBtn" type="button" title="Rekam jalur dengan menyetir (J)"><span style="width:10px;height:10px;border-radius:50%;background:#ff6b5f;display:inline-block"></span><span>Rekam jalur</span></button>
         <button id="recBtn" class="rec" type="button" title="Rekam video (R)"><span style="width:12px;height:12px;border-radius:50%;background:#fff;display:inline-block"></span>Rekam</button>
       </div>
     </div>

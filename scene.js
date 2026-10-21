@@ -124,6 +124,8 @@ function setEdgesVisible(root, visible) {
 const meshPart = new WeakMap();     // mesh -> nomor keping di actornya
 const FORWARD_CHOICES = ['auto', '+x', '-x', '+z', '-z'];
 
+// Titik mata kamera kokpit: f = maju dari tengah (x setengah panjang), h = tinggi (x tinggi kendaraan).
+const DEFAULT_EYE = { f: 0.25, h: 0.68 };
 function makeActor({ id, name, kind, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, audio: audioCfg }) {
   const root = new THREE.Group();
   root.add(model);
@@ -131,7 +133,7 @@ function makeActor({ id, name, kind, sourceKey, model, transform, color, vehicle
   const actor = {
     id: id || nextId(), name, kind: kind || 'static', sourceKey, root, model, color: null, size,
     parts: listParts(model), partBase: [], edits: {}, pivot: null,
-    vehicle: { forward: 'auto', cfg: null, wheels: [] }, helpers: [], collide: collide || 'auto',
+    vehicle: { forward: 'auto', cfg: null, wheels: [], eye: { ...DEFAULT_EYE } }, helpers: [], collide: collide || 'auto',
     path: path ? JSON.parse(JSON.stringify(path)) : null,
     audio: { ...DEFAULT_AUDIO(), ...(audioCfg || {}), pitch: audioCfg && audioCfg.pitch ? [...audioCfg.pitch] : null },
   };
@@ -141,6 +143,7 @@ function makeActor({ id, name, kind, sourceKey, model, transform, color, vehicle
   if (vehicle) {
     actor.vehicle.forward = vehicle.forward || 'auto';
     actor.vehicle.cfg = vehicle.cfg ? vehicle.cfg.map((c) => ({ ...c })) : null;
+    if (vehicle.eye) actor.vehicle.eye = { ...DEFAULT_EYE, ...vehicle.eye };
   }
   root.userData.actorId = actor.id;
   root.position.set(transform.x, transform.y || 0, transform.z);
@@ -179,7 +182,9 @@ function repaint(actor) {
     if (!origMaterial.has(n)) origMaterial.set(n, n.material);
     const part = meshPart.get(n);
     const e = part === undefined ? null : actor.edits[part];
-    const hex = (e && e.color) || actor.color;
+    // Warna seluruh objek tidak menimpa kaca/bahan bening; warna per keping (Edit brick) tetap menang.
+    const glass = (Array.isArray(n.material) ? n.material[0] : n.material).transparent;
+    const hex = (e && e.color) || (glass ? null : actor.color);
     if (!hex) {
       n.material = origMaterial.get(n);
       ownMaterial.delete(n);
@@ -366,7 +371,7 @@ function duplicateSelected() {
     color: a.color, edits: a.edits, pivot: a.pivot, partBase: a.partBase, collide: a.collide,
     audio: a.audio,
     path: a.path ? { ...a.path, points: a.path.points.map((p) => [p[0] + spot.x - a.root.position.x, p[1] + spot.z - a.root.position.z]) } : null,
-    vehicle: { forward: a.vehicle.forward, cfg: a.vehicle.cfg },
+    vehicle: { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye },
   });
   select(copy.id);
   refreshList();
@@ -381,6 +386,25 @@ function detach(id) {
   scene.remove(a.root);
   actors.delete(id);
   graveyard.set(id, a);
+  evictGraveyard(6);
+}
+// Actor terhapus disimpan untuk undo, tetapi hanya `keep` yang terakhir; sisanya dilepas dari GPU. Geometri/bahan yang
+// masih dipakai actor lain (hasil duplikat berbagi geometri) tidak disentuh. Undo ke actor yang sudah dilepas diabaikan.
+function evictGraveyard(keep) {
+  while (graveyard.size > keep) {
+    const [id, a] = graveyard.entries().next().value;
+    graveyard.delete(id);
+    const used = new Set();
+    [...actors.values(), ...graveyard.values()].forEach((o) => o.root.traverse((n) => {
+      if (n.geometry) used.add(n.geometry);
+      [].concat(n.material || []).forEach((m) => used.add(m));
+    }));
+    a.root.traverse((n) => {
+      if (n.geometry && !used.has(n.geometry)) n.geometry.dispose();
+      [].concat(n.material || []).forEach((m) => { if (!used.has(m)) m.dispose(); });
+    });
+    lod.delete(id);
+  }
 }
 function reattach(id) {
   const a = graveyard.get(id);
@@ -416,6 +440,7 @@ function snapshot() {
       audio: { ...a.audio, pitch: a.audio.pitch ? [...a.audio.pitch] : null },
       forward: a.vehicle.forward,
       cfg: a.vehicle.cfg ? a.vehicle.cfg.map((c) => ({ ...c })) : null,
+      eye: { ...a.vehicle.eye },
     })),
   };
 }
@@ -445,6 +470,7 @@ function restore(snap) {
     a.edits = JSON.parse(JSON.stringify(s.edits));
     a.vehicle.forward = s.forward;
     a.vehicle.cfg = s.cfg ? s.cfg.map((c) => ({ ...c })) : null;
+    a.vehicle.eye = { ...DEFAULT_EYE, ...(s.eye || {}) };
     if (s.pivot) setPivot(a, s.pivot, false); else if (a.pivot) setPivot(a, { x: 0, z: 0 }, false);
     a.pivotSet = !!s.pivot;
     applyEdits(a);
@@ -724,6 +750,8 @@ function renderProps() {
       <option value="auto">Otomatis</option><option value="+x">+X</option><option value="-x">-X</option>
       <option value="+z">+Z</option><option value="-z">-Z</option></select></div>
     <p class="hint" id="vInfo"></p>
+    <div class="row"><label>Mata maju</label><input id="vEyeF" type="number" step="5" min="-100" max="100" title="Kamera kokpit: % dari setengah panjang kendaraan, maju dari tengah" /></div>
+    <div class="row"><label>Mata tinggi</label><input id="vEyeH" type="number" step="5" min="10" max="100" title="Kamera kokpit: % dari tinggi kendaraan" /></div>
     <div class="row"><label>Pivot X</label><input id="vPivX" type="number" step="1" /></div>
     <div class="row"><label>Pivot Z</label><input id="vPivZ" type="number" step="1" /></div>
     <div class="btns"><button id="vPivDefault">Pivot ke poros belakang</button>
@@ -736,6 +764,7 @@ function renderProps() {
     <div class="row"><label>Kecepatan</label><input id="pathSpeed" type="number" step="1" min="1" title="stud per detik" /></div>
     <div class="row"><label>Mode</label><select id="pathModeSel"><option value="loop">Berputar (loop)</option><option value="pingpong">Bolak-balik</option><option value="once">Sekali jalan</option></select></div>
     <div class="row"><label>Tunda (dtk)</label><input id="pathDelay" type="number" step="0.5" min="0" /></div>
+    <div class="row"><label>Sabar (dtk)</label><input id="pathPatience" type="number" step="1" min="0" title="Lama menunggu bila terhalang kendaraan lain sebelum menembus. 0 = langsung tembus." /></div>
     <div class="row"><label>Radius belok</label><input id="pathRadius" type="number" step="20" min="0" title="LDU; makin besar makin landai" /></div>
     <p class="hint" id="pathInfo"></p>
     </details>
@@ -815,6 +844,16 @@ function bindVehiclePanel(a) {
   const v = a.vehicle;
   $('vSummary').textContent = vehicleSummary(a);
   $('wizStart').addEventListener('click', () => startWizard(a));
+  $('vEyeF').value = Math.round(v.eye.f * 100);
+  $('vEyeH').value = Math.round(v.eye.h * 100);
+  const eyeBind = (id, key, lo, hi) => $(id).addEventListener('change', () => {
+    pushUndo();
+    v.eye[key] = Math.min(hi, Math.max(lo, (Number($(id).value) || 0) / 100));
+    $(id).value = Math.round(v.eye[key] * 100);
+    setInfo('Titik mata kokpit diubah. Coba di Main dengan kamera Kokpit (tombol C).');
+  });
+  eyeBind('vEyeF', 'f', -1, 1);
+  eyeBind('vEyeH', 'h', 0.1, 1);
   $('vForward').value = v.forward;
   const info = () => {
     const f = v.forwardVec;
@@ -979,7 +1018,7 @@ function sceneToJSON() {
       path: a.path || undefined,
       audio: a.kind === 'vehicle' ? a.audio : undefined,
       edits: Object.keys(a.edits).length ? a.edits : undefined,
-      vehicle: a.kind === 'vehicle' ? { forward: a.vehicle.forward, cfg: a.vehicle.cfg } : undefined,
+      vehicle: a.kind === 'vehicle' ? { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye } : undefined,
     };
   });
   const src = {};
@@ -1012,7 +1051,7 @@ async function loadSceneJSON(data) {
   const failed = [];
   try {
     [...actors.keys()].forEach(detach);
-    graveyard.clear();
+    evictGraveyard(0);
     undoStack.length = 0; redoStack.length = 0;
     sources.clear();
     sourceCounter = 1; idCounter = 1;
@@ -1208,6 +1247,7 @@ async function enterPlay() {
 
 function exitPlay(keep = false) {
   if (!playing) return;
+  $('toast').style.display = 'none';
   if (paused) setPaused(false);
   if (pathRec) stopPathRec();
   playing = false;
@@ -1270,6 +1310,7 @@ function updatePlayCamera(dt, d) {
     speedFrac: Math.min(Math.abs(d.speed) / Math.max(d.length * s * 0.7 * speedMul, 1), 1.6),
     steer: d.steer,
     keys,
+    eye: a.vehicle.eye,
     fixed: cameras,
     clip: (from, to) => clipSegment(from, to, solids, a),
   });
@@ -1393,7 +1434,16 @@ const REC_STEP = 80;
 let pathRec = null;               // { actor, start:{x,z,yaw}, pts:[[x,z]] }
 const pendingPath = new Map();    // id actor -> { start, pts }
 
+function syncPathRecBtn() {
+  const b = $('pathRecBtn');
+  b.classList.toggle('on', !!pathRec);
+  b.lastChild.textContent = pathRec ? 'Hentikan jalur' : 'Rekam jalur';
+}
 function togglePathRec() {
+  togglePathRecCore();
+  syncPathRecBtn();
+}
+function togglePathRecCore() {
   if (pathRec) { stopPathRec(); return; }
   if (!player || player.kind !== 'vehicle') return;
   if (hasPath(player)) manual.add(player.id);       // jalur lama tidak boleh menyetir kendaraan selama merekam
@@ -1414,6 +1464,7 @@ function samplePathRec(dt) {
 
 function stopPathRec() {
   const r = pathRec;
+  setTimeout(syncPathRecBtn, 0);
   pathRec = null;
   if (!r) return;
   const p = r.actor.root.position;
@@ -1865,7 +1916,7 @@ function setPaused(on) {
 // Mengulang dari awal: semua actor ke tata letak saat Main dimulai, pengemudi dan jalur dimulai lagi.
 function restartPlay() {
   setPaused(false);
-  pathRec = null; pendingPath.clear();
+  pathRec = null; pendingPath.clear(); syncPathRecBtn();
   restore(playSnap);
   select(null);                       // restore memilih ulang actor; di Main tidak boleh ada gizmo
   drivers.clear(); runners.clear(); manual.clear(); everRan.clear(); passState.clear(); playStarts.clear();
@@ -2167,6 +2218,7 @@ function bindPathPanel(a) {
   $('pathModeSel').value = pp.mode;
   $('pathDelay').value = pp.delay;
   $('pathRadius').value = pp.radius;
+  $('pathPatience').value = pp.patience ?? PATH_DEFAULTS.patience;
   $('pathInfo').textContent = a.path && a.path.points.length
     ? `${a.path.points.length} titik. Titik hijau = awal (posisi kendaraan). Kendaraan lain bergerak sendiri saat Main.`
     : 'Belum ada jalur. Klik "Gambar jalur", lalu klik tanah untuk menambah titik.';
@@ -2183,6 +2235,7 @@ function bindPathPanel(a) {
   bind('pathSpeed', 'speed', () => Math.max(1, Number($('pathSpeed').value) || 1));
   bind('pathModeSel', 'mode', () => $('pathModeSel').value);
   bind('pathDelay', 'delay', () => Math.max(0, Number($('pathDelay').value) || 0));
+  bind('pathPatience', 'patience', () => Math.max(0, Number($('pathPatience').value) || 0));
   bind('pathRadius', 'radius', () => Math.max(0, Number($('pathRadius').value) || 0));
 }
 
@@ -2219,6 +2272,53 @@ function refreshSounds() {
   $('soundTotal').textContent = soundLib.size
     ? `Total ${formatBytes(total)}${total > 20 * 1048576 ? ' - besar: file scene ikut membengkak' : ''}`
     : '';
+  persistSounds();
+}
+
+// Pustaka suara dicerminkan ke IndexedDB supaya tidak hilang saat halaman dimuat ulang. Muat scene mengganti isi pustaka
+// (suara milik scene), dan cerminannya ikut diperbarui. Gagal menyimpan (mode privat, kuota) hanya melewatkan.
+const SOUND_DB = 'kotaBrickSounds';
+let soundsRestored = false;
+let persistTimer = 0;
+function soundDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SOUND_DB, 1);
+    req.onupgradeneeded = () => req.result.createObjectStore('sounds');
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+function persistSounds() {
+  if (!soundsRestored) return;
+  clearTimeout(persistTimer);
+  persistTimer = setTimeout(async () => {
+    try {
+      const db = await soundDb();
+      const tx = db.transaction('sounds', 'readwrite');
+      const st = tx.objectStore('sounds');
+      st.clear();
+      soundLib.forEach((snd, id) => st.put(snd, id));
+      tx.oncomplete = () => db.close();
+    } catch (err) { console.warn('Pustaka suara tidak tersimpan di browser', err); }
+  }, 400);
+}
+async function restoreSounds() {
+  try {
+    const db = await soundDb();
+    const st = db.transaction('sounds').objectStore('sounds');
+    const keys = await new Promise((res, rej) => { const r = st.getAllKeys(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    const vals = await new Promise((res, rej) => { const r = st.getAll(); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); });
+    db.close();
+    if (!soundLib.size) {          // scene yang sudah termuat lebih dulu tidak ditimpa
+      keys.forEach((id, i) => {
+        soundLib.set(id, vals[i]);
+        soundCounter = Math.max(soundCounter, (Number(String(id).replace(/\D/g, '')) || 0) + 1);
+      });
+      audio.setLibrary(soundLib);
+    }
+  } catch (err) { console.warn('Pustaka suara dari browser tidak terbaca', err); }
+  soundsRestored = true;
+  refreshSounds();
 }
 
 function readAsBase64(file) {
@@ -2505,6 +2605,7 @@ function toggleRecording() {
   if (recorder.active || recCounting) stopRecording(); else startRecording();
 }
 $('recBtn').addEventListener('click', toggleRecording);
+$('pathRecBtn').addEventListener('click', () => { togglePathRec(); $('pathRecBtn').blur(); });
 
 // ---------------------------------------------------------------- kualitas grafis (R5)
 // Satu pilihan menggantikan tiga saklar terpisah: bayangan, AO, dan batas kerapatan piksel.
@@ -2889,6 +2990,7 @@ $('builtin').addEventListener('change', async (e) => {
 });
 
 // ---------------------------------------------------------------- loop
+restoreSounds();
 loadWheelIds();
 bindLookUI();
 applySens();
