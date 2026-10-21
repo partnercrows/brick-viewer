@@ -12,7 +12,7 @@ const SHELL = `eil-shell-${VERSION}`;
 const ASSETS = `eil-assets-${VERSION}`;
 const SHELL_FILES = [
   './', './index.html', './editor.html', './app.js', './editor.js', './io.js', './mpd.js', './decals.js', './photo.js',
-  './connectors.js', './tracer.js', './ai-color-intent.js', './ai-fewshot.js', './ai-geometry.js',
+  './connectors.js', './tracer.js', './ai-color-intent.js', './ai-fewshot.js', './ai-geometry.js', './scene.html', './scene.js', './scene/ldraw.js', './scene/vehicle.js', './scene/drive.js', './scene/collision.js', './scene/cameraRig.js', './scene/path.js', './scene/vehicleAudio.js', './scene/recorder.js', './scene/look.js',
   './ui-bricks.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png',
 ];
 

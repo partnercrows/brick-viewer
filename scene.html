@@ -1,0 +1,395 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kota Brick - Scene</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700&display=swap">
+<style>
+  :root {
+    --bg:#14161a; --panel:#1d2026; --panel2:#262a32; --line:#343a45; --fg:#eceff4; --dim:#a8b0bd; --dim2:#c7ceda;
+    --accent:#ffc83d; --accent-fg:#1a1400; --go:#3dd68c; --go-fg:#06210f; --pick:#4c9aff; --rec:#c92a20; --danger:#ff6b5f;
+    --r-panel:16px; --r-btn:12px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:13px 'Rubik', system-ui, sans-serif; overflow:hidden; }
+  #app { display:grid; grid-template-rows:auto auto 1fr auto; height:100%; }
+
+  /* bar atas tipis: merek, tab mode, aksi */
+  #topbar { display:grid; grid-template-columns:1fr auto 1fr; align-items:center; height:56px; padding:0 16px; background:rgba(20,22,26,.96); border-bottom:1px solid #2b3038; }
+  .brand { display:flex; align-items:center; gap:10px; font:700 18px 'Rubik', sans-serif; }
+  .brick { position:relative; width:30px; height:30px; background:var(--accent); border-radius:6px; }
+  .brick::before, .brick::after { content:''; position:absolute; top:-4px; width:8px; height:6px; background:var(--accent); border-radius:2px; }
+  .brick::before { left:5px; } .brick::after { left:17px; }
+  #modeTabs { display:flex; gap:4px; padding:4px; background:var(--panel); border:1px solid var(--line); border-radius:var(--r-btn); }
+  .tab { display:flex; align-items:center; gap:8px; height:38px; padding:0 22px; border:0; border-radius:9px; background:transparent; color:var(--dim2); font:500 15px 'Rubik', sans-serif; cursor:pointer; }
+  .tab:hover { color:#fff; }
+  .tab.on { background:var(--accent); color:var(--accent-fg); font-weight:600; }
+  .topright { display:flex; justify-content:flex-end; gap:6px; }
+  .icon { width:40px; height:40px; padding:0; display:flex; align-items:center; justify-content:center; border-radius:10px; }
+  .icon svg { width:20px; height:20px; }
+
+  /* jalur alat (hanya Bangun) */
+  #toolstrip { display:flex; gap:8px; align-items:center; flex-wrap:wrap; padding:6px 16px; background:var(--bg); border-bottom:1px solid #2b3038; }
+  #toolstrip .sep { width:1px; align-self:stretch; background:var(--line); margin:0 4px; }
+  #toolstrip label { color:var(--dim2); }
+
+  button, select, input[type=text], input[type=number] { background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline:2px solid var(--pick); outline-offset:1px; }
+  button.on { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); font-weight:600; }
+  button.danger:hover { border-color:var(--danger); color:var(--danger); }
+  button.primary { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); font-weight:600; border-radius:var(--r-btn); }
+  main { display:grid; grid-template-columns:260px 1fr 300px; min-height:0; }
+  aside { background:var(--panel); overflow:auto; padding:12px; }
+  #left { border-right:1px solid var(--line); } #right { border-left:1px solid var(--line); }
+  aside h3 { margin:10px 0 6px; font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); }
+  #settings { display:none; } body.settings #settings { display:block; }
+  #actorList { list-style:none; margin:0; padding:0; }
+  #actorList li { padding:7px 10px; border-radius:8px; cursor:pointer; display:flex; justify-content:space-between; gap:6px; }
+  #actorList li:hover { background:var(--panel2); } #actorList li.sel { background:var(--accent); color:var(--accent-fg); font-weight:500; }
+  #soundList { list-style:none; margin:0; padding:0; } #soundList li { display:grid; grid-template-columns:1fr auto auto; gap:4px; margin:5px 0; align-items:center; font-size:12px; } #soundList span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #camList { list-style:none; margin:0; padding:0; } #camList li { display:grid; grid-template-columns:1fr auto; gap:4px; margin:6px 0; align-items:center; }
+  #camList .camName { grid-column:1 / -1; width:100%; } .camFollow { font-size:12px; color:var(--dim); }
+  #viewport { position:relative; min-width:0; min-height:0; }
+  #viewport canvas { display:block; width:100%; height:100%; }
+  #frame { position:absolute; inset:0; pointer-events:none; display:none; }
+  #frame div { position:absolute; border:2px dashed var(--accent); box-shadow:0 0 0 9999px rgba(0,0,0,.45); }
+  #drop { position:absolute; inset:0; display:none; place-items:center; background:rgba(255,200,61,.18); border:3px dashed var(--accent); font-size:18px; pointer-events:none; }
+  /* layar tunggu: memblokir seluruh halaman selama memuat */
+  #busy { position:fixed; inset:0; z-index:1000; display:none; flex-direction:column; align-items:center; justify-content:center; gap:14px; background:rgba(11,13,16,.82); backdrop-filter:blur(3px); cursor:wait; text-align:center; padding:24px; }
+  #busy .spin { width:56px; height:56px; border-radius:50%; border:6px solid rgba(255,255,255,.14); border-top-color:var(--accent); animation:busyspin .9s linear infinite; }
+  #busy b { font:600 26px 'Rubik', sans-serif; color:var(--fg); letter-spacing:.02em; }
+  #busy span.msg { font-size:14px; color:var(--dim2); max-width:520px; }
+  @keyframes busyspin { to { transform:rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { #busy .spin { animation-duration:3s; } }
+  .row { display:grid; grid-template-columns:76px 1fr; gap:6px; align-items:center; margin:6px 0; }
+  .row input[type=number], .row input[type=text], .row select { width:100%; min-width:0; }
+  .row input[type=color] { width:100%; height:30px; padding:0; background:none; border:1px solid var(--line); border-radius:8px; }
+  .btns { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0; }
+  button.rec { background:var(--rec); border-color:var(--rec); color:#fff; }
+  .chk { display:block; margin:5px 0; font-size:12px; color:var(--dim); }
+  #countdown { position:absolute; inset:0; display:none; place-items:center; font-size:140px; font-weight:700; color:#fff; text-shadow:0 0 30px rgba(0,0,0,.6); pointer-events:none; }
+  details.sec { border-top:1px solid var(--line); margin-top:8px; padding-top:4px; }
+  details.sec > summary { cursor:pointer; margin:8px 0; font-size:11px; letter-spacing:.08em; text-transform:uppercase; color:var(--dim); }
+  #fps { margin-left:auto; }
+  #help { position:fixed; inset:0; display:none; place-items:center; background:rgba(0,0,0,.6); z-index:50; }
+  #help .card { background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:20px 26px; max-width:660px; max-height:86vh; overflow:auto; line-height:1.55; }
+  #help h2 { margin:0 0 8px; } #help h3 { margin:14px 0 4px; font-size:12px; text-transform:uppercase; color:var(--dim); } #help ol { padding-left:20px; margin:6px 0; }
+  #toast { position:absolute; left:50%; top:18px; transform:translateX(-50%); display:none; gap:10px; align-items:center; background:var(--panel); border:1px solid var(--accent); border-radius:12px; padding:12px 16px; max-width:80%; box-shadow:0 6px 24px rgba(0,0,0,.45); z-index:5; }
+  #toast button { white-space:nowrap; } #toast button.ghost { background:none; }
+  body.recording #frame div { box-shadow:0 0 0 9999px rgba(8,9,12,.97); border-color:var(--rec); }
+
+  /* HUD Main: kartu kendaraan di kiri atas */
+  #hud { position:absolute; left:16px; top:16px; display:none; align-items:center; gap:12px; background:rgba(20,22,26,.82); border:1px solid rgba(255,255,255,.12); border-radius:14px; padding:10px 16px; pointer-events:none; max-width:70%; }
+  #hudInfo { font:500 14px 'Rubik', sans-serif; }
+
+  /* R2: HUD Main */
+  #hud { gap:12px; }
+  #hudSwatch { width:40px; height:40px; border-radius:10px; flex:none; }
+  #hudName { font:600 17px 'Rubik', sans-serif; }
+  #hudChips { display:flex; gap:6px; flex-wrap:wrap; margin-top:4px; }
+  .chip { height:22px; padding:0 9px; display:inline-flex; align-items:center; gap:6px; border-radius:11px; background:rgba(255,255,255,.1); color:var(--dim2); font:500 12px 'Rubik', sans-serif; }
+  .chip.go { background:rgba(61,214,140,.2); color:#7debb5; } .chip.warn { background:rgba(255,200,61,.2); color:#ffe08a; } .chip.bad { background:rgba(255,107,95,.2); color:#ff8a80; }
+  #campicker, #vehcards, #speedo { display:none; position:absolute; z-index:3; }
+  body.playing #campicker { display:flex; } body.playing #vehcards { display:flex; } body.playing #speedo { display:block; }
+  body.hudhidden #hud, body.hudhidden #campicker, body.hudhidden #vehcards, body.hudhidden #speedo { visibility:hidden; }
+  #campicker { right:16px; top:16px; flex-direction:column; align-items:flex-end; gap:8px; }
+  #camButtons { display:flex; gap:6px; padding:6px; background:rgba(20,22,26,.82); border:1px solid rgba(255,255,255,.12); border-radius:14px; }
+  .camBtn { width:44px; height:44px; padding:0; display:flex; align-items:center; justify-content:center; border:0; border-radius:10px; background:transparent; color:#e1e6ee; position:relative; }
+  .camBtn:hover { background:var(--panel2); } .camBtn.on { background:var(--accent); color:var(--accent-fg); }
+  .camBtn svg { width:22px; height:22px; } .camBtn .n { position:absolute; right:4px; bottom:2px; font:700 11px 'Rubik', sans-serif; }
+  #camLabel { padding:4px 12px; border-radius:10px; background:rgba(20,22,26,.82); font-size:13px; color:var(--fg); }
+  #vehcards { left:16px; bottom:14px; gap:10px; align-items:flex-end; }
+  .vcard { width:150px; padding:10px 12px; text-align:left; background:rgba(20,22,26,.82); border:2px solid rgba(255,255,255,.12); border-radius:14px; color:var(--fg); }
+  .vcard:hover { border-color:rgba(255,255,255,.4); } .vcard.on { background:rgba(20,22,26,.82); color:var(--fg); border-color:var(--accent); }
+  .vcard .top { display:flex; align-items:center; justify-content:space-between; }
+  .vcard .no { min-width:24px; height:24px; display:inline-flex; align-items:center; justify-content:center; border-radius:6px; background:var(--panel2); font:600 13px 'Rubik', sans-serif; }
+  .vcard .sw { width:14px; height:14px; border-radius:4px; }
+  .vcard .nm { margin-top:8px; font:500 14px 'Rubik', sans-serif; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .vcard .st { font-size:12px; color:var(--dim2); }
+  #speedo { right:16px; bottom:14px; width:236px; height:200px; padding:6px; background:rgba(20,22,26,.8); border:1px solid rgba(255,255,255,.12); border-radius:22px; pointer-events:none; }
+  #speedo svg { display:block; margin:0 auto; }
+  #speedoVal { position:absolute; left:0; right:0; top:66px; text-align:center; font:700 54px 'Chakra Petch', 'Rubik', sans-serif; line-height:1; color:#fff; }
+  #speedoUnit { position:absolute; left:0; right:0; top:124px; text-align:center; font-size:13px; letter-spacing:.08em; color:var(--dim2); }
+  #speedoBadges { position:absolute; left:0; right:0; bottom:10px; display:flex; justify-content:center; gap:8px; }
+  #pause { position:absolute; inset:0; display:none; place-items:center; background:rgba(12,14,18,.62); backdrop-filter:blur(6px); z-index:8; }
+  #pause .card { width:460px; max-width:calc(100% - 32px); padding:28px; background:var(--panel); border:1px solid var(--line); border-radius:22px; box-shadow:0 24px 80px rgba(0,0,0,.5); display:flex; flex-direction:column; gap:10px; }
+  #pause .head { display:flex; align-items:center; gap:12px; margin-bottom:6px; } #pause .head b { font:700 26px 'Rubik', sans-serif; } #pause .head span { margin-left:auto; font-size:13px; color:var(--dim); }
+  #pause .big { display:flex; align-items:center; gap:12px; height:56px; padding:0 20px; border:0; border-radius:14px; background:var(--accent); color:var(--accent-fg); font:600 18px 'Rubik', sans-serif; }
+  #pause .opt { display:flex; align-items:center; gap:12px; height:50px; padding:0 18px; border-radius:14px; background:var(--panel2); font:500 16px 'Rubik', sans-serif; text-align:left; }
+  #pause .opt small { margin-left:auto; font-size:12px; color:var(--dim); font-weight:400; }
+  #pause .quick { display:flex; gap:8px; margin-top:4px; } #pause .quick button { flex:1; height:42px; border-radius:12px; font-size:14px; }
+  #pause .quick button.on { background:rgba(61,214,140,.2); color:#7debb5; border-color:rgba(61,214,140,.5); }
+  #pause .foot { margin-top:4px; display:flex; justify-content:space-between; font-size:13px; color:var(--dim); }
+
+  /* R3: wizard Atur kendaraan */
+  #wizard { position:absolute; inset:0; display:none; pointer-events:none; z-index:7; }
+  #wizBanner, #wizBottom { position:absolute; left:50%; transform:translateX(-50%); width:min(780px, calc(100% - 32px)); background:rgba(29,32,38,.96); border:1px solid var(--line); border-radius:18px; pointer-events:auto; }
+  #wizBanner { top:16px; padding:14px 18px; display:flex; flex-direction:column; gap:10px; }
+  .wizRow { display:flex; align-items:center; justify-content:space-between; } .wizRow b { font:600 19px 'Rubik', sans-serif; }
+  .icon-x { width:34px; height:34px; padding:0; border-radius:10px; font-size:18px; }
+  #wizSteps { display:flex; gap:8px; }
+  .wstep { flex:1; display:flex; align-items:center; gap:10px; padding:8px 12px; border-radius:12px; background:var(--panel2); color:var(--dim2); font:500 14px 'Rubik', sans-serif; }
+  .wstep .wn { width:24px; height:24px; border-radius:50%; background:#4a5160; color:#fff; display:inline-flex; align-items:center; justify-content:center; font:700 13px 'Rubik', sans-serif; }
+  .wstep.on { background:rgba(255,200,61,.16); color:#ffe08a; } .wstep.on .wn { background:var(--accent); color:var(--accent-fg); }
+  .wstep.done .wn { background:var(--go); color:var(--go-fg); }
+  #wizBottom { bottom:16px; padding:14px 18px; display:flex; align-items:center; gap:14px; }
+  #wizBottom > div:first-child { flex:1; } #wizText { font-size:14px; line-height:1.5; color:var(--dim2); }
+  .wizBtns { display:flex; gap:8px; } .wizBtns button { height:44px; padding:0 18px; border-radius:12px; font:500 14px 'Rubik', sans-serif; white-space:nowrap; }
+  #wizLabels > div { position:absolute; transform:translate(-50%, -140%); padding:4px 10px; border-radius:9px; font:600 13px 'Rubik', sans-serif; pointer-events:none; white-space:nowrap; }
+  .wlabel.front { background:#ff9f43; color:#2b1600; } .wlabel.rear { background:#4c9aff; color:#04152b; }
+  #wizTip { position:absolute; display:none; padding:6px 12px; border-radius:10px; background:var(--accent); color:var(--accent-fg); font:600 14px 'Rubik', sans-serif; pointer-events:none; white-space:nowrap; box-shadow:0 6px 18px rgba(0,0,0,.35); }
+  body.wizard #hintbar { display:none; }
+  .wizCard { margin:8px 0; padding:12px; border-radius:12px; background:var(--panel2); display:flex; flex-direction:column; gap:8px; }
+
+  .slide { display:grid; grid-template-columns:78px 1fr 36px; align-items:center; gap:8px; margin:6px 0; font-size:13px; color:var(--dim2); }
+  .slide input[type=range] { width:100%; accent-color:var(--accent); height:24px; }
+  .slide output { text-align:right; color:var(--fg); font-variant-numeric:tabular-nums; }
+  .psl { margin:12px 0 4px; grid-template-columns:130px 1fr 36px; }
+
+  /* R5: pilihan kualitas grafis */
+  .seg { display:flex; gap:4px; padding:4px; background:var(--panel2); border-radius:12px; }
+  .seg button { flex:1; height:36px; border:0; border-radius:9px; background:transparent; color:var(--dim2); font:500 13px 'Rubik', sans-serif; }
+  .seg button:hover { color:var(--fg); }
+  .seg button.on { background:var(--accent); color:var(--accent-fg); }
+
+  /* R4: toolbar mengambang di dekat objek terpilih */
+  #floatbar { position:absolute; display:none; align-items:center; gap:4px; padding:6px; z-index:5; transform:translate(-50%, -100%); background:rgba(29,32,38,.96); border:1px solid var(--line); border-radius:14px; box-shadow:0 8px 24px rgba(0,0,0,.35); }
+  #floatbar::after { content:''; position:absolute; left:50%; bottom:-6px; width:11px; height:11px; margin-left:-5px; background:rgba(29,32,38,.96); border-right:1px solid var(--line); border-bottom:1px solid var(--line); transform:rotate(45deg); }
+  .fb { display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; width:58px; height:54px; padding:0; border:0; border-radius:10px; background:transparent; color:var(--fg); font:500 11px 'Rubik', sans-serif; }
+  .fb svg { width:22px; height:22px; } .fb:hover { background:var(--panel2); }
+  .fb.on { background:var(--accent); color:var(--accent-fg); }
+  .fb.danger:hover { background:rgba(255,107,95,.18); color:var(--danger); }
+  .fbsep { width:1px; height:34px; background:var(--line); margin:0 2px; }
+  #fbColorInput { position:absolute; opacity:0; width:1px; height:1px; pointer-events:none; }
+
+  /* bar petunjuk tombol (bawah dunia 3D) */
+  #hintbar { position:absolute; left:50%; bottom:14px; transform:translateX(-50%); display:flex; align-items:center; gap:14px; max-width:calc(100% - 24px); padding:0 16px; height:46px; background:rgba(20,22,26,.86); border:1px solid rgba(255,255,255,.1); border-radius:14px; z-index:4; }
+  #hintItems { display:flex; align-items:center; gap:16px; flex-wrap:nowrap; overflow:hidden; white-space:nowrap; }
+  .hintItem { display:flex; align-items:center; gap:8px; font-size:13px; color:var(--dim2); }
+  .keycap { min-width:28px; height:24px; padding:0 7px; display:inline-flex; align-items:center; justify-content:center; border:1px solid #5a6272; border-bottom-width:3px; border-radius:6px; background:var(--panel2); color:#fff; font:600 12px 'Rubik', sans-serif; }
+  #recBtn { display:none; height:34px; padding:0 14px; border-radius:10px; font:600 14px 'Rubik', sans-serif; }
+  body.playing #recBtn { display:inline-flex; align-items:center; gap:8px; }
+  body.playing #toolstrip, body.playing #left, body.playing #right { display:none; } body.playing main { grid-template-columns:1fr; }
+
+  /* layar sambutan */
+  #welcome { position:fixed; inset:0; display:none; place-items:center; background:rgba(12,14,18,.82); z-index:60; backdrop-filter:blur(8px); }
+  #welcome .card { width:min(1080px, calc(100% - 32px)); max-height:calc(100% - 32px); overflow:auto; padding:40px 48px; background:var(--panel); border:1px solid var(--line); border-radius:24px; box-shadow:0 24px 80px rgba(0,0,0,.5); display:flex; flex-direction:column; gap:28px; }
+  #welcome h1 { margin:0; font:700 36px 'Rubik', sans-serif; letter-spacing:-.5px; }
+  #welcome .sub { margin-top:6px; font-size:17px; color:var(--dim2); }
+  #welcome .steps { display:flex; gap:18px; flex-wrap:wrap; }
+  #welcome .step { flex:1 1 260px; padding:20px; border-radius:16px; background:var(--panel2); display:flex; flex-direction:column; gap:10px; }
+  #welcome .step > b { font:600 19px 'Rubik', sans-serif; } #welcome .step p { margin:0; font-size:14px; line-height:1.55; color:var(--dim2); }
+  #welcome .num { width:36px; height:36px; border-radius:50%; display:inline-flex; align-items:center; justify-content:center; font:700 17px 'Rubik', sans-serif; color:#14161a; }
+  #welcome .actions { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
+  #welcome .actions button { height:54px; padding:0 26px; font:500 16px 'Rubik', sans-serif; border-radius:var(--r-btn); }
+  #welcome .actions .primary { font-size:17px; font-weight:600; }
+  footer { padding:6px 16px; background:var(--panel); border-top:1px solid var(--line); color:var(--dim); display:flex; gap:14px; flex-wrap:wrap; }
+  .hint { color:var(--dim); font-size:12px; line-height:1.5; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand"><span class="brick" aria-hidden="true"></span>Kota Brick</div>
+    <nav id="modeTabs" aria-label="Mode">
+      <button id="tabBangun" class="tab on" type="button" aria-pressed="true" title="Menyusun kota"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 21h18M5 21V9l7-5 7 5v12M10 21v-6h4v6"/></svg>Bangun</button>
+      <button id="tabMain" class="tab" type="button" aria-pressed="false" title="Setir kendaraan dan rekam"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 4l14 8-14 8z"/></svg>Main</button>
+    </nav>
+    <div class="topright">
+      <button id="saveBtn" class="icon" type="button" aria-label="Simpan scene" title="Simpan scene"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h11l3 3v15H5zM8 3v6h8V3M8 21v-7h8v7"/></svg></button>
+      <button id="loadBtn" class="icon" type="button" aria-label="Muat scene" title="Muat scene"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h6l2 2h10v10H3zM12 17v-5M9.5 14.5L12 12l2.5 2.5"/></svg></button>
+      <button id="helpBtn" class="icon" type="button" aria-label="Bantuan" title="Bantuan dan pintasan"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/></svg></button>
+      <button id="settingsBtn" class="icon" type="button" aria-label="Pengaturan" title="Pengaturan: tampilan, rekam, suara, kamera"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M10 16v4"/></svg></button>
+    </div>
+    <input id="sceneInput" type="file" accept=".json,.scene.json" hidden />
+    <input id="fileInput" type="file" accept=".mpd,.ldr,.io,.dat" multiple hidden />
+  </header>
+  <div id="toolstrip">
+    <button id="addBtn" class="primary" type="button">+ Model</button>
+    <select id="builtin" title="Model bawaan"><option value="">Model bawaan...</option></select>
+    <span class="sep"></span>
+    <label>Snap <select id="snap"><option value="0">Bebas</option><option value="20" selected>1 stud (20)</option><option value="40">2 stud (40)</option><option value="80">4 stud (80)</option></select></label>
+    <span class="sep"></span>
+    <button id="fitBtn" type="button" title="Tampilkan semua actor (Home)">Lihat semua</button>
+    <span class="sep"></span>
+    <label>Bingkai <select id="aspect"><option value="free">Bebas</option><option value="16:9">16:9 (video panjang)</option><option value="9:16">9:16 (short)</option></select></label>
+  </div>
+  <main>
+    <aside id="left">
+      <h3>Actor</h3>
+      <ul id="actorList"></ul>
+      <div id="settings">
+      <h3>Sensitivitas kamera</h3>
+      <div class="slide"><label for="sensMove">Gerak WASD</label><input id="sensMove" type="range" min="0.2" max="2" step="0.05" /><output id="sensMoveV"></output></div>
+      <div class="slide"><label for="sensMouse">Mouse</label><input id="sensMouse" type="range" min="0.2" max="2" step="0.05" /><output id="sensMouseV"></output></div>
+      <div class="slide"><label for="sensZoom">Zoom roda</label><input id="sensZoom" type="range" min="0.2" max="2" step="0.05" /><output id="sensZoomV"></output></div>
+      <p class="hint">Berlaku di Bangun dan Main. Geser ke kiri bila kamera terasa terlalu cepat.</p>
+      <h3>Kualitas grafis</h3>
+      <div id="qualSeg" class="seg" role="group" aria-label="Kualitas grafis">
+        <button type="button" data-q="low">Rendah</button><button type="button" data-q="mid">Sedang</button><button type="button" data-q="high">Tinggi</button>
+      </div>
+      <p class="hint" id="qualHint"></p>
+      <h3>Tampilan</h3>
+      <div class="row"><label>Tema</label><select id="lookTheme"></select></div>
+      <div class="row"><label>Gaya</label><select id="lookMode"><option value="sky">Langit + tanah</option><option value="cove">Studio (menyatu)</option></select></div>
+      <div class="row"><label id="lookALabel">Atas</label><input id="lookA" type="color" /></div>
+      <div class="row"><label id="lookBLabel">Cakrawala</label><input id="lookB" type="color" /></div>
+      <div class="row" id="lookGroundRow"><label>Tanah</label><input id="lookGround" type="color" /></div>
+      <label class="chk" title="Garis hitam di tepi tiap keping"><input id="edges" type="checkbox" /> Garis tepi keping</label>
+      <label class="chk"><input id="lookGrid" type="checkbox" /> Grid</label>
+      <label class="chk"><input id="lookShadows" type="checkbox" checked /> Bayangan</label>
+      <label class="chk"><input id="lookAO" type="checkbox" /> Kualitas tinggi (AO, lebih berat)</label>
+      <label class="chk" title="Meredam kedip pada permukaan sebidang yang bertumpuk; butuh muat ulang; mematikan AO"><input id="lookLog" type="checkbox" /> Presisi kedalaman tinggi (anti kedip; muat ulang)</label>
+      <h3>Rekam video</h3>
+      <div class="row"><label>Resolusi</label><select id="recRes"><option value="720">720p</option><option value="1080" selected>1080p</option></select></div>
+      <div class="row"><label>Format</label><select id="recFormat"><option value="auto" selected>Otomatis (MP4 bila bisa)</option><option value="mp4">MP4</option><option value="webm">WebM</option></select></div>
+      <div class="row"><label>FPS</label><select id="recFps"><option value="30" selected>30</option><option value="60">60</option></select></div>
+      <div class="row"><label>Bitrate</label><select id="recMbps"><option value="8">8 Mbps</option><option value="12" selected>12 Mbps</option><option value="20">20 Mbps</option></select></div>
+      <label class="chk"><input id="recCountdown" type="checkbox" checked /> Hitung mundur 3 detik</label>
+      <label class="chk"><input id="recHideGrid" type="checkbox" checked /> Sembunyikan grid</label>
+      <label class="chk"><input id="recHideHud" type="checkbox" checked /> Sembunyikan HUD di layar</label>
+      <p class="hint">Rasio memakai pilihan <b>Rasio</b> di atas (16:9 long, 9:16 short): yang direkam hanya isi bingkai. Di mode Main tekan R untuk mulai dan berhenti.</p>
+      <h3>Pustaka suara</h3>
+      <div class="btns"><button id="soundAdd">+ Unggah suara</button></div>
+      <input id="soundInput" type="file" accept="audio/*" multiple hidden />
+      <ul id="soundList"></ul>
+      <p class="hint" id="soundTotal"></p>
+      <p class="hint" id="soundHint">Unggah mp3/wav/ogg (mesin, klakson, rem), lalu pilih untuk tiap kendaraan di panel Suara. Tanpa unggahan, kendaraan memakai suara sintetis.</p>
+      <h3>Kamera</h3>
+      <div class="btns"><button id="camSave" title="Simpan sudut pandang sekarang">+ Simpan sudut pandang</button></div>
+      <ul id="camList"></ul>
+      <p class="hint" id="camHint">Atur sudut pandang, lalu simpan sebagai kamera tetap. Saat Main, tombol C berganti kamera.</p>
+      </div>
+      <p class="hint" id="emptyHint">Belum ada actor. Tambahkan model lewat tombol <b>+ Model</b>, pilih dari daftar bawaan, atau seret berkas .mpd/.ldr/.io ke layar. Pengaturan tampilan, rekam, suara, dan kamera ada di tombol garis tiga di kanan atas.</p>
+    </aside>
+    <div id="viewport">
+      <div id="frame"><div></div></div>
+      <div id="drop">Lepas berkas model di sini</div>
+      <div id="countdown"></div>
+      <div id="toast"></div>
+      <div id="hud"><span id="hudSwatch"></span><div><div id="hudName"></div><div id="hudChips"></div></div></div>
+      <div id="floatbar" role="toolbar" aria-label="Alat objek terpilih">
+        <button id="mMove" class="fb on" type="button" title="Pindah (1 atau G)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/></svg><span>Pindah</span></button>
+        <button id="mRotate" class="fb" type="button" title="Putar (2 atau R)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7M21 4v5h-5"/></svg><span>Putar</span></button>
+        <button id="mScale" class="fb" type="button" title="Skala (3)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 14v6h6M20 10V4h-6M4 20l7-7M20 4l-7 7"/></svg><span>Skala</span></button>
+        <span class="fbsep"></span>
+        <button id="dupBtn" class="fb" type="button" title="Duplikat (Ctrl+D)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 9h11v11H9zM5 15H4V4h11v1"/></svg><span>Duplikat</span></button>
+        <button id="fbColor" class="fb" type="button" title="Warna seluruh objek"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 1.5-2-.6-1.1 0-2.5 1.5-2.5H17a4 4 0 0 0 4-4C21 6.5 17 3 12 3z"/></svg><span>Warna</span></button>
+        <input id="fbColorInput" type="color" value="#d83d35" aria-label="Pilih warna" tabindex="-1" />
+        <button id="fbVehicle" class="fb" type="button" title="Atur arah depan dan roda"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17l3-9h10l3 9M7 8l1-3h8l1 3M8 17v2M16 17v2"/></svg><span>Atur</span></button>
+        <span class="fbsep"></span>
+        <button id="delBtn" class="fb danger" type="button" title="Hapus (Delete)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg><span>Hapus</span></button>
+      </div>
+      <div id="wizard" role="dialog" aria-label="Atur kendaraan">
+        <div id="wizBanner">
+          <div class="wizRow"><b id="wizTitle"></b><button id="wizClose" class="icon-x" type="button" aria-label="Tutup wizard">&times;</button></div>
+          <div id="wizSteps"><div class="wstep"><span class="wn">1</span>Arah depan</div><div class="wstep"><span class="wn">2</span>Roda</div><div class="wstep"><span class="wn">3</span>Tes jalan</div></div>
+        </div>
+        <div id="wizLabels"></div>
+        <div id="wizTip"></div>
+        <div id="wizBottom">
+          <div><div id="wizText"></div><div id="wizSummary" class="hint" style="margin-top:6px"></div></div>
+          <div class="wizBtns">
+            <button id="wizBack" type="button">&lsaquo; Kembali</button>
+            <button id="wizFlip" type="button">Balik arah</button>
+            <button id="wizRedetect" type="button">Deteksi ulang roda</button>
+            <button id="wizRetest" type="button">Ulangi tes</button>
+            <button id="wizNext" class="primary" type="button">Lanjut</button>
+          </div>
+        </div>
+      </div>
+      <div id="campicker"><div id="camButtons"></div><div id="camLabel"></div></div>
+      <div id="vehcards"></div>
+      <div id="speedo" aria-label="Kecepatan">
+        <svg width="220" height="190" viewBox="0 0 220 190" aria-hidden="true">
+          <path id="speedoBg" fill="none" stroke="rgba(255,255,255,.16)" stroke-width="14" stroke-linecap="round" pathLength="100"/>
+          <path id="speedoArc" fill="none" stroke="#ffc83d" stroke-width="14" stroke-linecap="round" pathLength="100" stroke-dasharray="100" stroke-dashoffset="100"/>
+        </svg>
+        <div id="speedoVal">0</div><div id="speedoUnit">KM/JAM</div><div id="speedoBadges"></div>
+      </div>
+      <div id="pause" role="dialog" aria-modal="true" aria-labelledby="pauseTitle">
+        <div class="card">
+          <div class="head"><svg width="28" height="28" viewBox="0 0 24 24" fill="#ffc83d" aria-hidden="true"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg><b id="pauseTitle">Jeda</b><span>Esc untuk lanjut</span></div>
+          <button id="pResume" class="big" type="button"><svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg>Lanjutkan</button>
+          <button id="pBangun" class="opt" type="button">Kembali ke Bangun <small>posisi dikembalikan</small></button>
+          <button id="pSave" class="opt" type="button">Kembali dan simpan posisi <small>Ctrl+Z membatalkan</small></button>
+          <button id="pRestart" class="opt" type="button">Ulang dari awal <small>semua ke posisi awal</small></button>
+          <div class="slide psl"><label for="pSens">Sensitivitas kamera</label><input id="pSens" type="range" min="0.2" max="2" step="0.05" /><output id="pSensV"></output></div>
+          <div class="quick">
+            <button id="pSound" type="button">Suara: nyala</button>
+            <button id="pShadow" type="button">Bayangan</button>
+            <button id="pAO" type="button">AO</button>
+            <button id="pQual" type="button">Kualitas: Sedang</button>
+          </div>
+          <div class="foot"><span id="pauseTime">Waktu main 00:00</span><span id="pauseCount"></span></div>
+        </div>
+      </div>
+      <div id="hintbar" role="note" aria-label="Petunjuk tombol"><div id="hintItems"></div>
+        <button id="recBtn" class="rec" type="button" title="Rekam video (R)"><span style="width:12px;height:12px;border-radius:50%;background:#fff;display:inline-block"></span>Rekam</button>
+      </div>
+    </div>
+    <aside id="right">
+      <h3>Properti</h3>
+      <div id="props"><p class="hint">Pilih sebuah actor.</p></div>
+      <h3>Pintasan</h3>
+      <p class="hint">WASD geser kamera, Q/E putar kamera (Shift lebih cepat), roda mouse zoom ke kursor. 1/G pindah, 2/R putar, 3 skala, Ctrl+D duplikat, Delete hapus, Esc batal pilih, F fokus ke actor, Home lihat semua. Seret = putar kamera, klik kanan + seret = geser.</p>
+    </aside>
+  </main>
+  <footer><span id="info">Siap.</span><span id="fps"></span><span id="count"></span></footer>
+</div>
+
+<div id="help">
+  <div class="card">
+    <h2>Cara membuat video kota</h2>
+    <ol>
+      <li><b>Susun kota:</b> + Model (atau seret berkas .mpd/.ldr/.io), pindahkan dengan gizmo, atur Snap dan Rasio (16:9 untuk video panjang, 9:16 untuk short).</li>
+      <li><b>Siapkan kendaraan:</b> ubah Jenis menjadi Kendaraan, cek arah Depan dan roda (Tes roda). Koreksi roda lewat Edit brick.</li>
+      <li><b>Gambar jalur</b> untuk kendaraan yang bergerak sendiri (klik tanah menambah titik).</li>
+      <li><b>Suara:</b> unggah mp3/wav di Pustaka suara, lalu pilih untuk tiap kendaraan.</li>
+      <li><b>Kamera:</b> atur sudut pandang, klik + Simpan sudut pandang untuk kamera tetap.</li>
+      <li>Klik <b>Main</b>, lalu <b>R</b> atau tombol Rekam. Musik dan narasi ditambahkan di luar aplikasi.</li>
+    </ol>
+    <h3>Pintasan Bangun</h3>
+    <p>WASD geser kamera &middot; Q/E putar kamera &middot; Shift lebih cepat &middot; roda mouse zoom ke kursor &middot; 1 atau G pindah &middot; 2 atau R putar &middot; 3 skala &middot; Ctrl+D duplikat &middot; Delete hapus &middot; Ctrl+Z / Ctrl+Y undo &middot; F fokus actor &middot; Home lihat semua &middot; Esc batal.</p>
+    <h3>Pintasan Main</h3>
+    <p>W A S D jalan &middot; Space rem &middot; Shift ngebut &middot; H klakson &middot; M bisu &middot; C ganti kamera (Shift+C mundur) &middot; Tab atau 1-9 ganti kendaraan &middot; P lanjut jalur &middot; V tampil jalur &middot; B kotak tabrakan &middot; +/- kecepatan &middot; R rekam &middot; Esc membuka menu jeda (lanjut, kembali ke Bangun, simpan posisi, ulang dari awal) &middot; Enter kembali ke Bangun dengan posisi sekarang.</p>
+    <p class="hint">Seret mouse di Main untuk melihat sekeliling; roda mouse untuk zoom (mode terbang: kecepatan).</p>
+    <button id="helpWelcome" type="button">Tampilkan sambutan lagi</button> <button id="helpClose" type="button">Tutup</button>
+  </div>
+</div>
+<div id="welcome" role="dialog" aria-modal="true" aria-labelledby="welcomeTitle">
+  <div class="card">
+    <div style="display:flex;align-items:center;gap:18px;">
+      <span class="brick" style="width:52px;height:52px;border-radius:12px;flex:none" aria-hidden="true"></span>
+      <div>
+        <h1 id="welcomeTitle">Selamat datang di Kota Brick</h1>
+        <div class="sub">Susun kota dari model LEGO, setir kendaraannya, lalu rekam jadi video.</div>
+      </div>
+    </div>
+    <div class="steps">
+      <div class="step"><span class="num" style="background:#ffc83d">1</span><b>Susun kota</b><p>Tambah model dari daftar atau seret berkas ke layar. Geser, putar, dan warnai objek di mode <b>Bangun</b>.</p></div>
+      <div class="step"><span class="num" style="background:#4c9aff">2</span><b>Setir atau buat jalur</b><p>Jadikan mobil sebagai kendaraan, lalu klik <b>Main</b> untuk menyetir sendiri. Gambar jalur supaya kendaraan lain berjalan otomatis.</p></div>
+      <div class="step"><span class="num" style="background:#ff6b5f">3</span><b>Rekam videomu</b><p>Pilih bingkai 16:9 untuk video panjang atau 9:16 untuk short, lalu tekan <b>Rekam</b>. Suara kendaraan ikut terekam.</p></div>
+    </div>
+    <div class="actions">
+      <button id="welcomeSample" class="primary" type="button">&#9654; Mulai dengan kota contoh</button>
+      <button id="welcomeEmpty" type="button">Scene kosong</button>
+      <button id="welcomeOpen" type="button">Buka file scene...</button>
+      <span style="flex:1"></span>
+      <label class="chk" style="margin:0;font-size:14px"><input id="welcomeAgain" type="checkbox" checked /> Tampilkan saat memulai</label>
+    </div>
+  </div>
+</div>
+<div id="busy" role="alertdialog" aria-modal="true" aria-live="polite" aria-label="Memuat"><div class="spin" aria-hidden="true"></div><b>Please wait...</b><span class="msg" id="busyMsg"></span></div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+} }
+</script>
+<script type="module" src="scene.js"></script>
+</body>
+</html>

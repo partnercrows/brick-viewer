@@ -1,0 +1,2857 @@
+// Halaman scene: merakit kota dari banyak model. Fase 1 dari docs/GAME_MODE_DESIGN.md:
+// tambah model sebagai actor, pilih/pindah/putar/skala, ganti warna, duplikat, hapus,
+// undo/redo, simpan/muat JSON. Belum ada mode Play, kamera game, suara, atau rekam.
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { TransformControls } from 'three/addons/controls/TransformControls.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { readModelText } from './io.js';
+import { parseLDraw } from './scene/ldraw.js';
+import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode } from './scene/vehicle.js';
+import { createDriver, stepDriver, worldForward } from './scene/drive.js';
+import { isSolid, obbOf, clipSegment } from './scene/collision.js';
+import { CameraRig } from './scene/cameraRig.js';
+import { Look, THEMES, defaultLook } from './scene/look.js';
+import { mergeActor } from './scene/merge.js';
+import { Recorder, outputSize } from './scene/recorder.js';
+import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
+import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig } from './scene/path.js';
+
+const $ = (id) => document.getElementById(id);
+const viewportEl = $('viewport');
+const infoEl = $('info');
+
+// ---------------------------------------------------------------- renderer & dunia
+const GROUND_SIZE = 4000;           // LDU; 1 stud = 20 LDU
+const GRID_STEP = 20;
+const scene = new THREE.Scene();
+
+const camera = new THREE.PerspectiveCamera(45, 1, 20, 22000);
+camera.position.set(420, 320, 520);
+
+// Presisi kedalaman tinggi (depth buffer logaritmik) meredam kedip pada permukaan sebidang yang
+// bertumpuk di dalam model (mis. papan hotel Cafe Corner). Hanya bisa dipilih saat renderer dibuat,
+// jadi pilihannya disimpan di localStorage dan berlaku setelah halaman dimuat ulang. Tidak
+// kompatibel dengan AO (GTAO membaca kedalaman linear), jadi AO dimatikan saat ini menyala.
+const logDepth = (() => { try { return localStorage.getItem('sceneLogDepth') === '1'; } catch { return false; } })();
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance', preserveDrawingBuffer: true, logarithmicDepthBuffer: logDepth });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;   // peta bayangan hanya dihitung ulang saat ada yang berubah (lihat loop); di Bangun scene tidak digabung dan sangat berat
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.9;
+viewportEl.insertBefore(renderer.domElement, viewportEl.firstChild);
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+pmrem.dispose();
+
+const sun = new THREE.DirectionalLight(0xffffff, 1.1);
+sun.position.set(900, 1400, 700);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+const sc = sun.shadow.camera;
+sc.left = -1600; sc.right = 1600; sc.top = 1600; sc.bottom = -1600; sc.near = 100; sc.far = 4000;
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.5;
+scene.add(sun);
+const hemi = new THREE.HemisphereLight(0xdfe9f3, 0x6b6f76, 0.35);
+scene.add(hemi);
+const grid = new THREE.GridHelper(GROUND_SIZE, GROUND_SIZE / GRID_STEP / 4, 0x555b66, 0x70767f);
+grid.position.y = 0.2;
+grid.material.transparent = true;
+grid.material.opacity = 0.5;
+scene.add(grid);
+const looks = new Look({ scene, renderer, camera, sun, hemi, grid });
+let look = looks.apply(defaultLook());
+
+const orbit = new OrbitControls(camera, renderer.domElement);
+orbit.target.set(0, 40, 0);
+orbit.enableDamping = true;
+orbit.dampingFactor = 0.12;
+orbit.maxPolarAngle = Math.PI * 0.495;
+orbit.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+orbit.zoomToCursor = true;      // roda mouse memperbesar ke arah kursor, seperti game pembangun kota
+
+const gizmo = new TransformControls(camera, renderer.domElement);
+gizmo.setSpace('world');
+scene.add(gizmo.getHelper());
+gizmo.addEventListener('dragging-changed', (e) => {
+  orbit.enabled = !e.value;
+  if (e.value) pushUndo();
+});
+
+function resize() {
+  const w = viewportEl.clientWidth;
+  const h = viewportEl.clientHeight;
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+  updateFrame();
+}
+new ResizeObserver(resize).observe(viewportEl);
+
+// ---------------------------------------------------------------- actor
+/** @type {Map<string, Actor>} */
+const actors = new Map();
+const sources = new Map();          // kunci sumber -> teks MPD (dipakai bersama oleh duplikat)
+const soundLib = new Map();         // pustaka suara: id -> { name, mime, data (base64) }
+let soundCounter = 1;
+const audio = new VehicleAudio();
+let previewing = false;
+let selectedId = null;
+let idCounter = 1;
+let sourceCounter = 1;
+
+/**
+ * @typedef {{id:string, name:string, kind:'static'|'vehicle', sourceKey:string,
+ *   root:THREE.Group, model:THREE.Group, color:string|null, size:THREE.Vector3,
+ *   parts:THREE.Object3D[], partBase:THREE.Vector3[], edits:Object<number,Edit>,
+ *   pivot:{x:number,z:number}|null, vehicle:Vehicle, helpers:THREE.Object3D[]}} Actor
+ * Edit = { color?:string, hidden?:boolean, dx?:number, dy?:number, dz?:number }, kuncinya
+ * nomor keping (urutan penelusuran tetap, sama setelah di-clone atau dimuat ulang).
+ */
+
+const nextId = () => `a${idCounter++}`;
+
+// Garis tepi hitam hasil LDrawLoader (LineSegments). Dimatikan secara bawaan supaya tampilannya
+// bersih seperti viewer; dinyalakan lewat kotak centang "Garis tepi".
+let edgesOn = false;
+function setEdgesVisible(root, visible) {
+  root.traverse((n) => { if (n.isLineSegments) n.visible = visible; });
+}
+const meshPart = new WeakMap();     // mesh -> nomor keping di actornya
+const FORWARD_CHOICES = ['auto', '+x', '-x', '+z', '-z'];
+
+function makeActor({ id, name, kind, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, audio: audioCfg }) {
+  const root = new THREE.Group();
+  root.add(model);
+  const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
+  const actor = {
+    id: id || nextId(), name, kind: kind || 'static', sourceKey, root, model, color: null, size,
+    parts: listParts(model), partBase: [], edits: {}, pivot: null,
+    vehicle: { forward: 'auto', cfg: null, wheels: [] }, helpers: [], collide: collide || 'auto',
+    path: path ? JSON.parse(JSON.stringify(path)) : null,
+    audio: { ...DEFAULT_AUDIO(), ...(audioCfg || {}), pitch: audioCfg && audioCfg.pitch ? [...audioCfg.pitch] : null },
+  };
+  actor.partBase = partBase ? partBase.map((v) => v.clone()) : actor.parts.map((p) => p.position.clone());
+  actor.parts.forEach((p, i) => p.traverse((n) => { if (n.isMesh) meshPart.set(n, i); }));
+  if (edits) actor.edits = JSON.parse(JSON.stringify(edits));
+  if (vehicle) {
+    actor.vehicle.forward = vehicle.forward || 'auto';
+    actor.vehicle.cfg = vehicle.cfg ? vehicle.cfg.map((c) => ({ ...c })) : null;
+  }
+  root.userData.actorId = actor.id;
+  root.position.set(transform.x, transform.y || 0, transform.z);
+  root.rotation.y = THREE.MathUtils.degToRad(transform.yaw || 0);
+  root.scale.setScalar(transform.scale || 1);
+  scene.add(root);
+  actors.set(actor.id, actor);
+  actor.color = color || null;
+  setEdgesVisible(actor.model, edgesOn);
+  actor.pivotSet = !!pivot;
+  if (pivot) setPivot(actor, pivot, false);
+  applyEdits(actor);
+  repaint(actor);
+  if (actor.kind === 'vehicle') refreshVehicle(actor);
+  return actor;
+}
+
+function uniqueName(label) {
+  const base = label.replace(/ \d+$/, '');
+  const names = new Set([...actors.values()].map((a) => a.name));
+  if (!names.has(base)) return base;
+  let n = 2;
+  while (names.has(`${base} ${n}`)) n += 1;
+  return `${base} ${n}`;
+}
+
+// Warna. Material dikloning per mesh pada pemakaian pertama karena model hasil duplikat berbagi
+// geometri DAN material dengan aslinya; menimpa warna di material bersama akan mewarnai semua
+// salinannya. Garis tepi (LineSegments) sengaja tidak disentuh. Warna sebuah keping (hasil
+// Edit brick) menang atas warna actor.
+const origMaterial = new WeakMap(); // mesh -> material asli (userData tidak dipakai: ikut di-JSON-kan saat clone)
+const ownMaterial = new WeakSet();  // mesh yang materialnya sudah dikloning milik sendiri
+function repaint(actor) {
+  actor.model.traverse((n) => {
+    if (!n.isMesh) return;
+    if (!origMaterial.has(n)) origMaterial.set(n, n.material);
+    const part = meshPart.get(n);
+    const e = part === undefined ? null : actor.edits[part];
+    const hex = (e && e.color) || actor.color;
+    if (!hex) {
+      n.material = origMaterial.get(n);
+      ownMaterial.delete(n);
+      return;
+    }
+    if (!ownMaterial.has(n)) {
+      const clone = (m) => { const c = m.clone(); c.userData = { ...m.userData }; return c; };
+      n.material = Array.isArray(n.material) ? n.material.map(clone) : clone(n.material);
+      ownMaterial.add(n);
+    }
+    (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => m.color && m.color.set(hex));
+  });
+}
+function applyColor(actor, hex) {
+  actor.color = hex || null;
+  repaint(actor);
+}
+
+// Geseran dan sembunyi per keping. Posisi selalu dihitung dari posisi dasar, jadi
+// menerapkannya berulang kali memberi hasil yang sama.
+const _off = new THREE.Vector3();
+const _inv = new THREE.Matrix4();
+function applyEdits(actor) {
+  actor.root.updateMatrixWorld(true);
+  const modelInv = actor.model.matrixWorld.clone().invert();
+  actor.parts.forEach((p, i) => {
+    const e = actor.edits[i];
+    p.position.copy(actor.partBase[i]);
+    p.visible = !(e && e.hidden);
+    if (!e || !(e.dx || e.dy || e.dz)) return;
+    // Pergeseran dinyatakan di ruang model; ubah ke ruang induk keping (LDraw memutar-mutar).
+    _off.set(e.dx || 0, e.dy || 0, e.dz || 0);
+    const len = _off.length();
+    _inv.copy(modelInv).multiply(p.parent.matrixWorld).invert();
+    _off.transformDirection(_inv).multiplyScalar(len);
+    p.position.add(_off);
+  });
+}
+
+// Pivot: titik tumpu rotasi actor, dinyatakan di koordinat model (pusat alas = 0,0).
+// Menggesernya memindahkan model di dalam root, dan root diimbangi supaya tampilan tidak loncat.
+function setPivot(actor, pivot, keepVisual) {
+  const old = actor.pivot || { x: 0, z: 0 };
+  actor.pivot = { x: pivot.x, z: pivot.z };
+  actor.model.position.set(-pivot.x, 0, -pivot.z);
+  if (keepVisual) {
+    const d = new THREE.Vector3(pivot.x - old.x, 0, pivot.z - old.z)
+      .applyAxisAngle(new THREE.Vector3(0, 1, 0), actor.root.rotation.y)
+      .multiplyScalar(actor.root.scale.x);
+    actor.root.position.add(d);
+  }
+}
+
+// Roda, arah depan, dan pivot bawaan. Dipanggil lagi setiap kali keping berubah.
+function refreshVehicle(actor) {
+  clearHelpers(actor);
+  if (actor.kind !== 'vehicle') return;
+  prepareVehicle(actor, actor.parts);
+  if (!actor.pivotSet) {
+    setPivot(actor, actor.vehicle.defaultPivot, true);
+    actor.pivotSet = true;
+  }
+  buildHelpers(actor);
+}
+
+function clearHelpers(actor) {
+  actor.helpers.forEach((h) => { scene.remove(h); h.geometry?.dispose?.(); h.dispose?.(); });
+  actor.helpers = [];
+  if (actor.arrow) { actor.root.remove(actor.arrow); actor.arrow = null; }
+}
+function buildHelpers(actor) {
+  actor.vehicle.wheels.forEach((w) => {
+    const h = new THREE.BoxHelper(w.part, w.steers ? 0xff8a00 : 0x00c8ff);
+    h.userData.isHelper = true;
+    scene.add(h);
+    actor.helpers.push(h);
+  });
+  const len = Math.max(actor.size.x, actor.size.z) * 0.5;
+  const dir = actor.vehicle.forwardVec.clone();
+  actor.arrow = new THREE.ArrowHelper(dir, new THREE.Vector3(), len, 0xffd400, len * 0.25, len * 0.15);
+  actor.arrow.position.set(-actor.pivot.x, actor.size.y + 40, -actor.pivot.z).addScaledVector(dir, -len / 2);
+  actor.root.add(actor.arrow);
+  syncHelperVisibility();
+}
+function syncHelperVisibility() {
+  actors.forEach((a) => {
+    const show = !recording && a.id === selectedId && a.kind === 'vehicle';
+    a.helpers.forEach((h) => { h.visible = show; });
+    if (a.arrow) a.arrow.visible = show;
+  });
+}
+
+function worldBox(actor) {
+  actor.root.updateMatrixWorld(true);
+  return new THREE.Box3().setFromObject(actor.root);
+}
+
+// Titik kosong terdekat di tanah dari pusat pandangan, supaya model baru tidak menimpa yang lama.
+function freeSpotNear(size) {
+  const snap = Number($('snap').value) || GRID_STEP;
+  const snapTo = (v) => Math.round(v / snap) * snap;
+  const boxes = [...actors.values()].map(worldBox);
+  const half = new THREE.Vector3(size.x / 2 + 20, 0, size.z / 2 + 20);
+  let x = snapTo(orbit.target.x);
+  const z = snapTo(orbit.target.z);
+  for (let i = 0; i < 200; i += 1) {
+    const hit = boxes.find((b) => x + half.x > b.min.x && x - half.x < b.max.x && z + half.z > b.min.z && z - half.z < b.max.z);
+    if (!hit) break;
+    x = snapTo(hit.max.x + half.x);
+  }
+  return { x, z };
+}
+
+// ---------------------------------------------------------------- tambah / hapus / duplikat
+function setBusy(text) {
+  const el = $('busy');
+  $('busyMsg').textContent = text || '';
+  el.style.display = text ? 'flex' : 'none';
+  if (text && document.activeElement && document.activeElement !== document.body) document.activeElement.blur();
+}
+// Selama memuat, semua tombol keyboard diblokir (klik sudah diblokir oleh lapisan layar penuh).
+window.addEventListener('keydown', (e) => {
+  if ($('busy').style.display !== 'none' && $('busy').style.display !== '') { e.preventDefault(); e.stopImmediatePropagation(); }
+}, true);
+window.addEventListener('wheel', (e) => {
+  if ($('busy').style.display === 'flex') e.preventDefault();
+}, { capture: true, passive: false });
+
+async function addModelFromText(text, label) {
+  setBusy(`Memuat ${label}...`);
+  try {
+    const model = await parseLDraw(text);
+    pushUndo();
+    // Berkas yang sama ditambahkan dua kali berbagi satu sumber, supaya file scene tidak membengkak.
+    let key = [...sources.keys()].find((k) => sources.get(k) === text);
+    if (!key) { key = `s${sourceCounter++}`; sources.set(key, text); }
+    const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
+    const spot = freeSpotNear(size);
+    const actor = makeActor({ name: uniqueName(label), sourceKey: key, model, transform: { x: spot.x, z: spot.z } });
+    select(actor.id);
+    refreshList();
+    if (actors.size === 1) focusSelected();
+    setInfo(`${actor.name} ditambahkan (${Math.round(size.x)} x ${Math.round(size.z)} LDU).`);
+  } catch (err) {
+    console.error(err);
+    setInfo(`Gagal memuat ${label}: ${err.message || err}`);
+  } finally {
+    setBusy('');
+  }
+}
+
+async function addFiles(files) {
+  for (const file of files) {
+    try {
+      const text = await readModelText(file);
+      await addModelFromText(text, file.name.replace(/\.[^.]+$/, ''));
+    } catch (err) {
+      console.error(err);
+      setInfo(`Gagal membaca ${file.name}: ${err.message || err}`);
+    }
+  }
+}
+
+function duplicateSelected() {
+  const a = actors.get(selectedId);
+  if (!a) return;
+  pushUndo();
+  stopTest();
+  const spot = freeSpotNear(a.size);
+  // Posisi kendaraan (pivot) bergeser dari pusat; salinan diletakkan di tempat kosong
+  // dengan pivot yang sama, jadi titik yang diberi koordinat adalah pivotnya.
+  const copy = makeActor({
+    name: uniqueName(a.name), kind: a.kind, sourceKey: a.sourceKey, model: a.model.clone(true),
+    transform: { x: spot.x, z: spot.z, yaw: THREE.MathUtils.radToDeg(a.root.rotation.y), scale: a.root.scale.x },
+    color: a.color, edits: a.edits, pivot: a.pivot, partBase: a.partBase, collide: a.collide,
+    audio: a.audio,
+    path: a.path ? { ...a.path, points: a.path.points.map((p) => [p[0] + spot.x - a.root.position.x, p[1] + spot.z - a.root.position.z]) } : null,
+    vehicle: { forward: a.vehicle.forward, cfg: a.vehicle.cfg },
+  });
+  select(copy.id);
+  refreshList();
+}
+
+// Actor yang dihapus disimpan di sini supaya undo bisa mengembalikannya tanpa memuat ulang.
+const graveyard = new Map();
+function detach(id) {
+  const a = actors.get(id);
+  if (!a) return;
+  if (selectedId === id) select(null);
+  scene.remove(a.root);
+  actors.delete(id);
+  graveyard.set(id, a);
+}
+function reattach(id) {
+  const a = graveyard.get(id);
+  if (!a) return;
+  scene.add(a.root);
+  actors.set(id, a);
+  graveyard.delete(id);
+}
+
+function deleteSelected() {
+  if (!selectedId) return;
+  pushUndo();
+  detach(selectedId);
+  refreshList();
+}
+
+// ---------------------------------------------------------------- undo / redo
+// Snapshot ringan: hanya status tiap actor (transform, nama, jenis, warna) dan siapa yang ada.
+const undoStack = [];
+const redoStack = [];
+
+function snapshot() {
+  return {
+    selected: selectedId,
+    actors: [...actors.values()].map((a) => ({
+      id: a.id, name: a.name, kind: a.kind, color: a.color,
+      x: a.root.position.x, y: a.root.position.y, z: a.root.position.z,
+      yaw: a.root.rotation.y, scale: a.root.scale.x,
+      edits: JSON.parse(JSON.stringify(a.edits)),
+      pivot: a.pivot ? { ...a.pivot } : null,
+      collide: a.collide,
+      path: a.path ? JSON.parse(JSON.stringify(a.path)) : null,
+      audio: { ...a.audio, pitch: a.audio.pitch ? [...a.audio.pitch] : null },
+      forward: a.vehicle.forward,
+      cfg: a.vehicle.cfg ? a.vehicle.cfg.map((c) => ({ ...c })) : null,
+    })),
+  };
+}
+
+function restore(snap) {
+  lodUnmergeAll();
+  closeWizard();
+  stopTest();
+  brickMode = false;
+  pathMode = false;
+  selPoint = null;
+  const want = new Set(snap.actors.map((s) => s.id));
+  [...actors.keys()].forEach((id) => { if (!want.has(id)) detach(id); });
+  snap.actors.forEach((s) => {
+    if (!actors.has(s.id)) reattach(s.id);
+    const a = actors.get(s.id);
+    if (!a) return;
+    a.name = s.name;
+    a.kind = s.kind;
+    a.root.position.set(s.x, s.y, s.z);
+    a.root.rotation.y = s.yaw;
+    a.root.scale.setScalar(s.scale);
+    a.color = s.color;
+    a.collide = s.collide || 'auto';
+    a.path = s.path ? JSON.parse(JSON.stringify(s.path)) : null;
+    a.audio = { ...DEFAULT_AUDIO(), ...s.audio, pitch: s.audio && s.audio.pitch ? [...s.audio.pitch] : null };
+    a.edits = JSON.parse(JSON.stringify(s.edits));
+    a.vehicle.forward = s.forward;
+    a.vehicle.cfg = s.cfg ? s.cfg.map((c) => ({ ...c })) : null;
+    if (s.pivot) setPivot(a, s.pivot, false); else if (a.pivot) setPivot(a, { x: 0, z: 0 }, false);
+    a.pivotSet = !!s.pivot;
+    applyEdits(a);
+    repaint(a);
+    refreshVehicle(a);
+  });
+  selPart = null;
+  select(snap.selected && actors.has(snap.selected) ? snap.selected : null);
+  refreshList();
+}
+
+// ---------------------------------------------------------------- LOD Bangun
+// Di Bangun, tiap keping adalah satu mesh (Cafe Corner ±2.700), jadi fps jatuh walau cuma menggeser kamera.
+// Actor yang tidak dipilih digabung per bahan saat idle (seperti di Play) dan dibuka lagi saat dipilih atau
+// sebelum ada perubahan apa pun (undo, muat scene, Play). Actor terpilih selalu utuh untuk edit brick.
+const lod = new Map();            // id actor -> hasil mergeActor
+let lodIdleAt = 0;
+function lodUnmerge(id) {
+  const h = lod.get(id);
+  if (!h) return;
+  h.restore();
+  lod.delete(id);
+  renderer.shadowMap.needsUpdate = true;
+}
+function lodUnmergeAll() {
+  [...lod.keys()].forEach(lodUnmerge);
+  lodIdleAt = performance.now();
+}
+function lodTick(now) {
+  lod.forEach((_, id) => { if (!actors.has(id)) lod.delete(id); });
+  if (playing || entering || wizard || brickMode || gizmo.dragging || navKeys.size || now - lodIdleAt < 700) return;
+  const a = [...actors.values()].find((x) => x.id !== selectedId && !lod.has(x.id));
+  if (!a) return;
+  try {
+    const skip = new Set(a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : []);
+    lod.set(a.id, mergeActor(a, skip));
+    renderer.shadowMap.needsUpdate = true;
+  } catch (err) {
+    console.warn('LOD Bangun gagal untuk', a.name, err);
+    lod.set(a.id, { restore() {} });
+  }
+}
+
+function pushUndo() {
+  lodUnmergeAll();
+  undoStack.push(snapshot());
+  if (undoStack.length > 100) undoStack.shift();
+  redoStack.length = 0;
+}
+function undo() {
+  const prev = undoStack.pop();
+  if (!prev) return;
+  redoStack.push(snapshot());
+  restore(prev);
+}
+function redo() {
+  const next = redoStack.pop();
+  if (!next) return;
+  undoStack.push(snapshot());
+  restore(next);
+}
+
+// ---------------------------------------------------------------- seleksi
+let brickMode = false;      // true: klik memilih KEPING di dalam actor terpilih, bukan actor
+let selPart = null;         // nomor keping terpilih (mode edit brick)
+let pathMode = false;       // true: klik tanah menambah titik jalur kendaraan terpilih
+let wizard = null;          // wizard Atur kendaraan: { actor, step, test }
+let selPoint = null;        // nomor titik jalur terpilih
+let testing = null;         // { actor, t } selama "Tes roda"
+const partHelper = new THREE.BoxHelper(new THREE.Object3D(), 0xffd400);
+partHelper.visible = false;
+scene.add(partHelper);
+
+function select(id) {
+  const next = id && actors.has(id) ? id : null;
+  if (wizard && next !== wizard.actor.id) closeWizard();
+  if (next !== selectedId) { stopTest(); brickMode = false; selPart = null; pathMode = false; selPoint = null; }
+  selectedId = next;
+  if (next) lodUnmerge(next);
+  lodIdleAt = performance.now();
+  const a = selectedId ? actors.get(selectedId) : null;
+  if (a && !brickMode && !pathMode && !wizard) gizmo.attach(a.root); else gizmo.detach();
+  syncHelperVisibility();
+  refreshList();
+  renderProps();
+}
+
+function setBrickMode(on) {
+  if (on) openSecs.add('brick');
+  const a = actors.get(selectedId);
+  brickMode = !!(on && a);
+  pathMode = false;
+  selPoint = null;
+  selPart = null;
+  stopTest();
+  if (a && !brickMode) gizmo.attach(a.root); else gizmo.detach();
+  renderProps();
+}
+
+const isShown = (o) => { for (let n = o; n; n = n.parent) if (!n.visible) return false; return true; };
+
+const raycaster = new THREE.Raycaster();
+const ndc = new THREE.Vector2();
+let downAt = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { downAt = { x: e.clientX, y: e.clientY, b: e.button }; });
+renderer.domElement.addEventListener('pointerup', (e) => {
+  if (playing || !downAt || downAt.b !== 0 || gizmo.dragging) return;
+  const moved = Math.hypot(e.clientX - downAt.x, e.clientY - downAt.y);
+  downAt = null;
+  if (moved > 4) return; // itu seretan kamera, bukan klik
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  if (wizard) { wizardClick(e); return; }
+
+  const cur = actors.get(selectedId);
+  if (pathMode && cur) {
+    const g = groundPoint(e);
+    if (g) addPathPoint(cur, snapXZ(g));
+    return;
+  }
+  if (brickMode && cur) {
+    const own = raycaster.intersectObject(cur.root, true).find((h) => meshPart.has(h.object) && isShown(h.object));
+    if (own) { selPart = meshPart.get(own.object); renderProps(); return; }
+  }
+  const hits = raycaster.intersectObjects([...actors.values()].map((x) => x.root), true).filter((h) => isShown(h.object));
+  let id = null;
+  if (hits.length) {
+    let o = hits[0].object;
+    while (o && !o.userData.actorId) o = o.parent;
+    id = o ? o.userData.actorId : null;
+  }
+  if (brickMode && !id) { selPart = null; renderProps(); return; }
+  if (id !== selectedId) select(id);
+});
+
+// Gizmo: pindah hanya di bidang tanah, putar hanya di sumbu Y (kota rata).
+function setMode(mode) {
+  gizmo.setMode(mode);
+  gizmo.showX = mode !== 'rotate';
+  gizmo.showY = mode !== 'translate';
+  gizmo.showZ = mode !== 'rotate';
+  if (mode === 'scale') { gizmo.showX = gizmo.showY = gizmo.showZ = true; }
+  ['Move', 'Rotate', 'Scale'].forEach((m, i) => $(`m${m}`).classList.toggle('on', ['translate', 'rotate', 'scale'][i] === mode));
+}
+function applySnap() {
+  const s = Number($('snap').value);
+  gizmo.setTranslationSnap(s || null);
+  gizmo.setRotationSnap(s ? THREE.MathUtils.degToRad(15) : null);
+  gizmo.setScaleSnap(s ? 0.25 : null);
+}
+
+gizmo.addEventListener('objectChange', () => {
+  const a = actors.get(selectedId);
+  if (!a) return;
+  if (gizmo.mode === 'scale') {
+    // Skala selalu seragam supaya model tidak penyok.
+    const s = Math.max(0.1, Math.max(a.root.scale.x, a.root.scale.y, a.root.scale.z));
+    a.root.scale.setScalar(s);
+  }
+  a.root.position.y = 0; // kota rata: actor selalu menapak tanah
+  syncProps();
+});
+
+// ---------------------------------------------------------------- panel
+function refreshList() {
+  const ul = $('actorList');
+  ul.textContent = '';
+  actors.forEach((a) => {
+    const li = document.createElement('li');
+    li.className = a.id === selectedId ? 'sel' : '';
+    const n = document.createElement('span');
+    n.textContent = a.name;
+    const k = document.createElement('span');
+    k.textContent = a.kind === 'vehicle' ? 'mobil' : '';
+    li.append(n, k);
+    li.addEventListener('click', () => select(a.id));
+    ul.appendChild(li);
+  });
+  $('emptyHint').style.display = actors.size ? 'none' : 'block';
+  $('count').textContent = `${actors.size} actor`;
+}
+
+const STEP_CHOICES = [[20, '1 stud (20)'], [10, '1/2 stud (10)'], [24, '1 brick tinggi (24)'], [8, '1 plate tinggi (8)']];
+let nudgeStep = 20;
+// Bagian panel properti yang terbuka (diingat antar penyusunan ulang panel).
+const openSecs = new Set(['vehicle', 'brick']);
+const secOpen = (id) => (openSecs.has(id) ? 'open' : '');
+
+function stopTest() {
+  if (!testing) return;
+  resetPose(testing.actor.vehicle);
+  testing = null;
+  const btn = $('vTest');
+  if (btn) { btn.classList.remove('on'); btn.textContent = 'Tes roda'; }
+}
+
+// Satu pintu untuk mengubah keping: mencatat undo, menerapkan, dan menyiapkan ulang roda
+// (letak keping yang dipindah memengaruhi poros dan jari-jari roda).
+function editPart(a, idx, patch) {
+  pushUndo();
+  stopTest();
+  const e = { ...(a.edits[idx] || {}) };
+  Object.entries(patch).forEach(([k, v]) => { if (v === null || v === undefined || v === false) delete e[k]; else e[k] = v; });
+  ['dx', 'dy', 'dz'].forEach((k) => { if (e[k] === 0) delete e[k]; });
+  if (Object.keys(e).length) a.edits[idx] = e; else delete a.edits[idx];
+  applyEdits(a);
+  repaint(a);
+  a.vehicle.wheels = [];
+  refreshVehicle(a);
+  renderProps();
+}
+
+function nudge(a, idx, axis, dir) {
+  const e = a.edits[idx] || {};
+  const key = { x: 'dx', y: 'dy', z: 'dz' }[axis];
+  editPart(a, idx, { [key]: Math.round(((e[key] || 0) + dir * nudgeStep) * 100) / 100 });
+}
+
+$('props').addEventListener('toggle', (e) => {
+  const d = e.target;
+  if (d.dataset && d.dataset.sec) { if (d.open) openSecs.add(d.dataset.sec); else openSecs.delete(d.dataset.sec); }
+}, true);
+
+// Statis <-> kendaraan: kendaraan menyiapkan roda, arah depan, dan pivot.
+function setActorKind(a, kind) {
+  pushUndo();
+  stopTest();
+  a.kind = kind;
+  if (a.kind === 'vehicle') {
+    a.vehicle.wheels = [];
+    refreshVehicle(a);
+  } else {
+    clearHelpers(a);
+    a.vehicle.wheels = [];
+    if (a.pivot) setPivot(a, { x: 0, z: 0 }, true);
+    a.pivotSet = false;
+  }
+  syncHelperVisibility();
+  refreshList();
+  renderProps();
+}
+
+// Pesan penting di tengah layar (footer terlalu kecil untuk dilihat), dengan satu tombol aksi opsional.
+let toastTimer = null;
+function toast(message, actionLabel, action) {
+  const el = $('toast');
+  el.textContent = '';
+  const span = document.createElement('span');
+  span.textContent = message;
+  el.appendChild(span);
+  if (actionLabel) {
+    const b = document.createElement('button');
+    b.textContent = actionLabel;
+    b.addEventListener('click', () => { el.style.display = 'none'; action(); });
+    el.appendChild(b);
+  }
+  const x = document.createElement('button');
+  x.textContent = 'Tutup'; x.className = 'ghost';
+  x.addEventListener('click', () => { el.style.display = 'none'; });
+  el.appendChild(x);
+  el.style.display = 'flex';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = 'none'; }, 12000);
+}
+
+function renderProps() {
+  stopPreview();
+  const el = $('props');
+  const a = actors.get(selectedId);
+  if (!a) { el.innerHTML = '<p class="hint">Pilih sebuah actor.</p>'; return; }
+  const isVehicle = a.kind === 'vehicle';
+  const vehiclePanel = isVehicle ? `
+    <details class="sec" data-sec="vehicle" ${secOpen('vehicle')}><summary>Kendaraan</summary>
+    <div class="wizCard"><div class="hint" id="vSummary"></div><button id="wizStart" class="primary" type="button">Atur kendaraan</button></div>
+    <div class="row"><label>Depan</label><select id="vForward">
+      <option value="auto">Otomatis</option><option value="+x">+X</option><option value="-x">-X</option>
+      <option value="+z">+Z</option><option value="-z">-Z</option></select></div>
+    <p class="hint" id="vInfo"></p>
+    <div class="row"><label>Pivot X</label><input id="vPivX" type="number" step="1" /></div>
+    <div class="row"><label>Pivot Z</label><input id="vPivZ" type="number" step="1" /></div>
+    <div class="btns"><button id="vPivDefault">Pivot ke poros belakang</button>
+      <button id="vRedetect">Deteksi ulang roda</button><button id="vTest">Tes roda</button></div>
+    <p class="hint">Panah kuning = arah depan. Kotak oranye = roda depan (belok), biru = roda lain. Pakai Edit brick untuk menandai roda yang salah.</p>
+    </details>
+    <details class="sec" data-sec="path" ${secOpen('path')}><summary>Jalur</summary>
+    <div class="btns"><button id="pathToggle" class="${pathMode ? 'on' : ''}">${pathMode ? 'Selesai menggambar' : 'Gambar jalur'}</button>
+      <button id="pathLast">Hapus titik terakhir</button><button id="pathClear">Hapus jalur</button></div>
+    <div class="row"><label>Kecepatan</label><input id="pathSpeed" type="number" step="1" min="1" title="stud per detik" /></div>
+    <div class="row"><label>Mode</label><select id="pathModeSel"><option value="loop">Berputar (loop)</option><option value="pingpong">Bolak-balik</option><option value="once">Sekali jalan</option></select></div>
+    <div class="row"><label>Tunda (dtk)</label><input id="pathDelay" type="number" step="0.5" min="0" /></div>
+    <div class="row"><label>Radius belok</label><input id="pathRadius" type="number" step="20" min="0" title="LDU; makin besar makin landai" /></div>
+    <p class="hint" id="pathInfo"></p>
+    </details>
+    <details class="sec" data-sec="audio" ${secOpen('audio')}><summary>Suara</summary>
+    <div class="row"><label>Jenis</label><select id="aPreset">${Object.entries(PRESETS).map(([k, p]) => `<option value="${k}">${p ? p.label : 'Tanpa suara'}</option>`).join('')}</select></div>
+    ${SLOTS.map(([k, label]) => `<div class="row"><label>${label}</label><select id="a_${k}"></select></div>`).join('')}
+    <div class="row"><label>Volume</label><input id="aVol" type="number" step="0.1" min="0" max="2" /></div>
+    <div class="row"><label>Pitch</label><span style="display:flex;gap:4px"><input id="aPitch0" type="number" step="0.1" min="0.1" title="pitch saat diam" /><input id="aPitch1" type="number" step="0.1" min="0.1" title="pitch saat ngebut" /></span></div>
+    <div class="btns"><button id="aTest">Tes suara</button></div>
+    <p class="hint" id="aInfo"></p>
+    </details>` : '';
+  const wheelRow = isVehicle ? `<div class="row"><label>Roda</label><select id="bWheel">
+      <option value="none">Bukan roda</option><option value="rear">Roda biasa</option><option value="steer">Roda depan (belok)</option></select></div>` : '';
+  const partPanel = selPart === null ? '<p class="hint">Klik sebuah keping pada model.</p>' : `
+    <p class="hint" id="bInfo"></p>
+    <div class="row"><label>Warna</label><input id="bColor" type="color" value="#cc3333" /></div>
+    <div class="row"><label>Geser</label><select id="bStep">${STEP_CHOICES.map(([v, t]) => `<option value="${v}">${t}</option>`).join('')}</select></div>
+    <div class="btns" id="bMove">
+      <button data-a="x" data-d="-1">X −</button><button data-a="x" data-d="1">X +</button>
+      <button data-a="z" data-d="-1">Z −</button><button data-a="z" data-d="1">Z +</button>
+      <button data-a="y" data-d="1">Naik</button><button data-a="y" data-d="-1">Turun</button></div>
+    <div class="btns"><button id="bHide">Sembunyikan</button><button id="bReset">Reset keping</button></div>
+    ${wheelRow}
+    <p class="hint">Panah keyboard menggeser X/Z, PageUp/PageDown naik-turun, Delete menyembunyikan.</p>`;
+  const brickPanel = brickMode ? `
+    <details class="sec" data-sec="brick" ${secOpen('brick')}><summary>Edit brick</summary>
+    ${partPanel}
+    <div class="btns"><button id="bShowAll">Tampilkan semua keping</button></div>
+    </details>` : '';
+  el.innerHTML = `
+    <div class="row"><label>Nama</label><input id="pName" type="text" /></div>
+    <div class="row"><label>Jenis</label><select id="pKind"><option value="static">Statis (gedung, pohon)</option><option value="vehicle">Kendaraan</option></select></div>
+    <div class="row"><label>X</label><input id="pX" type="number" step="20" /></div>
+    <div class="row"><label>Z</label><input id="pZ" type="number" step="20" /></div>
+    <div class="row"><label>Putar °</label><input id="pYaw" type="number" step="15" /></div>
+    <div class="row"><label>Skala</label><input id="pScale" type="number" step="0.25" min="0.1" /></div>
+    <div class="row"><label>Warna</label><input id="pColor" type="color" value="#cc3333" /></div>
+    <div class="btns"><button id="pColorReset">Kembalikan warna asli</button></div>
+    <p class="hint" id="pSize"></p>
+    <div class="row"><label>Tabrakan</label><select id="pCollide"><option value="auto">Otomatis (pelat tembus)</option><option value="solid">Padat</option><option value="ghost">Tembus</option></select></div>
+    <div class="btns"><button id="bToggle" class="${brickMode ? 'on' : ''}">${brickMode ? 'Selesai edit brick' : 'Edit brick'}</button></div>
+    ${vehiclePanel}
+    ${brickPanel}`;
+
+  $('pName').value = a.name;
+  $('pKind').value = a.kind;
+  if (a.color) $('pColor').value = a.color;
+  $('pCollide').value = a.collide;
+  syncProps();
+
+  const commit = (fn) => () => { pushUndo(); fn(a); syncProps(); refreshList(); };
+  $('pName').addEventListener('change', commit((x) => { x.name = $('pName').value.trim() || x.name; }));
+  $('pKind').addEventListener('change', () => {
+    setActorKind(a, $('pKind').value);
+    if (a.kind === 'vehicle') startWizard(a);   // langsung bantu mengatur arah depan dan roda
+  });
+  $('pX').addEventListener('change', commit((x) => { x.root.position.x = Number($('pX').value) || 0; }));
+  $('pZ').addEventListener('change', commit((x) => { x.root.position.z = Number($('pZ').value) || 0; }));
+  $('pYaw').addEventListener('change', commit((x) => { x.root.rotation.y = THREE.MathUtils.degToRad(Number($('pYaw').value) || 0); }));
+  $('pScale').addEventListener('change', commit((x) => { x.root.scale.setScalar(Math.max(0.1, Number($('pScale').value) || 1)); }));
+  // Color picker memicu 'input' terus-menerus saat digeser; satu undo per sesi pilih warna.
+  let colorUndone = false;
+  $('pColor').addEventListener('input', () => {
+    if (!colorUndone) { pushUndo(); colorUndone = true; }
+    applyColor(a, $('pColor').value);
+  });
+  $('pColor').addEventListener('change', () => { colorUndone = false; });
+  $('pColorReset').addEventListener('click', () => { pushUndo(); applyColor(a, null); });
+  $('bToggle').addEventListener('click', () => setBrickMode(!brickMode));
+  $('pCollide').addEventListener('change', commit((x) => { x.collide = $('pCollide').value; }));
+
+  if (isVehicle) { bindVehiclePanel(a); bindPathPanel(a); bindAudioPanel(a); }
+  if (brickMode) bindBrickPanel(a);
+}
+
+function bindVehiclePanel(a) {
+  const v = a.vehicle;
+  $('vSummary').textContent = vehicleSummary(a);
+  $('wizStart').addEventListener('click', () => startWizard(a));
+  $('vForward').value = v.forward;
+  const info = () => {
+    const f = v.forwardVec;
+    const name = Math.abs(f.x) > Math.abs(f.z) ? (f.x >= 0 ? '+X' : '-X') : (f.z >= 0 ? '+Z' : '-Z');
+    const steer = v.wheels.filter((w) => w.steers).length;
+    $('vInfo').textContent = `Depan ${name}${v.forward === 'auto' ? ' (otomatis)' : ''}. ${v.wheels.length} roda, ${steer} berbelok.`
+      + (v.wheels.length ? '' : ' Tidak ada roda terdeteksi: tandai manual lewat Edit brick.');
+  };
+  const pivotFields = () => {
+    $('vPivX').value = Math.round(a.pivot.x * 100) / 100;
+    $('vPivZ').value = Math.round(a.pivot.z * 100) / 100;
+  };
+  info(); pivotFields();
+  $('vForward').addEventListener('change', () => {
+    pushUndo();
+    stopTest();
+    clearHelpers(a);
+    setForward(a, a.parts, $('vForward').value);
+    setPivot(a, v.defaultPivot, true);   // poros belakang bergantung pada mana yang depan
+    buildHelpers(a);
+    info(); pivotFields();
+  });
+  const pivotChanged = () => {
+    pushUndo();
+    stopTest();
+    setPivot(a, { x: Number($('vPivX').value) || 0, z: Number($('vPivZ').value) || 0 }, true);
+    clearHelpers(a); buildHelpers(a);
+    syncProps();
+  };
+  $('vPivX').addEventListener('change', pivotChanged);
+  $('vPivZ').addEventListener('change', pivotChanged);
+  $('vPivDefault').addEventListener('click', () => {
+    pushUndo();
+    setPivot(a, v.defaultPivot, true);
+    clearHelpers(a); buildHelpers(a);
+    pivotFields(); syncProps();
+  });
+  $('vRedetect').addEventListener('click', () => {
+    pushUndo();
+    stopTest();
+    v.cfg = null;
+    v.wheels = [];
+    refreshVehicle(a);
+    info();
+  });
+  $('vTest').addEventListener('click', () => {
+    if (testing) { stopTest(); return; }
+    testing = { actor: a, t: 0 };
+    $('vTest').classList.add('on');
+    $('vTest').textContent = 'Hentikan tes';
+  });
+}
+
+function bindBrickPanel(a) {
+  $('bShowAll').addEventListener('click', () => showAllParts(a));
+  if (selPart === null) return;
+  const idx = selPart;
+  const part = a.parts[idx];
+  const e = a.edits[idx] || {};
+  $('bInfo').textContent = `Keping ${idx + 1} dari ${a.parts.length}: ${part.userData.fileName || '?'}${e.hidden ? ' (tersembunyi)' : ''}`;
+  if (e.color) $('bColor').value = e.color;
+  $('bStep').value = String(nudgeStep);
+  $('bStep').addEventListener('change', () => { nudgeStep = Number($('bStep').value); });
+  let undone = false;
+  $('bColor').addEventListener('input', () => {
+    if (!undone) { pushUndo(); undone = true; }
+    a.edits[idx] = { ...(a.edits[idx] || {}), color: $('bColor').value };
+    repaint(a);
+  });
+  $('bColor').addEventListener('change', () => { undone = false; });
+  $('bMove').querySelectorAll('button').forEach((b) => b.addEventListener('click', () => nudge(a, idx, b.dataset.a, Number(b.dataset.d))));
+  $('bHide').addEventListener('click', () => hidePart(a, idx));
+  $('bReset').addEventListener('click', () => {
+    pushUndo(); stopTest();
+    delete a.edits[idx];
+    applyEdits(a); repaint(a); a.vehicle.wheels = []; refreshVehicle(a); renderProps();
+  });
+  if ($('bWheel')) {
+    const cur = (a.vehicle.cfg || []).find((c) => c.idx === idx);
+    $('bWheel').value = cur ? (cur.steer ? 'steer' : 'rear') : 'none';
+    $('bWheel').addEventListener('change', () => {
+      pushUndo(); stopTest();
+      const rest = (a.vehicle.cfg || []).filter((c) => c.idx !== idx);
+      const val = $('bWheel').value;
+      if (val !== 'none') rest.push({ idx, steer: val === 'steer' });
+      a.vehicle.cfg = rest;
+      a.vehicle.wheels = [];
+      refreshVehicle(a);
+      renderProps();
+    });
+  }
+}
+
+function hidePart(a, idx) { selPart = null; editPart(a, idx, { hidden: true }); }
+function showAllParts(a) {
+  pushUndo(); stopTest();
+  Object.keys(a.edits).forEach((k) => {
+    delete a.edits[k].hidden;
+    if (!Object.keys(a.edits[k]).length) delete a.edits[k];
+  });
+  applyEdits(a); a.vehicle.wheels = []; refreshVehicle(a); renderProps();
+}
+
+function syncProps() {
+  const a = actors.get(selectedId);
+  if (!a || !$('pX')) return;
+  const set = (id, v) => { const el = $(id); if (el && document.activeElement !== el) el.value = v; };
+  set('pX', Math.round(a.root.position.x * 100) / 100);
+  set('pZ', Math.round(a.root.position.z * 100) / 100);
+  set('pYaw', Math.round(THREE.MathUtils.radToDeg(a.root.rotation.y) * 100) / 100);
+  set('pScale', Math.round(a.root.scale.x * 1000) / 1000);
+  const s = a.size.clone().multiplyScalar(a.root.scale.x);
+  $('pSize').textContent = `Ukuran: ${Math.round(s.x)} x ${Math.round(s.z)} x ${Math.round(s.y)} LDU (${(s.x / 20).toFixed(1)} x ${(s.z / 20).toFixed(1)} stud)`;
+}
+
+function setInfo(text) { infoEl.textContent = text; }
+
+function focusSelected() {
+  const a = actors.get(selectedId);
+  if (!a) return;
+  const box = worldBox(a);
+  const c = box.getCenter(new THREE.Vector3());
+  const r = Math.max(box.getSize(new THREE.Vector3()).length(), 120);
+  const dir = camera.position.clone().sub(orbit.target).normalize();
+  orbit.target.copy(c);
+  camera.position.copy(c).addScaledVector(dir, r * 1.5);
+}
+
+// ---------------------------------------------------------------- bingkai rasio video
+function updateFrame() {
+  const kind = $('aspect').value;
+  const frame = $('frame');
+  if (kind === 'free') { frame.style.display = 'none'; return; }
+  const [aw, ah] = kind.split(':').map(Number);
+  const W = viewportEl.clientWidth;
+  const H = viewportEl.clientHeight;
+  let w = W;
+  let h = (W * ah) / aw;
+  if (h > H) { h = H; w = (H * aw) / ah; }
+  const box = frame.firstElementChild;
+  box.style.width = `${w}px`;
+  box.style.height = `${h}px`;
+  box.style.left = `${(W - w) / 2}px`;
+  box.style.top = `${(H - h) / 2}px`;
+  frame.style.display = 'block';
+}
+
+// ---------------------------------------------------------------- simpan / muat
+function sceneToJSON() {
+  const used = new Set();
+  const list = [...actors.values()].map((a) => {
+    used.add(a.sourceKey);
+    return {
+      id: a.id, name: a.name, kind: a.kind, source: a.sourceKey,
+      transform: {
+        x: a.root.position.x, z: a.root.position.z,
+        yaw: THREE.MathUtils.radToDeg(a.root.rotation.y), scale: a.root.scale.x,
+      },
+      color: a.color,
+      pivot: a.pivot,
+      collide: a.collide === 'auto' ? undefined : a.collide,
+      path: a.path || undefined,
+      audio: a.kind === 'vehicle' ? a.audio : undefined,
+      edits: Object.keys(a.edits).length ? a.edits : undefined,
+      vehicle: a.kind === 'vehicle' ? { forward: a.vehicle.forward, cfg: a.vehicle.cfg } : undefined,
+    };
+  });
+  const src = {};
+  used.forEach((k) => { src[k] = sources.get(k); });
+  return {
+    version: 1,
+    name: 'Scene',
+    ground: { size: GROUND_SIZE },
+    sources: src,           // teks MPD, dipakai bersama oleh actor duplikat
+    cameras: cameras.map((c) => ({ ...c })),
+    sounds: Object.fromEntries(soundLib),
+    actors: list,
+    settings: { snap: Number($('snap').value), aspect: $('aspect').value, edges: edgesOn, look },
+  };
+}
+
+function download(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+async function loadSceneJSON(data) {
+  if (!data || data.version !== 1 || !Array.isArray(data.actors)) throw new Error('berkas bukan scene versi 1');
+  if (playing) exitPlay();
+  lodUnmergeAll();
+  await loadWheelIds();
+  const failed = [];
+  try {
+    [...actors.keys()].forEach(detach);
+    graveyard.clear();
+    undoStack.length = 0; redoStack.length = 0;
+    sources.clear();
+    sourceCounter = 1; idCounter = 1;
+    const parsed = new Map();
+    const entries = Object.entries(data.sources || {});
+    let done = 0;
+    for (const [key, text] of entries) {
+      done += 1;
+      setBusy(`Memuat scene... model ${done} dari ${entries.length}`);
+      const n = Number(key.replace(/\D/g, '')) || 0;
+      sourceCounter = Math.max(sourceCounter, n + 1);
+      // Satu model yang gagal (mis. part tidak ada di library) tidak boleh membuat seluruh
+      // scene kosong: yang lain tetap dimuat dan yang gagal dilaporkan.
+      try {
+        parsed.set(key, await parseLDraw(text));
+        sources.set(key, text);
+      } catch (err) {
+        console.error(`Sumber ${key} gagal dimuat`, err);
+        failed.push(`${key}: ${(err && err.message) || err}`);
+      }
+    }
+    for (const s of data.actors) {
+      const base = parsed.get(s.source);
+      if (!base) { failed.push(`actor "${s.name}" dilewati (model gagal dimuat)`); continue; }
+      makeActor({
+        id: s.id, name: s.name, kind: s.kind, sourceKey: s.source,
+        model: base.clone(true), transform: s.transform, color: s.color,
+        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, audio: s.audio,
+      });
+      idCounter = Math.max(idCounter, (Number(String(s.id).replace(/\D/g, '')) || 0) + 1);
+    }
+    soundLib.clear();
+    Object.entries(data.sounds || {}).forEach(([id, snd]) => {
+      soundLib.set(id, snd);
+      soundCounter = Math.max(soundCounter, (Number(id.replace(/\D/g, '')) || 0) + 1);
+    });
+    audio.setLibrary(soundLib);
+    refreshSounds();
+    cameras.length = 0;
+    (data.cameras || []).forEach((c) => cameras.push({ ...c }));
+    camCounter = cameras.length + 1;
+    refreshCameras();
+    setLook(data.settings && data.settings.look ? data.settings.look : defaultLook());
+    if (data.settings) {
+      edgesOn = !!data.settings.edges;
+      $('edges').checked = edgesOn;
+      actors.forEach((a) => setEdgesVisible(a.model, edgesOn));
+      if (data.settings.aspect) $('aspect').value = data.settings.aspect;
+      if (data.settings.snap !== undefined) $('snap').value = String(data.settings.snap);
+      applySnap(); updateFrame();
+    }
+    select(null);
+    refreshList();
+    frameAll();   // kamera bawaan bisa menghadap tempat kosong; selalu arahkan ke isi scene
+    setInfo(failed.length
+      ? `Scene dimuat sebagian: ${actors.size} actor. Gagal: ${failed.join('; ')}`
+      : `Scene dimuat: ${actors.size} actor.`);
+  } finally {
+    setBusy('');
+  }
+}
+
+// Mengarahkan kamera Edit supaya semua actor terlihat, mempertahankan arah pandang sekarang.
+function frameAll() {
+  if (!actors.size) return;
+  const box = new THREE.Box3();
+  actors.forEach((a) => box.union(worldBox(a)));
+  const c = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const radius = Math.max(size.length() / 2, 100);
+  const dist = (radius / Math.sin(THREE.MathUtils.degToRad(Math.min(camera.fov, camera.fov * camera.aspect) / 2))) * 1.1;
+  const dir = camera.position.clone().sub(orbit.target);
+  if (dir.lengthSq() < 1) dir.set(1, 0.8, 1);
+  dir.normalize();
+  orbit.target.copy(c);
+  camera.position.copy(c).addScaledVector(dir, dist);
+}
+
+// ---------------------------------------------------------------- mode Play
+// Edit <-> Play. Play menyimpan tata letak, mengemudikan satu kendaraan dengan WASD, dan
+// mengembalikan semuanya saat keluar. Kamera di sini hanya pengejar sederhana (TPS);
+// ragam kamera menyusul di Fase 4.
+let playing = false;
+let player = null;              // actor yang dikemudikan
+let playSnap = null;            // tata letak sebelum Play
+let playCamBackup = null;
+let speedMul = 1;
+const rig = new CameraRig(camera);
+const cameras = [];             // kamera tetap: { id, name, pos, target, follow, fov }
+let camCounter = 1;
+let editFov = camera.fov;
+let showColliders = false;
+const drivers = new Map();      // id actor -> status pengemudi
+const keys = new Set();
+const hudEl = $('hud');
+const sunOffset = sun.position.clone();
+scene.add(sun.target);
+
+const vehicles = () => [...actors.values()].filter((a) => a.kind === 'vehicle');
+
+// Luas peta bayangan (LDU di tiap sisi). Saat Play dipersempit mengikuti kendaraan: bayangan lebih tajam
+// dan lebih sedikit keping yang digambar ulang tiap frame.
+function setShadowExtent(half) {
+  sc.left = -half; sc.right = half; sc.top = half; sc.bottom = -half;
+  sc.updateProjectionMatrix();
+}
+
+let entering = false;
+let playMerges = [];          // pemulih penggabungan geometri selama Play
+
+// Kerapatan piksel render: di Play dibatasi 1,5 (layar resolusi tinggi dengan 2x membuat piksel 1,8x lebih banyak).
+function applyPixelRatio() {
+  if (recording || recCounting) return;
+  const cap = QUALITY[quality].pr;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, playing ? Math.min(cap, 1.5 + (quality === 'high' ? 0.5 : 0)) : cap));
+  renderer.setSize(viewportEl.clientWidth, viewportEl.clientHeight, false);
+}
+
+async function enterPlay() {
+  if (entering || playing) return;
+  lodUnmergeAll();
+  const list = vehicles();
+  if (!list.length) {
+    // Tanpa kendaraan tidak ada yang bisa disetir atau berjalan, jadi Play tampak "tidak berbuat apa-apa".
+    const cand = actors.get(selectedId) || [...actors.values()][0];
+    const msg = cand
+      ? 'Belum ada kendaraan, jadi tidak ada yang bisa digerakkan di mode Main.'
+      : 'Scene masih kosong. Tambahkan model dulu lewat + Model.';
+    toast(msg, cand ? `Jadikan "${cand.name}" kendaraan dan Play` : null, () => { setActorKind(cand, 'vehicle'); enterPlay(); });
+    setInfo(msg);
+    return;
+  }
+  closeWizard();
+  navKeys.clear();
+  // Fokus tombol yang tersisa dari klik "Play" akan menelan Spasi (rem) sebagai klik tombol.
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  stopTest();
+  // Ribuan mesh kecil digabung per bahan supaya Play tidak terhambat jumlah draw call (lihat merge.js).
+  entering = true;
+  setBusy('Menyiapkan mode Main (menggabungkan geometri)...');
+  await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+  let stats = { before: 0, after: 0 };
+  try {
+    playMerges = [];
+    actors.forEach((a) => {
+      const skip = new Set(a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : []);
+      const m = mergeActor(a, skip);
+      playMerges.push(m);
+      stats = { before: stats.before + m.before, after: stats.after + m.after };
+    });
+  } catch (err) {
+    console.warn('Penggabungan geometri gagal, Play memakai mesh asli:', err);
+    playMerges.forEach((m) => m.restore());
+    playMerges = [];
+  } finally {
+    setBusy('');
+    entering = false;
+  }
+  brickMode = false;
+  const cur = actors.get(selectedId);
+  player = cur && cur.kind === 'vehicle' ? cur : list[0];
+  playSnap = snapshot();
+  select(null);
+  playCamBackup = { pos: camera.position.clone(), target: orbit.target.clone() };
+  audio.setLibrary(soundLib);
+  audio.start().then(() => audio.prepare(vehicles().map((v) => v.audio))).catch((err) => console.warn('Audio tidak aktif', err));
+  drivers.clear();
+  runners.clear(); manual.clear(); everRan.clear(); playStarts.clear();
+  passState.clear(); passCam = { prev: null, vel: new THREE.Vector3() };
+  showPathsPlay = false;
+  vehicles().forEach((v) => { if (hasPath(v)) playStarts.set(v.id, { x: v.root.position.x, z: v.root.position.z }); });
+  keys.clear();
+  playing = true;
+  setShadowExtent(1100);
+  renderer.shadowMap.autoUpdate = false;     // bayangan diperbarui tiap 2 frame saat Play (lihat loop)
+  renderer.shadowMap.needsUpdate = true;
+  applyPixelRatio();
+  editFov = camera.fov;
+  rig.baseFov = camera.fov;
+  rig.reset();
+  orbit.enabled = false;
+  document.body.classList.add('playing');
+  hudEl.style.display = 'flex';
+  playT0 = performance.now();
+  buildCamPicker();
+  lastVehSig = '';
+  setModeTabs();
+  syncHelperVisibility();
+  setInfo(`Mode Main: WASD jalan, Spasi rem, Shift ngebut, Tab ganti kendaraan, Esc jeda. (${stats.before} mesh jadi ${stats.after} draw call)`);
+}
+
+function exitPlay(keep = false) {
+  if (!playing) return;
+  if (paused) setPaused(false);
+  if (pathRec) stopPathRec();
+  playing = false;
+  keys.clear();
+  document.body.classList.remove('playing');
+  hudEl.style.display = 'none';
+  setModeTabs();
+  playMerges.forEach((m) => m.restore());
+  playMerges = [];
+  renderer.shadowMap.needsUpdate = true;
+  applyPixelRatio();
+  audio.silence();
+  const id = player && player.id;
+  runners.clear(); manual.clear(); everRan.clear(); playStarts.clear();
+  // Esc: tata letak, roda, dan pivot kembali seperti sebelum Play. Enter: posisi sekarang dipertahankan
+  // dan keadaan sebelum Play menjadi satu langkah undo.
+  const kept = keep ? snapshot() : null;
+  if (kept) { undoStack.push(playSnap); redoStack.length = 0; }
+  restore(kept || playSnap);
+  player = null;
+  orbit.enabled = true;
+  camera.position.copy(playCamBackup.pos);
+  orbit.target.copy(playCamBackup.target);
+  camera.fov = editFov;
+  camera.updateProjectionMatrix();
+  camera.lookAt(orbit.target);
+  sun.position.copy(sunOffset);
+  sun.target.position.set(0, 0, 0);
+  setShadowExtent(1600);
+  colliderLines.forEach((l) => { l.visible = false; });
+  const applied = applyPendingPaths();
+  if (id && actors.has(id)) select(id);
+  if (applied) { setInfo(`Jalur rekaman dipasang pada ${applied}. Kendaraan dikembalikan ke titik awal rekaman; Main untuk melihatnya berjalan sendiri (Ctrl+Z membatalkan).`); return; }
+  setInfo(keep ? 'Kembali ke mode Bangun dengan posisi sekarang (Ctrl+Z mengembalikan posisi sebelum Main).' : 'Kembali ke mode Bangun.');
+}
+
+function switchPlayer(next) {
+  if (!next || next === player) return;
+  if (pathRec) stopPathRec();
+  manual.delete(player.id);   // kendaraan lama kembali ke jalurnya bila punya
+  player = next;
+  rig.startTransition();
+  setInfo(`Mengemudi: ${player.name}`);
+}
+
+const camFwd = new THREE.Vector3();
+function updatePlayCamera(dt, d) {
+  const a = player;
+  const s = a.root.scale.x;
+  const o = obbOf(a);
+  worldForward(a, camFwd);
+  const alongX = Math.abs(a.vehicle.forwardVec.x) > Math.abs(a.vehicle.forwardVec.z);
+  const solids = [...actors.values()];
+  rig.update(dt, {
+    center: { x: o.cx, z: o.cz },
+    fwd: camFwd,
+    span: Math.max(a.size.x, a.size.z) * s,
+    height: a.size.y * s,
+    halfLen: (alongX ? a.size.x : a.size.z) * s / 2,
+    speedFrac: Math.min(Math.abs(d.speed) / Math.max(d.length * s * 0.7 * speedMul, 1), 1.6),
+    steer: d.steer,
+    keys,
+    fixed: cameras,
+    clip: (from, to) => clipSegment(from, to, solids, a),
+  });
+  // Matahari ikut kendaraan supaya bayangannya tetap tajam di seluruh kota.
+  // Titik bidik dibulatkan ke kisi texel peta bayangan (di ruang cahaya): tanpa itu tepi bayangan
+  // "berenang" saat kendaraan bergerak dan terlihat berkedut.
+  const L = sunOffset.clone().normalize().negate();               // arah cahaya
+  const right = new THREE.Vector3().crossVectors(new THREE.Vector3(0, 1, 0), L).normalize();
+  const upL = new THREE.Vector3().crossVectors(L, right).normalize();
+  const texel = (sc.right - sc.left) / sun.shadow.mapSize.x;
+  const tgt = new THREE.Vector3(o.cx, 0, o.cz);
+  const qx = Math.round(tgt.dot(right) / texel) * texel;
+  const qy = Math.round(tgt.dot(upL) / texel) * texel;
+  tgt.copy(right).multiplyScalar(qx).addScaledVector(upL, qy).addScaledVector(L, tgt.dot(L));
+  sun.position.copy(tgt).add(sunOffset);
+  sun.target.position.copy(tgt);
+}
+
+const colliderLines = new Map();
+function updateColliders() {
+  actors.forEach((a) => {
+    let line = colliderLines.get(a.id);
+    if (!line) {
+      line = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([0, 1, 2, 3].map(() => new THREE.Vector3())),
+        new THREE.LineBasicMaterial({ color: 0xff3366 }));
+      line.frustumCulled = false;
+      scene.add(line);
+      colliderLines.set(a.id, line);
+    }
+    line.visible = showColliders && playing && !recording;
+    if (!line.visible) return;
+    const o = obbOf(a);
+    const pts = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => new THREE.Vector3(
+      o.cx + o.ux * o.hx * i + o.vx * o.hz * j, 3, o.cz + o.uz * o.hx * i + o.vz * o.hz * j));
+    line.geometry.setFromPoints(pts);
+    line.material.color.set(isSolid(a) ? 0xff3366 : 0x66ff99);
+  });
+}
+
+function stepPlay(dt) {
+  if (!player || !actors.has(player.id)) { exitPlay(); return; }
+  const driverOf = (a) => {
+    let d = drivers.get(a.id);
+    if (!d) { d = createDriver(a); drivers.set(a.id, d); }
+    return d;
+  };
+  const d = driverOf(player);
+  const down = (...names) => names.some((n) => keys.has(n));
+  // Dalam mode terbang bebas, WASD menggerakkan kamera, bukan kendaraan.
+  const driving = rig.mode !== 'fly';
+  const input = {
+    fwd: driving ? (down('w', 'arrowup') ? 1 : 0) - (down('s', 'arrowdown') ? 1 : 0) : 0,
+    turn: driving ? (down('a', 'arrowleft') ? 1 : 0) - (down('d', 'arrowright') ? 1 : 0) : 0,
+    brake: driving && down('space'),
+    boost: driving && down('shift'),
+  };
+  // Pemain yang kendaraannya berjalur mengikuti jalur sampai ia menyentuh kemudi (P = lanjut jalur).
+  if (hasPath(player) && !manual.has(player.id) && (input.fwd || input.turn || input.brake)) {
+    const r = runners.get(player.id);
+    d.speed = r ? r.speed : 0;
+    runners.delete(player.id);
+    manual.add(player.id);
+  }
+  const auto = hasPath(player) && !manual.has(player.id);
+  const solids = [...actors.values()];
+  if (!auto) {
+    // Langkah dipecah supaya frame lambat tidak menembus dinding tipis.
+    const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
+    for (let i = 0; i < steps; i += 1) stepDriver(player, d, input, dt / steps, solids, speedMul);
+  }
+  samplePathRec();
+  vehicles().forEach((v) => {
+    if (!hasPath(v) || (v === player && manual.has(v.id))) return;
+    let r = runners.get(v.id);
+    if (!r || r.sig !== pathSig(v.path)) {
+      const dv = driverOf(v);
+      const attach = everRan.has(v.id);
+      r = createRunner(v, dv.wheelbase, { attach, speed: attach ? dv.speed : 0, start: playStarts.get(v.id) });
+      dv.speed = 0;
+      if (!r) return;
+      runners.set(v.id, r);
+      everRan.add(v.id);
+    }
+    stepRunner(v, r, dt, solids);
+  });
+  const pr = auto ? runners.get(player.id) : null;
+  const view = auto ? { speed: pr ? pr.speed : 0, steer: pr ? pr.steer || 0 : 0, length: d.length } : d;
+  updatePlayCamera(dt, view);
+  updateColliders();
+  // Suara: tiap kendaraan membaca kecepatannya dari pelari jalur atau pengemudi.
+  audio.update(camera, vehicles().map((v) => {
+    const r = runners.get(v.id);
+    const dv = driverOf(v);
+    const speed = r ? r.speed : (v === player ? dv.speed : 0);
+    const manualDrive = v === player && !auto;
+    return {
+      id: v.id, cfg: v.audio, x: v.root.position.x, y: 40, z: v.root.position.z,
+      speedFrac: Math.min(Math.abs(speed) / Math.max(dv.length * v.root.scale.x * 0.7 * speedMul, 1), 1.6),
+      throttle: manualDrive ? Math.abs(input.fwd) * (input.boost ? 1 : 0.8) : (r ? 0.5 : 0),
+    };
+  }));
+  updatePassBy(dt);
+  const now = performance.now();
+  if (!auto && input.brake && Math.abs(view.speed) > d.length * player.root.scale.x * 0.28 && now - lastBrakeSound > 1800) {
+    lastBrakeSound = now;
+    audio.oneShot(player.id, 'brake');
+  }
+  const kmh = Math.abs(view.speed) / 20;
+  const mode = hasPath(player) ? (auto ? ' · jalur otomatis' : ' · manual (P = lanjut jalur)') : '';
+  // HUD diperbarui ~10x per detik: menulis DOM tiap frame memicu tata letak ulang di atas kanvas.
+  if (performance.now() - lastHudWrite > 90) {
+    lastHudWrite = performance.now();
+    renderHud(view, input, auto, driving, mode);
+  }
+}
+
+// ---------------------------------------------------------------- rekam jalur dengan menyetir (R6)
+// J mulai/berhenti merekam: poros belakang kendaraan dicuplik tiap ~80 LDU. Saat kembali ke Bangun, titik-titik itu
+// menjadi jalur kendaraan dan kendaraan dikembalikan ke titik awal rekaman (kurva selalu berawal dari posisi actor).
+const REC_STEP = 80;
+let pathRec = null;               // { actor, start:{x,z,yaw}, pts:[[x,z]] }
+const pendingPath = new Map();    // id actor -> { start, pts }
+
+function togglePathRec() {
+  if (pathRec) { stopPathRec(); return; }
+  if (!player || player.kind !== 'vehicle') return;
+  if (hasPath(player)) manual.add(player.id);       // jalur lama tidak boleh menyetir kendaraan selama merekam
+  const p = player.root.position;
+  pathRec = { actor: player, start: { x: p.x, z: p.z, yaw: player.root.rotation.y }, pts: [] };
+  pendingPath.delete(player.id);
+  toast('Merekam jalur: setir sampai selesai, lalu tekan J lagi.');
+}
+
+function samplePathRec() {
+  if (!pathRec || player !== pathRec.actor) return;
+  const p = player.root.position;
+  const last = pathRec.pts.length ? pathRec.pts[pathRec.pts.length - 1] : [pathRec.start.x, pathRec.start.z];
+  if (Math.hypot(p.x - last[0], p.z - last[1]) >= REC_STEP) pathRec.pts.push([Math.round(p.x), Math.round(p.z)]);
+}
+
+function stopPathRec() {
+  const r = pathRec;
+  pathRec = null;
+  if (!r) return;
+  const p = r.actor.root.position;
+  const last = r.pts.length ? r.pts[r.pts.length - 1] : [r.start.x, r.start.z];
+  if (Math.hypot(p.x - last[0], p.z - last[1]) > 10) r.pts.push([Math.round(p.x), Math.round(p.z)]);
+  if (r.pts.length < 2) { toast('Jalur terlalu pendek, tidak disimpan. Setir lebih jauh sebelum menekan J.'); return; }
+  pendingPath.set(r.actor.id, { start: r.start, pts: r.pts });
+  toast(`Jalur direkam: ${r.pts.length} titik. Tekan Esc lalu Kembali ke Bangun (atau Enter) untuk memasangnya.`);
+}
+
+function applyPendingPaths() {
+  const names = [];
+  pendingPath.forEach(({ start, pts }, id) => {
+    const a = actors.get(id);
+    if (!a) return;
+    if (!names.length) pushUndo();
+    const endGap = Math.hypot(pts[pts.length - 1][0] - start.x, pts[pts.length - 1][1] - start.z);
+    const old = a.path || { ...PATH_DEFAULTS, speed: defaultPathSpeed(a) };
+    a.root.position.x = start.x;
+    a.root.position.z = start.z;
+    a.root.rotation.y = start.yaw;
+    a.path = { ...old, mode: pts.length >= 4 && endGap < 300 ? 'loop' : 'once', points: pts };
+    names.push(a.name);
+  });
+  pendingPath.clear();
+  if (names.length) renderProps();
+  return names.join(', ');
+}
+
+function playKey(e, down) {
+  const k = e.key === ' ' ? 'space' : e.key.toLowerCase();
+  if (down && !e.repeat) {
+    if (k === 'escape') {
+      e.preventDefault();
+      // Saat merekam, Esc menghentikan rekaman lebih dulu; selain itu membuka/menutup menu jeda.
+      if (recorder.active || recCounting) { stopRecording(); return; }
+      setPaused(!paused);
+      return;
+    }
+    if (paused) return;                 // menu jeda terbuka: tombol lain diabaikan (Enter menekan tombol terfokus)
+    if (k === 'enter') { exitPlay(true); e.preventDefault(); return; }
+    if (k === 'tab') {
+      e.preventDefault();
+      const list = vehicles();
+      switchPlayer(list[(list.indexOf(player) + (e.shiftKey ? -1 : 1) + list.length) % list.length]);
+      return;
+    }
+    if (/^[1-9]$/.test(k)) { switchPlayer(vehicles()[Number(k) - 1]); return; }
+    if (k === 'b') { showColliders = !showColliders; return; }
+    if (k === 'p') { manual.delete(player.id); return; }
+    if (k === 'j') { togglePathRec(); return; }
+    if (k === 'r') { toggleRecording(); return; }
+    if (k === 'h') { audio.oneShot(player.id, 'horn'); return; }
+    if (k === 'm') { audio.muted = !audio.muted; return; }
+    if (k === 'v') { showPathsPlay = !showPathsPlay; return; }
+    if (k === 'c') { e.preventDefault(); rig.cycle(cameras, e.shiftKey ? -1 : 1); return; }
+    if (k === '+' || k === '=') speedMul = Math.min(3, speedMul * 1.25);
+    if (k === '-' || k === '_') speedMul = Math.max(0.25, speedMul / 1.25);
+  }
+  if (['w', 'a', 's', 'd', 'q', 'e', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright', 'space', 'shift'].includes(k)) {
+    e.preventDefault();
+    if (down) keys.add(k); else keys.delete(k);
+  }
+}
+
+// ---------------------------------------------------------------- wizard "Atur kendaraan" (R3)
+// Tiga langkah: (1) klik hidung mobil = arah depan, (2) klik roda untuk mengganti perannya, (3) mobil berjalan
+// sendiri sebentar dengan kamera di belakang supaya terlihat benar atau salah. Menggantikan pilihan +X/-X.
+const OPPOSITE = { '+x': '-x', '-x': '+x', '+z': '-z', '-z': '+z' };
+const wizEl = $('wizard');
+const wizMarker = new THREE.Mesh(new THREE.SphereGeometry(1, 14, 10), new THREE.MeshBasicMaterial({ color: 0xffc83d, depthTest: false }));
+wizMarker.renderOrder = 20;
+wizMarker.visible = false;
+scene.add(wizMarker);
+const WIZ_TEXT = {
+  1: 'Arahkan kursor ke hidung mobil lalu klik. Panah kuning akan menunjukkan arah maju, dan roda di dekatnya otomatis menjadi roda depan. Putar kamera dulu bila hidungnya tidak terlihat.',
+  2: 'Roda depan (berbelok) berlabel oranye, roda belakang biru. Klik sebuah roda untuk mengganti: Depan, lalu Belakang, lalu Bukan roda. Klik bagian lain yang bulat untuk menjadikannya roda.',
+  3: 'Mobil berjalan sendiri sebentar. Pastikan hidungnya menghadap ke depan dan roda depan berbelok. Kalau terbalik, tekan Balik arah.',
+};
+
+function vehicleSummary(a) {
+  const w = a.vehicle.wheels;
+  return `Depan: ikuti panah kuning · ${w.length} roda · ${w.filter((x) => x.steers).length} berbelok`;
+}
+
+function forwardKey(a) {
+  const f = a.vehicle.forwardVec;
+  return Math.abs(f.x) > Math.abs(f.z) ? (f.x >= 0 ? '+x' : '-x') : (f.z >= 0 ? '+z' : '-z');
+}
+
+function applyForward(a, choice) {
+  stopWizardTest();
+  clearHelpers(a);
+  setForward(a, a.parts, choice);
+  setPivot(a, a.vehicle.defaultPivot, true);   // poros belakang bergantung pada mana yang depan
+  buildHelpers(a);
+}
+
+function wizardHit(e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  return raycaster.intersectObject(wizard.actor.root, true).find((h) => meshPart.has(h.object) && isShown(h.object)) || null;
+}
+
+// Sumbu depan = sumbu terpanjang mobil (mobil lebih panjang daripada lebar), tandanya dari sisi mana yang diklik
+// terhadap pusat. Klik pada sisi samping dekat ujung tetap dihitung sebagai ujung itu. Bila bentuknya hampir
+// persegi, dipakai sumbu yang paling jauh dari pusat (dinormalkan terhadap setengah ukuran).
+function forwardFromHit(a, hit) {
+  const p = a.model.worldToLocal(hit.point.clone());
+  const c = a.vehicle.modelCentre;
+  const s = a.vehicle.modelSize;
+  const dx = p.x - c.x;
+  const dz = p.z - c.z;
+  if (s.x >= s.z * 1.15) return dx >= 0 ? '+x' : '-x';
+  if (s.z >= s.x * 1.15) return dz >= 0 ? '+z' : '-z';
+  const nx = dx / Math.max(s.x / 2, 1);
+  const nz = dz / Math.max(s.z / 2, 1);
+  return Math.abs(nx) >= Math.abs(nz) ? (nx >= 0 ? '+x' : '-x') : (nz >= 0 ? '+z' : '-z');
+}
+
+// Klik pada roda mengganti perannya: Depan (belok) -> Belakang -> Bukan roda -> Depan. Pelek dan ban yang
+// seporos (jarak pusat < 6 LDU) berganti bersama, seperti pengelompokan otomatis.
+function cycleWheel(a, idx) {
+  const v = a.vehicle;
+  const w = v.wheels.find((x) => x.idx === idx);
+  let group;
+  if (w) {
+    group = v.wheels.filter((x) => x.centreWorld.distanceTo(w.centreWorld) < 6).map((x) => x.idx);
+  } else {
+    // Menjadikan keping sebagai roda: sertakan keping roda lain (pelek/ban) yang seporos dengannya.
+    const c = new THREE.Box3().setFromObject(a.parts[idx]).getCenter(new THREE.Vector3());
+    group = a.parts.map((p, i) => i).filter((i) => i === idx
+      || (isWheelPartNode(a.parts[i]) && new THREE.Box3().setFromObject(a.parts[i]).getCenter(new THREE.Vector3()).distanceTo(c) < 6));
+  }
+  const cur = w ? (w.steers ? 'steer' : 'rear') : 'none';
+  const next = cur === 'none' ? 'steer' : (cur === 'steer' ? 'rear' : 'none');
+  const cfg = (v.cfg || []).filter((c) => !group.includes(c.idx));
+  if (next !== 'none') group.forEach((i) => cfg.push({ idx: i, steer: next === 'steer' }));
+  v.cfg = cfg;
+  v.wheels = [];
+  refreshVehicle(a);
+}
+
+// Roda yang sedang diklik: bagian yang kena sinar, atau roda yang kotaknya memuat titik kena (mis. klik pada
+// spakbor/badan di dekat ban tetap dihitung sebagai roda itu).
+function wheelAtHit(a, hit) {
+  const idx = meshPart.get(hit.object);
+  if (a.vehicle.wheels.some((w) => w.idx === idx)) return idx;
+  const near = a.vehicle.wheels.find((w) => new THREE.Box3().setFromObject(w.part).expandByScalar(6).containsPoint(hit.point));
+  if (near) return near.idx;
+  // Roda yang sedang "Bukan roda" tidak ada di daftar roda: cari keping roda menurut katalog di titik itu.
+  const cand = a.parts.findIndex((p) => isWheelPartNode(p) && new THREE.Box3().setFromObject(p).expandByScalar(6).containsPoint(hit.point));
+  return cand >= 0 ? cand : idx;
+}
+
+function wizardClick(e) {
+  const hit = wizardHit(e);
+  if (!hit || !wizard || wizard.test) return;
+  const a = wizard.actor;
+  if (wizard.step === 1) applyForward(a, forwardFromHit(a, hit));
+  else if (wizard.step === 2) cycleWheel(a, wheelAtHit(a, hit));
+  renderWizard();
+}
+
+renderer.domElement.addEventListener('pointermove', (e) => {
+  if (!wizard || wizard.test || wizard.step === 3 || e.buttons) return;
+  const tip = $('wizTip');
+  const hit = wizardHit(e);
+  if (!hit) { tip.style.display = 'none'; wizMarker.visible = false; return; }
+  wizMarker.position.copy(hit.point);
+  wizMarker.scale.setScalar(Math.max(3, camera.position.distanceTo(hit.point) * 0.012));
+  wizMarker.visible = true;
+  const r = viewportEl.getBoundingClientRect();
+  tip.style.left = `${e.clientX - r.left + 16}px`;
+  tip.style.top = `${e.clientY - r.top + 12}px`;
+  tip.textContent = wizard.step === 1 ? 'Klik: ini DEPAN mobil' : 'Klik: ganti peran roda';
+  tip.style.display = 'block';
+});
+
+// Label "Depan"/"Belakang" mengambang di atas tiap roda (satu per rakitan roda).
+const _wc = new THREE.Vector3();
+function updateWizardLabels() {
+  const box = $('wizLabels');
+  const shown = [];
+  wizard.actor.vehicle.wheels.forEach((w) => {
+    const c = new THREE.Box3().setFromObject(w.part).getCenter(_wc.clone());
+    if (shown.some((s) => s.distanceTo(c) < 6)) return;
+    shown.push(c);
+  });
+  while (box.children.length < shown.length) box.appendChild(document.createElement('div'));
+  [...box.children].forEach((el, i) => {
+    if (i >= shown.length) { el.style.display = 'none'; return; }
+    const w = wizard.actor.vehicle.wheels.find((x) => new THREE.Box3().setFromObject(x.part).getCenter(_wc.clone()).distanceTo(shown[i]) < 6);
+    const p = shown[i].clone().project(camera);
+    const r = viewportEl.getBoundingClientRect();
+    el.style.display = p.z < 1 ? 'block' : 'none';
+    el.style.left = `${((p.x + 1) / 2) * r.width}px`;
+    el.style.top = `${((1 - p.y) / 2) * r.height}px`;
+    el.className = `wlabel ${w && w.steers ? 'front' : 'rear'}`;
+    el.textContent = w && w.steers ? 'Depan' : 'Belakang';
+  });
+}
+
+// Tes jalan: maju sebentar dengan roda depan berbelok kiri-kanan, berhenti, kembali ke tempat awal, ulang.
+function startWizardTest() {
+  const a = wizard.actor;
+  stopWizardTest();
+  const drv = createDriver(a);
+  wizard.test = { t: 0, last: 0, wb: drv.wheelbase, len: drv.length, start: { x: a.root.position.x, z: a.root.position.z, yaw: a.root.rotation.y } };
+  orbit.enabled = false;
+}
+function stopWizardTest() {
+  if (!wizard || !wizard.test) return;
+  const { start } = wizard.test;
+  const a = wizard.actor;
+  a.root.position.x = start.x; a.root.position.z = start.z; a.root.rotation.y = start.yaw;
+  resetPose(a.vehicle);
+  wizard.test = null;
+  orbit.enabled = true;
+}
+const _wf = new THREE.Vector3();
+function stepWizardTest(dt) {
+  const t = wizard.test;
+  const a = wizard.actor;
+  const s = a.root.scale.x;
+  t.t += dt;
+  const ph = t.t % 4.4;
+  if (ph < t.last) {          // awal putaran baru: kembali ke posisi awal
+    a.root.position.x = t.start.x; a.root.position.z = t.start.z; a.root.rotation.y = t.start.yaw;
+    resetPose(a.vehicle);
+  }
+  t.last = ph;
+  const driving = ph < 3.2;
+  const speed = driving ? t.len * s * 0.3 : 0;
+  const steer = driving ? 0.45 * Math.sin(ph * 2.2) : 0;
+  a.root.rotation.y += (speed / (t.wb * s)) * Math.tan(steer) * dt;
+  worldForward(a, _wf);
+  a.root.position.x += _wf.x * speed * dt;
+  a.root.position.z += _wf.z * speed * dt;
+  rollWheels(a.vehicle, (speed * dt) / s, steer);
+  // kamera mengejar dari belakang
+  const o = obbOf(a);
+  const span = Math.max(a.size.x, a.size.z) * s;
+  const want = new THREE.Vector3(o.cx, 0, o.cz).addScaledVector(_wf, -(span * 1.3 + 140)).setY(a.size.y * s * 1.2 + 70);
+  camera.position.lerp(want, 1 - Math.exp(-3 * dt));
+  orbit.target.lerp(new THREE.Vector3(o.cx, a.size.y * s * 0.4, o.cz), 1 - Math.exp(-5 * dt));
+}
+
+function renderWizard() {
+  const w = wizard;
+  document.body.classList.toggle('wizard', !!w);
+  wizEl.style.display = w ? 'block' : 'none';
+  if (!w) return;
+  $('wizTitle').textContent = `Atur kendaraan: ${w.actor.name}`;
+  [...$('wizSteps').children].forEach((c, i) => {
+    c.classList.toggle('on', i + 1 === w.step);
+    c.classList.toggle('done', i + 1 < w.step);
+  });
+  $('wizText').textContent = WIZ_TEXT[w.step];
+  $('wizSummary').textContent = vehicleSummary(w.actor);
+  $('wizBack').style.display = w.step > 1 ? '' : 'none';
+  $('wizFlip').style.display = w.step === 2 ? 'none' : '';
+  $('wizRedetect').style.display = w.step === 2 ? '' : 'none';
+  $('wizRetest').style.display = w.step === 3 ? '' : 'none';
+  $('wizNext').textContent = ['', 'Lanjut: roda ›', 'Lanjut: tes jalan ›', 'Sudah benar'][w.step];
+  if (w.step !== 3) { wizMarker.visible = wizMarker.visible && w.step < 3; }
+}
+
+function goWizardStep(n) {
+  if (!wizard) return;
+  stopWizardTest();
+  wizard.step = n;
+  wizMarker.visible = false;
+  $('wizTip').style.display = 'none';
+  if (n === 3) startWizardTest();
+  renderWizard();
+}
+
+function startWizard(a) {
+  if (playing || !a || a.kind !== 'vehicle') return;
+  brickMode = false; pathMode = false; selPart = null; selPoint = null;
+  stopTest();
+  if (selectedId !== a.id) select(a.id);
+  gizmo.detach();
+  pushUndo();                          // satu Ctrl+Z membatalkan seluruh perubahan wizard
+  wizard = { actor: a, step: 1, test: null };
+  focusSelected();
+  renderWizard();
+  renderProps();
+}
+
+function closeWizard() {
+  if (!wizard) return;
+  stopWizardTest();
+  const a = wizard.actor;
+  wizard = null;
+  wizMarker.visible = false;
+  $('wizTip').style.display = 'none';
+  renderWizard();
+  if (actors.has(a.id) && selectedId === a.id && !brickMode && !pathMode) gizmo.attach(a.root);
+  renderProps();
+}
+
+function finishWizard() {
+  const a = wizard.actor;
+  closeWizard();
+  setInfo(`Kendaraan siap: ${vehicleSummary(a)}. Klik Main untuk menyetirnya.`);
+}
+
+$('wizClose').addEventListener('click', closeWizard);
+$('wizBack').addEventListener('click', () => goWizardStep(wizard.step - 1));
+$('wizNext').addEventListener('click', () => { if (wizard.step < 3) goWizardStep(wizard.step + 1); else finishWizard(); });
+$('wizFlip').addEventListener('click', () => {
+  const a = wizard.actor;
+  applyForward(a, OPPOSITE[forwardKey(a)]);
+  if (wizard.step === 3) startWizardTest();
+  renderWizard();
+});
+$('wizRedetect').addEventListener('click', () => { const a = wizard.actor; a.vehicle.cfg = null; a.vehicle.wheels = []; refreshVehicle(a); renderWizard(); });
+$('wizRetest').addEventListener('click', startWizardTest);
+
+// ---------------------------------------------------------------- HUD Main (R2): speedometer, kartu kendaraan, kamera, jeda
+let paused = false;
+let playT0 = 0;
+let lastVehSig = '';
+let lastCamSig = '';
+const KMH = 0.09;                    // LDU per detik -> km/jam tampilan (26 stud/detik jadi ±47 km/jam)
+const CAM_ICONS = {
+  tps: 'M4 17l3-9h10l3 9M7 8l1-3h8l1 3M8 17v2M16 17v2',
+  side: 'M3 15h18l-2-5H8l-2 3zM7 15v2M17 15v2',
+  top: 'M12 3v18M3 12h18M7 7l10 10M17 7L7 17',
+  bumper: 'M4 14l2-5h12l2 5v3H4zM8 14h8',
+  cockpit: 'M12 5a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM12 9v3l2 2',
+  orbit: 'M21 12a9 9 0 1 1-3-6.7M21 4v5h-5',
+  fly: 'M4 12l16-8-6 16-2-7z',
+  fixed: 'M12 21s-6-5.2-6-10a6 6 0 0 1 12 0c0 4.8-6 10-6 10zM12 8a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+};
+
+// Busur speedometer 270 derajat (dari kiri-bawah lewat atas ke kanan-bawah), panjang busur dinormalkan ke 100.
+(function drawGauge() {
+  const cx = 110; const cy = 105; const r = 80;
+  const pt = (deg) => `${(cx + r * Math.cos((deg * Math.PI) / 180)).toFixed(1)} ${(cy + r * Math.sin((deg * Math.PI) / 180)).toFixed(1)}`;
+  const d = `M${pt(135)} A${r} ${r} 0 1 1 ${pt(405)}`;
+  $('speedoBg').setAttribute('d', d);
+  $('speedoArc').setAttribute('d', d);
+}());
+
+function buildCamPicker() {
+  const box = $('camButtons');
+  box.textContent = '';
+  rig.modes(cameras).forEach((id) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'camBtn';
+    b.dataset.mode = id;
+    const label = id.startsWith('fixed:') ? (cameras[Number(id.slice(6))] || {}).name || 'Kamera tetap' : rig.labelOf(id);
+    b.title = label;
+    b.setAttribute('aria-label', label);
+    const base = id.startsWith('fixed:') ? 'fixed' : id;
+    b.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${CAM_ICONS[base]}"/></svg>${base === 'fixed' ? `<span class="n">${Number(id.slice(6)) + 1}</span>` : ''}`;
+    b.addEventListener('click', () => { rig.setMode(id, cameras); lastCamSig = ''; b.blur(); });
+    box.appendChild(b);
+  });
+  lastCamSig = '';
+}
+
+function vehicleState(v) {
+  if (v === player) return manual.has(v.id) || !hasPath(v) ? 'Kamu menyetir' : 'Kamu, jalur otomatis';
+  return runners.has(v.id) ? 'Jalur otomatis' : 'Diam';
+}
+const swatchOf = (v) => v.color || '#f7d44c';
+
+function renderHud(view, input, auto, driving, modeText) {
+  const kmh = Math.abs(view.speed) * KMH;
+  const cruiseKmh = view.length * player.root.scale.x * 0.7 * speedMul * KMH;
+  const gaugeMax = Math.max(60, Math.ceil((cruiseKmh * 1.7) / 20) * 20);
+  $('speedoArc').setAttribute('stroke-dashoffset', String(100 * (1 - Math.min(1, kmh / gaugeMax))));
+  $('speedoVal').textContent = String(Math.round(kmh));
+  const badges = [];
+  if (!auto && driving && input.brake) badges.push(['Rem', 'bad']);
+  else if (!auto && driving && input.boost && input.fwd) badges.push(['Ngebut', 'warn']);
+  else if (!auto && driving && input.fwd > 0) badges.push(['Gas', 'go']);
+  else if (!auto && driving && input.fwd < 0) badges.push(['Mundur', 'warn']);
+  else if (auto) badges.push(['Otomatis', 'go']);
+  else badges.push(['Santai', '']);
+  $('speedoBadges').innerHTML = badges.map(([t, c]) => `<span class="chip ${c}">${t}</span>`).join('');
+
+  // kartu kendaraan aktif (kiri atas)
+  $('hudSwatch').style.background = swatchOf(player);
+  $('hudName').textContent = player.name;
+  const chips = [[vehicleState(player), auto ? 'go' : '']];
+  if (pathRec) chips.push([`Merekam jalur: ${pathRec.pts.length} titik`, 'bad']);
+  else if (pendingPath.has(player.id)) chips.push(['Jalur baru siap', 'go']);
+  if (speedMul !== 1) chips.push([`Kecepatan x${speedMul.toFixed(2)}`, 'warn']);
+  if (audio.muted) chips.push(['Suara mati', 'bad']);
+  if (showColliders) chips.push(['Kotak tabrakan', '']);
+  $('hudChips').innerHTML = chips.map(([t, c]) => `<span class="chip ${c}">${t}</span>`).join('');
+
+  // pemilih kamera
+  const camSig = `${rig.mode}|${cameras.length}`;
+  if (camSig !== lastCamSig) {
+    if (cameras.length !== (lastCamSig.split('|')[1] | 0) || !$('camButtons').children.length) buildCamPicker();
+    lastCamSig = camSig;
+    [...$('camButtons').children].forEach((b) => b.classList.toggle('on', b.dataset.mode === rig.mode));
+    $('camLabel').innerHTML = `Kamera: <b style="font-weight:600">${rig.label(cameras)}</b> &middot; tekan <b style="font-weight:600">C</b> untuk ganti`;
+  }
+
+  // kartu kendaraan bawah-kiri (dibangun ulang hanya bila berubah)
+  const list = vehicles();
+  const sig = list.map((v) => `${v.id}:${v === player ? 1 : 0}:${vehicleState(v)}`).join('|');
+  if (sig !== lastVehSig) {
+    lastVehSig = sig;
+    const box = $('vehcards');
+    box.textContent = '';
+    list.slice(0, 9).forEach((v, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `vcard${v === player ? ' on' : ''}`;
+      b.innerHTML = `<div class="top"><span class="no">${i + 1}</span><span class="sw" style="background:${swatchOf(v)}"></span></div><div class="nm"></div><div class="st">${vehicleState(v)}</div>`;
+      b.querySelector('.nm').textContent = v.name;
+      b.addEventListener('click', () => { switchPlayer(v); lastVehSig = ''; b.blur(); });
+      box.appendChild(b);
+    });
+  }
+}
+
+function setPaused(on) {
+  if (!playing || paused === on) return;
+  paused = on;
+  keys.clear();
+  $('pause').style.display = on ? 'grid' : 'none';
+  if (audio.ctx) { if (on) audio.ctx.suspend(); else audio.ctx.resume(); }
+  if (on) {
+    const sec = (performance.now() - playT0) / 1000;
+    $('pauseTime').textContent = `Waktu main ${pad2(sec / 60)}:${pad2(sec % 60)}`;
+    $('pauseCount').textContent = `${vehicles().length} kendaraan · ${actors.size} model`;
+    $('pSound').textContent = audio.muted ? 'Suara: bisu' : 'Suara: nyala';
+    $('pSound').classList.toggle('on', !audio.muted);
+    $('pShadow').classList.toggle('on', look.shadows !== false);
+    $('pAO').classList.toggle('on', !!look.ao);
+    $('pAO').disabled = logDepth;
+    $('pResume').focus();
+  }
+}
+
+// Mengulang dari awal: semua actor ke tata letak saat Main dimulai, pengemudi dan jalur dimulai lagi.
+function restartPlay() {
+  setPaused(false);
+  pathRec = null; pendingPath.clear();
+  restore(playSnap);
+  select(null);                       // restore memilih ulang actor; di Main tidak boleh ada gizmo
+  drivers.clear(); runners.clear(); manual.clear(); everRan.clear(); passState.clear(); playStarts.clear();
+  vehicles().forEach((v) => { if (hasPath(v)) playStarts.set(v.id, { x: v.root.position.x, z: v.root.position.z }); });
+  playT0 = performance.now();
+  rig.reset();
+  lastVehSig = '';
+  setInfo('Dimulai dari awal.');
+}
+
+$('pResume').addEventListener('click', () => setPaused(false));
+$('pBangun').addEventListener('click', () => exitPlay());
+$('pSave').addEventListener('click', () => exitPlay(true));
+$('pRestart').addEventListener('click', restartPlay);
+$('pSound').addEventListener('click', () => {
+  audio.muted = !audio.muted;
+  $('pSound').textContent = audio.muted ? 'Suara: bisu' : 'Suara: nyala';
+  $('pSound').classList.toggle('on', !audio.muted);
+});
+$('pShadow').addEventListener('click', () => { setLook({ shadows: look.shadows === false }); $('pShadow').classList.toggle('on', look.shadows !== false); });
+$('pAO').addEventListener('click', () => { setLook({ ao: !look.ao }); $('pAO').classList.toggle('on', !!look.ao); });
+
+// ---------------------------------------------------------------- mode (tab) dan petunjuk tombol
+const HINTS = {
+  bangun: [['WASD', 'geser kamera'], ['Q E', 'putar kamera'], ['Roda', 'zoom'], ['Klik', 'pilih'], ['1 2 3', 'alat'], ['Ctrl D', 'duplikat'], ['Home', 'lihat semua']],
+  main: [['WASD', 'jalan'], ['Spasi', 'rem'], ['Shift', 'ngebut'], ['H', 'klakson'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
+};
+function setModeTabs() {
+  $('tabBangun').classList.toggle('on', !playing);
+  $('tabMain').classList.toggle('on', playing);
+  $('tabBangun').setAttribute('aria-pressed', String(!playing));
+  $('tabMain').setAttribute('aria-pressed', String(playing));
+  const box = $('hintItems');
+  box.textContent = '';
+  (playing ? HINTS.main : HINTS.bangun).forEach(([key, text]) => {
+    const item = document.createElement('div');
+    item.className = 'hintItem';
+    const cap = document.createElement('span');
+    cap.className = 'keycap';
+    cap.textContent = key;
+    item.append(cap, document.createTextNode(text));
+    box.appendChild(item);
+  });
+}
+$('tabBangun').addEventListener('click', () => { if (playing) exitPlay(); });
+$('tabMain').addEventListener('click', () => { if (!playing) enterPlay(); });
+$('settingsBtn').addEventListener('click', () => {
+  document.body.classList.toggle('settings');
+  $('settingsBtn').classList.toggle('on', document.body.classList.contains('settings'));
+});
+
+// ---------------------------------------------------------------- layar sambutan
+const WELCOME_KEY = 'kotaBrickWelcome';
+function welcomeWanted() { try { return localStorage.getItem(WELCOME_KEY) !== 'off'; } catch { return true; } }
+function showWelcome() { $('welcomeAgain').checked = welcomeWanted(); $('welcome').style.display = 'grid'; }
+function closeWelcome() {
+  try { localStorage.setItem(WELCOME_KEY, $('welcomeAgain').checked ? 'on' : 'off'); } catch { /* tanpa penyimpanan */ }
+  $('welcome').style.display = 'none';
+}
+
+// Kota contoh dari model bawaan: kafe, sebuah mobil yang sudah menjadi kendaraan, dan truk.
+async function loadSample() {
+  const items = [
+    ['10182-1 - Cafe Corner.mpd', 'Cafe Corner', { x: -520, z: -60, yaw: 0 }, false],
+    ['10220 - Volkswagen T1 Camper Van.mpd', 'Camper Van', { x: 160, z: 260, yaw: 0 }, true],
+    ['10156-1 - LEGO Truck.mpd', 'Truk', { x: 520, z: -220, yaw: -30 }, false],
+  ];
+  try {
+    for (let i = 0; i < items.length; i += 1) {
+      const [file, label, pos, vehicle] = items[i];
+      setBusy(`Memuat contoh ${i + 1} dari ${items.length}: ${label}...`);
+      const res = await fetch(`models/${encodeURIComponent(file)}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status} untuk ${file}`);
+      await addModelFromText(await res.text(), label);
+      const a = [...actors.values()].pop();
+      if (!a) throw new Error(`${label} gagal dimuat`);
+      a.root.position.set(pos.x, 0, pos.z);
+      a.root.rotation.y = THREE.MathUtils.degToRad(pos.yaw);
+      if (vehicle) setActorKind(a, 'vehicle');   // dipasang setelah posisi supaya pivot tidak menggeser tempatnya
+    }
+    select(null);
+    frameAll();
+    setInfo('Kota contoh siap. Klik mobil untuk memilihnya, lalu tekan Main untuk menyetir.');
+  } catch (err) {
+    console.error(err);
+    setInfo(`Kota contoh gagal dimuat: ${err.message || err}`);
+  } finally {
+    setBusy('');
+  }
+}
+$('welcomeSample').addEventListener('click', () => { closeWelcome(); loadSample(); });
+$('welcomeEmpty').addEventListener('click', closeWelcome);
+$('welcomeOpen').addEventListener('click', () => { closeWelcome(); $('sceneInput').click(); });
+$('helpWelcome').addEventListener('click', () => { $('help').style.display = 'none'; showWelcome(); });
+window.addEventListener('blur', () => keys.clear());
+window.addEventListener('keyup', (e) => { if (playing) { playKey(e, false); if (e.key === ' ') e.preventDefault(); } });
+renderer.domElement.addEventListener('wheel', (e) => {
+  if (!playing) return;
+  e.preventDefault();
+  rig.wheel(e.deltaY);
+}, { passive: false });
+// Seret mouse di Play = lihat sekeliling (TPS/bumper/kokpit/orbit/terbang).
+let lookDrag = null;
+renderer.domElement.addEventListener('pointerdown', (e) => { if (playing) lookDrag = { x: e.clientX, y: e.clientY }; });
+window.addEventListener('pointermove', (e) => {
+  if (!playing || !lookDrag) return;
+  rig.drag(e.clientX - lookDrag.x, e.clientY - lookDrag.y);
+  lookDrag = { x: e.clientX, y: e.clientY };
+});
+window.addEventListener('pointerup', () => { lookDrag = null; });
+
+// ---------------------------------------------------------------- jalur (waypoint)
+// Jalur digambar di tanah untuk kendaraan terpilih (tombol "Gambar jalur"): klik tanah menambah
+// titik, seret titik memindahkannya, Delete menghapus titik terpilih. Titik awal = posisi
+// kendaraan, jadi jalur selalu bermula dari tempat kendaraan diletakkan.
+const pathGroup = new THREE.Group();
+scene.add(pathGroup);
+const pathVis = new Map();          // id actor -> { group, sig }
+const playStarts = new Map();       // posisi awal tiap kendaraan berjalur saat Play dimulai
+const runners = new Map();          // id actor -> pelari jalur
+const manual = new Set();           // kendaraan berjalur yang sedang disetir pemain
+const everRan = new Set();
+let showPathsPlay = false;
+let lastHudWrite = 0;
+let lastBrakeSound = 0;
+const passState = new Map();    // id kendaraan -> { prev, vel, until } untuk memperkirakan saat terdekat dengan kamera
+let passCam = { prev: null, vel: new THREE.Vector3() };
+
+// "Kendaraan lewat": bila sebuah kendaraan akan melintas dekat kamera dalam waktu singkat, putar rekaman
+// lewat (Doppler) yang puncaknya diselaraskan dengan saat terdekat. Terasa hidup terutama dengan kamera tetap.
+function updatePassBy(dt) {
+  if (dt <= 0 || !audio.ready) return;
+  const camPos = camera.position;
+  if (passCam.prev) passCam.vel.lerp(new THREE.Vector3().subVectors(camPos, passCam.prev).divideScalar(dt), 0.3);
+  passCam.prev = camPos.clone();
+  const right = new THREE.Vector3(1, 0, 0).applyQuaternion(camera.quaternion);
+  const now = performance.now() / 1000;
+  vehicles().forEach((v) => {
+    const kind = passKind(v.audio.preset);
+    const pos = new THREE.Vector3(v.root.position.x, 0, v.root.position.z);
+    let st = passState.get(v.id);
+    if (!st) { st = { prev: pos.clone(), vel: new THREE.Vector3(), until: 0 }; passState.set(v.id, st); return; }
+    st.vel.lerp(new THREE.Vector3().subVectors(pos, st.prev).divideScalar(dt), 0.25);
+    st.prev.copy(pos);
+    if (!kind || now < st.until) return;
+    // gerak relatif terhadap kamera pada bidang tanah
+    const rel = new THREE.Vector3(pos.x - camPos.x, 0, pos.z - camPos.z);
+    const vr = new THREE.Vector3(st.vel.x - passCam.vel.x, 0, st.vel.z - passCam.vel.z);
+    const sp2 = vr.lengthSq();
+    if (sp2 < 90 * 90) return;                        // terlalu pelan (atau ikut bergerak bersama kamera)
+    const t = -rel.dot(vr) / sp2;                      // detik menuju terdekat
+    const peak = PASSBY[kind].peak;
+    if (t <= 0.05 || t > peak + 0.05) return;
+    const closest = rel.clone().addScaledVector(vr, t);
+    const dmin = closest.length();
+    if (dmin > 700) return;
+    st.until = now + 6;                                // jeda antar-efek untuk kendaraan yang sama
+    audio.passBy(v.id, v.audio.preset, {
+      offset: Math.max(0, peak - t),
+      gain: THREE.MathUtils.clamp(1 - dmin / 950, 0.3, 1),
+      pan: THREE.MathUtils.clamp((closest.dot(right) / 350) * 0.8, -0.8, 0.8),
+    });
+  });
+}
+let dragPoint = null;
+const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+
+const hasPath = (a) => a.kind === 'vehicle' && !!a.path && a.path.points.length > 0;
+const defaultPathSpeed = (a) => Math.max(3, Math.round((Math.max(a.size.x, a.size.z) * a.root.scale.x * 0.4) / 20));
+function ensurePath(a) {
+  if (!a.path) a.path = { ...PATH_DEFAULTS, points: [], speed: defaultPathSpeed(a) };
+  return a.path;
+}
+const pathOrigin = (a) => (playing && playStarts.get(a.id)) || { x: a.root.position.x, z: a.root.position.z };
+
+function groundPoint(e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  return raycaster.ray.intersectPlane(groundPlane, new THREE.Vector3());
+}
+function snapXZ(v) {
+  const s = Number($('snap').value) || 1;
+  return [Math.round(v.x / s) * s, Math.round(v.z / s) * s];
+}
+
+function setPathMode(on) {
+  if (on) openSecs.add('path');
+  const a = actors.get(selectedId);
+  pathMode = !!(on && a && a.kind === 'vehicle');
+  brickMode = false;
+  selPart = null;
+  selPoint = null;
+  stopTest();
+  if (a && !pathMode) gizmo.attach(a.root); else gizmo.detach();
+  renderProps();
+}
+
+function addPathPoint(a, pt) {
+  pushUndo();
+  const path = ensurePath(a);
+  path.points.push(pt);
+  selPoint = path.points.length - 1;
+  renderProps();
+}
+
+function removePathPoint(a, i) {
+  if (!a.path || i === null || !a.path.points[i]) return;
+  pushUndo();
+  a.path.points.splice(i, 1);
+  selPoint = null;
+  renderProps();
+}
+
+// Titik jalur terdekat dengan kursor (dalam piksel layar); lebih mudah dikena daripada bola 3D.
+function pickMarker(e) {
+  const a = actors.get(selectedId);
+  if (!a || !a.path) return null;
+  const r = renderer.domElement.getBoundingClientRect();
+  let best = null;
+  let bestD = 18;
+  a.path.points.forEach((p, i) => {
+    const v = new THREE.Vector3(p[0], 10, p[1]).project(camera);
+    if (v.z > 1) return;
+    const d = Math.hypot(e.clientX - (r.left + ((v.x + 1) / 2) * r.width), e.clientY - (r.top + ((1 - v.y) / 2) * r.height));
+    if (d < bestD) { bestD = d; best = i; }
+  });
+  return best;
+}
+
+// Ditangkap di tahap capture pada kontainer viewport supaya OrbitControls dan gizmo di canvas
+// tidak ikut memutar kamera saat sebuah titik diseret.
+viewportEl.addEventListener('pointerdown', (e) => {
+  if (!pathMode || playing || e.button !== 0) return;
+  const i = pickMarker(e);
+  if (i === null) return;
+  pushUndo();
+  selPoint = i;
+  dragPoint = i;
+  orbit.enabled = false;
+  e.stopPropagation();
+  e.preventDefault();
+  renderProps();
+}, true);
+window.addEventListener('pointermove', (e) => {
+  if (dragPoint === null) return;
+  const a = actors.get(selectedId);
+  const g = groundPoint(e);
+  if (a && a.path && g) a.path.points[dragPoint] = snapXZ(g);
+});
+window.addEventListener('pointerup', () => {
+  if (dragPoint === null) return;
+  dragPoint = null;
+  orbit.enabled = !playing;
+});
+
+function disposeVis(v) {
+  v.group.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) o.material.dispose(); });
+  pathGroup.remove(v.group);
+}
+
+// Garis jalur (sudah dibulatkan di tikungan) dan penanda titik. Dibangun ulang hanya saat
+// tanda-tangannya berubah.
+function updatePathVisuals() {
+  actors.forEach((a) => {
+    const show = hasPath(a) && (!playing || showPathsPlay);
+    let v = pathVis.get(a.id);
+    if (!show) { if (v) { disposeVis(v); pathVis.delete(a.id); } return; }
+    const o = pathOrigin(a);
+    const sel = a.id === selectedId;
+    const sig = JSON.stringify([a.path.points, a.path.mode, a.path.radius, o.x, o.z, sel, selPoint, pathMode]);
+    if (v && v.sig === sig) return;
+    if (v) disposeVis(v);
+    const group = new THREE.Group();
+    const curve = buildCurve(o, a.path.points, a.path.mode, a.path.radius);
+    if (curve) {
+      const geo = new THREE.BufferGeometry().setFromPoints(curve.pts.map((p) => new THREE.Vector3(p.x, 5, p.z)));
+      group.add(new THREE.Line(geo, new THREE.LineBasicMaterial({ color: sel ? 0xff8a00 : 0x2fb7d6 })));
+    }
+    if (sel && !playing) {
+      [[o.x, o.z, -1], ...a.path.points.map((p, i) => [p[0], p[1], i])].forEach(([x, z, i]) => {
+        const color = i === -1 ? 0x35d07f : (i === selPoint ? 0xffffff : 0xffd400);
+        const m = new THREE.Mesh(new THREE.SphereGeometry(i === selPoint ? 20 : 14, 12, 8),
+          new THREE.MeshBasicMaterial({ color, depthTest: false }));
+        m.position.set(x, 10, z);
+        m.renderOrder = 10;
+        group.add(m);
+      });
+    }
+    pathGroup.add(group);
+    pathVis.set(a.id, { group, sig });
+  });
+  pathVis.forEach((v, id) => { if (!actors.has(id)) { disposeVis(v); pathVis.delete(id); } });
+}
+
+function bindPathPanel(a) {
+  const pp = a.path || { ...PATH_DEFAULTS, speed: defaultPathSpeed(a), points: [] };
+  $('pathSpeed').value = pp.speed;
+  $('pathModeSel').value = pp.mode;
+  $('pathDelay').value = pp.delay;
+  $('pathRadius').value = pp.radius;
+  $('pathInfo').textContent = a.path && a.path.points.length
+    ? `${a.path.points.length} titik. Titik hijau = awal (posisi kendaraan). Kendaraan lain bergerak sendiri saat Main.`
+    : 'Belum ada jalur. Klik "Gambar jalur", lalu klik tanah untuk menambah titik.';
+  $('pathToggle').addEventListener('click', () => setPathMode(!pathMode));
+  $('pathLast').addEventListener('click', () => {
+    if (!a.path || !a.path.points.length) return;
+    pushUndo(); a.path.points.pop(); selPoint = null; renderProps();
+  });
+  $('pathClear').addEventListener('click', () => {
+    if (!a.path) return;
+    pushUndo(); a.path = null; selPoint = null; renderProps();
+  });
+  const bind = (id, key, read) => $(id).addEventListener('change', () => { pushUndo(); ensurePath(a)[key] = read(); });
+  bind('pathSpeed', 'speed', () => Math.max(1, Number($('pathSpeed').value) || 1));
+  bind('pathModeSel', 'mode', () => $('pathModeSel').value);
+  bind('pathDelay', 'delay', () => Math.max(0, Number($('pathDelay').value) || 0));
+  bind('pathRadius', 'radius', () => Math.max(0, Number($('pathRadius').value) || 0));
+}
+
+// ---------------------------------------------------------------- suara (pustaka + panel)
+function formatBytes(n) { return n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`; }
+
+function refreshSounds() {
+  const ul = $('soundList');
+  ul.textContent = '';
+  let total = 0;
+  soundLib.forEach((snd, id) => {
+    const size = Math.round((snd.data.length * 3) / 4);
+    total += size;
+    const li = document.createElement('li');
+    const name = document.createElement('span');
+    name.textContent = `${snd.name} (${formatBytes(size)})`;
+    name.title = snd.name;
+    const play = document.createElement('button');
+    play.textContent = '▶'; play.title = 'Dengarkan';
+    play.addEventListener('click', () => { new Audio(`data:${snd.mime};base64,${snd.data}`).play().catch(() => {}); });
+    const del = document.createElement('button');
+    del.textContent = 'x'; del.className = 'danger'; del.title = 'Hapus dari pustaka';
+    del.addEventListener('click', () => {
+      soundLib.delete(id);
+      actors.forEach((a) => SLOTS.forEach(([k]) => { if (a.audio[k] === id) a.audio[k] = null; }));
+      audio.setLibrary(soundLib);
+      refreshSounds();
+      renderProps();
+    });
+    li.append(name, play, del);
+    ul.appendChild(li);
+  });
+  $('soundHint').style.display = soundLib.size ? 'none' : 'block';
+  $('soundTotal').textContent = soundLib.size
+    ? `Total ${formatBytes(total)}${total > 20 * 1048576 ? ' - besar: file scene ikut membengkak' : ''}`
+    : '';
+}
+
+function readAsBase64(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result).split(',')[1] || '');
+    fr.onerror = () => reject(fr.error);
+    fr.readAsDataURL(file);
+  });
+}
+
+async function addSounds(files) {
+  for (const file of files) {
+    if (!/^audio\//.test(file.type) && !/\.(mp3|wav|ogg|m4a|aac|flac)$/i.test(file.name)) {
+      setInfo(`${file.name} bukan berkas audio.`);
+      continue;
+    }
+    const id = `snd${soundCounter++}`;
+    soundLib.set(id, { name: file.name.replace(/\.[^.]+$/, ''), mime: file.type || 'audio/mpeg', data: await readAsBase64(file) });
+    setInfo(`Suara "${soundLib.get(id).name}" ditambahkan ke pustaka.`);
+  }
+  audio.setLibrary(soundLib);
+  refreshSounds();
+  renderProps();
+}
+
+function bindAudioPanel(a) {
+  const au = a.audio;
+  $('aPreset').value = au.preset;
+  // Pilihan tiap slot: bawaan sesuai jenis (otomatis), sintetis/tanpa, semua suara bawaan, lalu unggahanmu.
+  const fill = (slot, extraValue, extraLabel) => {
+    const sel = $(`a_${slot}`);
+    const own = [...soundLib].map(([id, s]) => `<option value="${id}">${s.name}</option>`).join('');
+    sel.innerHTML = '<option value="">Bawaan (sesuai jenis)</option>'
+      + `<option value="${extraValue}">${extraLabel}</option>`
+      + `<optgroup label="Suara bawaan">${Object.entries(BUILTIN).map(([id, s]) => `<option value="${id}">${s.name}</option>`).join('')}</optgroup>`
+      + (own ? `<optgroup label="Unggahanmu">${own}</optgroup>` : '');
+    const cur = au[slot];
+    sel.value = cur && [...sel.options].some((o) => o.value === cur) ? cur : '';
+    sel.addEventListener('change', () => { pushUndo(); stopPreview(); au[slot] = sel.value || null; });
+  };
+  fill('engine', 'synth', 'Sintetis (osilator)');
+  fill('idle', 'none', 'Tanpa idle');
+  fill('horn', 'synth', 'Nada sintetis');
+  fill('brake', 'synth', 'Nada sintetis');
+  const pitch = au.pitch || (PRESETS[au.preset] ? PRESETS[au.preset].pitch : [1, 1]);
+  $('aVol').value = au.volume;
+  $('aPitch0').value = pitch[0];
+  $('aPitch1').value = pitch[1];
+  $('aPreset').addEventListener('change', () => {
+    pushUndo(); stopPreview();
+    au.preset = $('aPreset').value;
+    au.pitch = null;
+    renderProps();
+  });
+  $('aVol').addEventListener('change', () => { pushUndo(); au.volume = THREE.MathUtils.clamp(Number($('aVol').value) || 0, 0, 2); });
+  const pitchChanged = () => {
+    pushUndo();
+    const lo = Number($('aPitch0').value);
+    const hi = Number($('aPitch1').value);
+    au.pitch = lo > 0 && hi > 0 ? [lo, hi] : null;
+  };
+  $('aPitch0').addEventListener('change', pitchChanged);
+  $('aPitch1').addEventListener('change', pitchChanged);
+  $('aTest').addEventListener('click', async () => {
+    if (previewing) { stopPreview(); return; }
+    audio.setLibrary(soundLib);
+    const ok = await audio.preview(au);
+    if (!ok) { setInfo('Jenis suara "Tanpa suara" tidak punya bunyi untuk dites.'); return; }
+    previewing = true;
+    $('aTest').classList.add('on');
+    $('aTest').textContent = 'Hentikan tes suara';
+  });
+  $('aInfo').textContent = PRESETS[au.preset]
+    ? 'Tes suara menaikkan lalu menurunkan putaran mesin tiap 4 detik. "Bawaan" memakai suara sesuai jenis kendaraan; unggah suaramu sendiri untuk menggantinya.'
+    : 'Kendaraan ini diam (tanpa suara).';
+}
+
+function stopPreview() {
+  audio.stopPreview();
+  previewing = false;
+  const b = $('aTest');
+  if (b) { b.classList.remove('on'); b.textContent = 'Tes suara'; }
+}
+
+$('soundAdd').addEventListener('click', () => $('soundInput').click());
+$('soundInput').addEventListener('change', (e) => { addSounds([...e.target.files]); e.target.value = ''; });
+
+// ---------------------------------------------------------------- kamera tetap (daftar)
+function refreshCameras() {
+  const ul = $('camList');
+  ul.textContent = '';
+  cameras.forEach((c) => {
+    const li = document.createElement('li');
+    const name = document.createElement('input');
+    name.type = 'text'; name.value = c.name; name.className = 'camName';
+    name.addEventListener('change', () => { c.name = name.value.trim() || c.name; });
+    const follow = document.createElement('label');
+    follow.className = 'camFollow';
+    follow.title = 'Kamera menoleh mengikuti kendaraan';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = c.follow;
+    cb.addEventListener('change', () => { c.follow = cb.checked; });
+    follow.append(cb, ' ikuti');
+    const go = document.createElement('button');
+    go.textContent = 'Lihat'; go.title = 'Pindah ke sudut pandang ini';
+    go.addEventListener('click', () => {
+      camera.position.fromArray(c.pos);
+      orbit.target.fromArray(c.target);
+      camera.fov = c.fov; camera.updateProjectionMatrix();
+    });
+    const del = document.createElement('button');
+    del.textContent = 'x'; del.className = 'danger'; del.title = 'Hapus kamera';
+    del.addEventListener('click', () => { cameras.splice(cameras.indexOf(c), 1); refreshCameras(); });
+    li.append(name, follow, go, del);
+    ul.appendChild(li);
+  });
+  $('camHint').style.display = cameras.length ? 'none' : 'block';
+}
+function saveCamera() {
+  cameras.push({
+    id: `c${camCounter++}`, name: `Kamera ${cameras.length + 1}`,
+    pos: camera.position.toArray(), target: orbit.target.toArray(), follow: true, fov: camera.fov,
+  });
+  refreshCameras();
+  setInfo(`Kamera ${cameras.length} disimpan. Di mode Main, tombol C berpindah antar kamera.`);
+}
+$('camSave').addEventListener('click', saveCamera);
+
+// ---------------------------------------------------------------- rekam video
+const recorder = new Recorder();
+let recording = false;          // true selama merekam atau hitung mundur: sembunyikan alat bantu 3D
+let recTimer = null;
+let recCounting = false;
+let recAspect = null;          // rasio yang dipakai selama merekam ("bebas" dipetakan ke 16:9 atau 9:16)
+let recSession = 0;            // membedakan hitung mundur yang dibatalkan dari yang baru dimulai
+let lastRecording = null;
+
+// Kotak bingkai (piksel CSS) di dalam viewport; "bebas" = seluruh viewport.
+function frameRectCss(kind = $('aspect').value) {
+  const W = viewportEl.clientWidth;
+  const H = viewportEl.clientHeight;
+  if (kind === 'free') return { x: 0, y: 0, w: W, h: H };
+  const [aw, ah] = kind.split(':').map(Number);
+  let w = W;
+  let h = (W * ah) / aw;
+  if (h > H) { h = H; w = (H * aw) / ah; }
+  return { x: (W - w) / 2, y: (H - h) / 2, w, h };
+}
+
+// Potongan kanvas renderer (piksel buffer) yang dimasukkan ke video.
+function cropRect() {
+  const cv = renderer.domElement;
+  const kx = cv.width / viewportEl.clientWidth;
+  const ky = cv.height / viewportEl.clientHeight;
+  const f = frameRectCss(recAspect || undefined);
+  return { sx: f.x * kx, sy: f.y * ky, sw: f.w * kx, sh: f.h * ky };
+}
+
+function setRecordingVisuals(on) {
+  recording = on;
+  if (on) gizmo.detach();
+  else {
+    const a = actors.get(selectedId);
+    if (a && !brickMode && !pathMode && !playing) gizmo.attach(a.root);
+  }
+  syncHelperVisibility();
+  // Bingkai tetap terlihat saat merekam dan menutup area di luarnya (yang tidak digambar ulang) dengan gelap pekat.
+  document.body.classList.toggle('recording', on);
+  document.body.classList.toggle('hudhidden', on && $('recHideHud').checked);
+  $('recBtn').classList.toggle('rec', on);
+  $('aspect').disabled = on;
+}
+
+const pad2 = (n) => String(Math.floor(n)).padStart(2, '0');
+function updateRecLabel() {
+  const s = recorder.elapsed / 1000;
+  $('recBtn').textContent = `■ Berhenti ${pad2(s / 60)}:${pad2(s % 60)}`;
+}
+
+async function countdown(n) {
+  const el = $('countdown');
+  for (let i = n; i > 0; i -= 1) {
+    el.textContent = String(i);
+    el.style.display = 'grid';
+    await new Promise((r) => setTimeout(r, 1000));
+    if (!recCounting) break;
+  }
+  el.style.display = 'none';
+}
+
+async function startRecording() {
+  if (recording || recCounting) return;
+  const session = ++recSession;
+  try {
+    // Suara kendaraan: konteks audio harus dinyalakan dari gestur pengguna ini.
+    await audio.start();
+    audio.setLibrary(soundLib);
+    const res = Number($('recRes').value);
+    // "Bebas" mengikuti bentuk jendela (mis. 2460x1080) sehingga video sangat lebar dan berat di-encode.
+    // Selama merekam dipakai bingkai baku: 16:9 untuk jendela lebar, 9:16 untuk jendela tegak.
+    recAspect = $('aspect').value === 'free'
+      ? (viewportEl.clientWidth >= viewportEl.clientHeight ? '16:9' : '9:16')
+      : $('aspect').value;
+    if ($('aspect').value === 'free') { $('aspect').value = recAspect; updateFrame(); }
+    const size = outputSize(recAspect, res, viewportEl.clientWidth, viewportEl.clientHeight);
+    const f = frameRectCss(recAspect);
+    // Kerapatan piksel dibuat tepat cukup untuk bingkai (bukan seluruh jendela), dan hanya area bingkai
+    // yang diarsir (scissor): area di luar bingkai tidak dihitung GPU. Tidak dipakai bersama AO.
+    const want = Math.max(size.w / f.w, size.h / f.h);
+    renderer.setPixelRatio(THREE.MathUtils.clamp(want, 1, 2));
+    renderer.setSize(viewportEl.clientWidth, viewportEl.clientHeight, false);
+    if (!look.ao) {
+      renderer.setScissorTest(true);
+      renderer.setScissor(f.x, viewportEl.clientHeight - f.y - f.h, f.w, f.h);
+    }
+    if ($('recCountdown').checked) {
+      recCounting = true;
+      setRecordingVisuals(true);
+      $('recBtn').textContent = 'Batal (siap-siap)';
+      await countdown(3);
+      if (!recCounting || session !== recSession) {   // dibatalkan saat hitung mundur
+        if (session === recSession) endRecordingState();
+        return;
+      }
+      recCounting = false;
+    } else {
+      setRecordingVisuals(true);
+    }
+    if ($('recHideGrid').checked) grid.visible = false;
+    recorder.start({
+      source: renderer.domElement, getCrop: cropRect, w: size.w, h: size.h,
+      fps: Number($('recFps').value), mbps: Number($('recMbps').value), audioStream: audio.stream, format: $('recFormat').value,
+    });
+    recTimer = setInterval(updateRecLabel, 250);
+    updateRecLabel();
+    setInfo(`Merekam ${size.w}x${size.h}, ${$('recFps').value} fps${recorder.hasAudio ? ' dengan suara' : ''}. Tekan R untuk berhenti.`);
+  } catch (err) {
+    console.error(err);
+    recCounting = false;
+    endRecordingState();
+    setInfo(`Gagal merekam: ${err.message || err}`);
+  }
+}
+
+function endRecordingState() {
+  clearInterval(recTimer);
+  recCounting = false;
+  $('countdown').style.display = 'none';
+  grid.visible = !!look.grid;
+  renderer.setScissorTest(false);
+  recAspect = null;
+  setRecordingVisuals(false);
+  applyPixelRatio();
+  $('recBtn').textContent = '● Rekam';
+}
+
+async function stopRecording() {
+  if (recCounting) { recCounting = false; recSession += 1; endRecordingState(); return; }
+  if (!recorder.active) return;
+  const result = await recorder.stop();
+  endRecordingState();
+  if (!result || !result.blob.size) { setInfo('Rekaman kosong.'); return; }
+  lastRecording = result;
+  const ext = /mp4/.test(result.mime) ? 'mp4' : 'webm';
+  const d = new Date();
+  const name = `kota-${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}.${ext}`;
+  const url = URL.createObjectURL(result.blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+  // Laju frame sebenarnya yang berhasil ditangkap; di bawah target berarti komputer kewalahan (video patah-patah).
+  const target = Number($('recFps').value);
+  const real = result.frames / (result.ms / 1000);
+  if (real < target * 0.85) {
+    toast(`Rekaman berat: hanya ${real.toFixed(0)} dari ${target} frame per detik yang tertangkap, jadi video akan patah-patah. Coba resolusi 720p, FPS 30, matikan "Kualitas tinggi (AO)" dan Bayangan, atau kecilkan jendela browser.`);
+  }
+  const mb = (result.blob.size / 1048576).toFixed(1);
+  setInfo(`Rekaman disimpan: ${name} (${mb} MB, ${(result.ms / 1000).toFixed(1)} dtk, ${result.width}x${result.height}, ${real.toFixed(0)} fps${result.hasAudio ? ', ada suara' : ''}).`);
+}
+
+function toggleRecording() {
+  if (recorder.active || recCounting) stopRecording(); else startRecording();
+}
+$('recBtn').addEventListener('click', toggleRecording);
+
+// ---------------------------------------------------------------- kualitas grafis (R5)
+// Satu pilihan menggantikan tiga saklar terpisah: bayangan, AO, dan batas kerapatan piksel.
+const QUALITY = {
+  low: { label: 'Rendah', shadows: false, ao: false, pr: 1, hint: 'Paling ringan: tanpa bayangan, piksel 1x. Untuk komputer lemah atau scene besar.' },
+  mid: { label: 'Sedang', shadows: true, ao: false, pr: 2, hint: 'Seimbang: bayangan menyala, tanpa AO. Pilihan awal.' },
+  high: { label: 'Tinggi', shadows: true, ao: true, pr: 2, hint: 'Paling indah: bayangan dan AO, piksel penuh. Berat; kurang cocok untuk merekam.' },
+};
+let quality = (() => { try { const q = localStorage.getItem('sceneQuality'); return QUALITY[q] ? q : 'mid'; } catch { return 'mid'; } })();
+
+// Kualitas yang cocok dengan saklar sekarang, atau null bila diubah manual (Kustom).
+function matchQuality() {
+  return Object.keys(QUALITY).find((k) => (look.shadows !== false) === QUALITY[k].shadows && !!look.ao === QUALITY[k].ao) || null;
+}
+
+function syncQualityUI() {
+  const m = matchQuality();
+  [...$('qualSeg').children].forEach((b) => b.classList.toggle('on', b.dataset.q === m));
+  $('qualHint').textContent = m ? QUALITY[m].hint : 'Kustom: bayangan dan AO diatur manual di bawah.';
+  $('pQual').textContent = `Kualitas: ${m ? QUALITY[m].label : 'Kustom'}`;
+}
+
+function setQuality(q) {
+  const p = QUALITY[q];
+  if (!p) return;
+  quality = q;
+  try { localStorage.setItem('sceneQuality', q); } catch { /* tanpa penyimpanan */ }
+  setLook({ shadows: p.shadows, ao: logDepth ? false : p.ao });
+  applyPixelRatio();
+  if (q === 'high' && logDepth) setInfo('AO tidak tersedia karena presisi kedalaman tinggi menyala.');
+}
+$('qualSeg').addEventListener('click', (e) => { const b = e.target.closest('button[data-q]'); if (b) setQuality(b.dataset.q); });
+$('pQual').addEventListener('click', () => {
+  const keys = Object.keys(QUALITY);
+  setQuality(keys[(keys.indexOf(matchQuality()) + 1) % keys.length]);
+  $('pShadow').classList.toggle('on', look.shadows !== false);
+  $('pAO').classList.toggle('on', !!look.ao);
+});
+
+// ---------------------------------------------------------------- tampilan (tema, tanah, AO)
+function syncLookUI() {
+  $('lookTheme').value = look.theme;
+  $('lookMode').value = look.mode;
+  $('lookA').value = look.a;
+  $('lookB').value = look.b;
+  $('lookGround').value = look.ground;
+  $('lookGroundRow').style.display = look.mode === 'cove' ? 'none' : '';
+  $('lookGrid').checked = !!look.grid;
+  $('lookShadows').checked = look.shadows !== false;
+  $('lookAO').checked = !!look.ao;
+  $('lookALabel').textContent = look.mode === 'cove' ? 'Tengah' : 'Langit atas';
+  $('lookBLabel').textContent = look.mode === 'cove' ? 'Pinggir' : 'Cakrawala';
+  if (typeof syncQualityUI === 'function' && $('qualSeg')) syncQualityUI();
+}
+
+function setLook(next) {
+  look = looks.apply({ ...look, ...next });
+  renderer.shadowMap.needsUpdate = true;
+  syncLookUI();
+}
+
+function bindLookUI() {
+  const sel = $('lookTheme');
+  sel.innerHTML = Object.entries(THEMES).map(([k, t]) => `<option value="${k}">${t.label}</option>`).join('');
+  syncLookUI();
+  sel.addEventListener('change', () => {
+    const t = THEMES[sel.value];
+    // Tema bawaan menimpa warna dan gaya; AO dan bayangan adalah pilihan kualitas, tetap.
+    setLook({ theme: sel.value, ...t });
+  });
+  const custom = (patch) => setLook({ theme: 'kustom', ...patch });
+  $('lookMode').addEventListener('change', () => custom({ mode: $('lookMode').value, grid: $('lookMode').value === 'sky' }));
+  $('lookA').addEventListener('input', () => custom({ a: $('lookA').value }));
+  $('lookB').addEventListener('input', () => custom({ b: $('lookB').value }));
+  $('lookGround').addEventListener('input', () => custom({ ground: $('lookGround').value }));
+  $('lookGrid').addEventListener('change', () => setLook({ grid: $('lookGrid').checked }));
+  $('lookShadows').addEventListener('change', () => setLook({ shadows: $('lookShadows').checked }));
+  $('lookLog').checked = logDepth;
+  if (logDepth) { $('lookAO').disabled = true; $('lookAO').parentElement.title = 'AO tidak tersedia saat presisi kedalaman tinggi menyala'; setLook({ ao: false }); }
+  $('lookLog').addEventListener('change', () => {
+    try { localStorage.setItem('sceneLogDepth', $('lookLog').checked ? '1' : '0'); } catch { /* tanpa penyimpanan */ }
+    setInfo('Presisi kedalaman diubah. Simpan scene bila perlu, lalu muat ulang halaman (F5) agar berlaku.');
+  });
+  $('lookAO').addEventListener('change', () => {
+    setLook({ ao: $('lookAO').checked });
+    if ($('lookAO').checked) setInfo('Kualitas tinggi (AO) menambah beban render; matikan bila terasa berat saat Main atau merekam.');
+  });
+}
+
+// ---------------------------------------------------------------- bantuan
+const helpEl = $('help');
+$('helpBtn').addEventListener('click', () => { helpEl.style.display = 'grid'; });
+helpEl.addEventListener('click', (e) => { if (e.target === helpEl || e.target.id === 'helpClose') helpEl.style.display = 'none'; });
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && helpEl.style.display === 'grid') { helpEl.style.display = 'none'; e.stopPropagation(); } }, true);
+
+let fpsFrames = 0;
+let fpsT = performance.now();
+function tickFps(now) {
+  fpsFrames += 1;
+  if (now - fpsT < 1000) return;
+  $('fps').textContent = `${Math.round((fpsFrames * 1000) / (now - fpsT))} fps`;
+  fpsFrames = 0;
+  fpsT = now;
+}
+
+// ---------------------------------------------------------------- sensitivitas kamera
+// Tiga penggeser (gerak WASD, mouse, zoom) berlaku di Bangun dan Main; pilihan disimpan di browser.
+const sens = (() => {
+  const d = { move: 0.7, mouse: 0.7, zoom: 0.7 };
+  try { return { ...d, ...JSON.parse(localStorage.getItem('sceneSens') || '{}') }; } catch { return d; }
+})();
+function applySens() {
+  orbit.rotateSpeed = sens.mouse;
+  orbit.panSpeed = sens.mouse;
+  orbit.zoomSpeed = sens.zoom;
+  rig.sens = sens.mouse;
+  rig.zoomMul = sens.zoom;
+  rig.moveMul = sens.move;
+  [['sensMove', 'move'], ['sensMouse', 'mouse'], ['sensZoom', 'zoom'], ['pSens', 'mouse']].forEach(([id, k]) => {
+    $(id).value = sens[k];
+    $(`${id}V`).textContent = `${Math.round(sens[k] * 100)}%`;
+  });
+}
+[['sensMove', 'move'], ['sensMouse', 'mouse'], ['sensZoom', 'zoom'], ['pSens', 'mouse']].forEach(([id, k]) => {
+  $(id).addEventListener('input', () => {
+    sens[k] = Number($(id).value);
+    applySens();
+    try { localStorage.setItem('sceneSens', JSON.stringify(sens)); } catch { /* tanpa penyimpanan */ }
+  });
+});
+
+// ---------------------------------------------------------------- navigasi kamera Bangun dan toolbar mengambang (R4)
+const NAV_KEYS = new Set(['w', 'a', 's', 'd', 'q', 'e']);
+const navKeys = new Set();
+const navVel = new THREE.Vector3();
+let navFast = false;
+window.addEventListener('keyup', (e) => { navKeys.delete(e.key.toLowerCase()); navFast = e.shiftKey; });
+window.addEventListener('blur', () => navKeys.clear());
+
+// WASD menggeser kamera di tanah (relatif arah pandang), Q/E memutar mengelilingi titik bidik, Shift lebih cepat.
+// Kecepatan mengikuti jarak kamera, jadi nyaman saat zoom jauh maupun dekat; berhenti dengan peredaman halus.
+function stepNav(dt) {
+  const want = new THREE.Vector3();
+  const fwd = new THREE.Vector3().subVectors(orbit.target, camera.position);
+  fwd.y = 0;
+  if (fwd.lengthSq() < 1e-6) fwd.set(0, 0, -1);
+  fwd.normalize();
+  const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+  if (navKeys.has('w')) want.add(fwd);
+  if (navKeys.has('s')) want.sub(fwd);
+  if (navKeys.has('d')) want.add(right);
+  if (navKeys.has('a')) want.sub(right);
+  const speed = Math.max(250, camera.position.distanceTo(orbit.target) * 1.1) * (navFast ? 2.5 : 1) * sens.move;
+  if (want.lengthSq() > 0) want.normalize().multiplyScalar(speed);
+  navVel.lerp(want, 1 - Math.exp(-12 * dt));
+  if (navVel.lengthSq() < 1) navVel.set(0, 0, 0);
+  const delta = navVel.clone().multiplyScalar(dt);
+  camera.position.add(delta);
+  orbit.target.add(delta);
+  const turn = ((navKeys.has('e') ? 1 : 0) - (navKeys.has('q') ? 1 : 0)) * 1.5 * sens.move * dt;
+  if (turn) {
+    const off = camera.position.clone().sub(orbit.target).applyAxisAngle(new THREE.Vector3(0, 1, 0), turn);
+    camera.position.copy(orbit.target).add(off);
+  }
+}
+
+// Toolbar di atas objek terpilih; posisi dihitung dari kotak tanah actor (murah), bukan dari seluruh meshnya.
+const floatEl = $('floatbar');
+function updateFloatbar() {
+  const a = actors.get(selectedId);
+  if (!a || playing || wizard || brickMode || pathMode || gizmo.dragging) { floatEl.style.display = 'none'; return; }
+  const o = obbOf(a);
+  const top = new THREE.Vector3(o.cx, a.size.y * a.root.scale.x, o.cz).project(camera);
+  if (top.z > 1) { floatEl.style.display = 'none'; return; }
+  $('fbVehicle').style.display = a.kind === 'vehicle' ? '' : 'none';
+  floatEl.style.display = 'flex';
+  const r = viewportEl.getBoundingClientRect();
+  const w = floatEl.offsetWidth;
+  const h = floatEl.offsetHeight;
+  const x = THREE.MathUtils.clamp(((top.x + 1) / 2) * r.width, w / 2 + 8, r.width - w / 2 - 8);
+  const y = Math.max(h + 14, ((1 - top.y) / 2) * r.height - 16);
+  floatEl.style.left = `${x}px`;
+  floatEl.style.top = `${y}px`;
+}
+$('fbVehicle').addEventListener('click', () => { const a = actors.get(selectedId); if (a) startWizard(a); });
+let fbUndone = false;
+$('fbColor').addEventListener('click', () => {
+  const a = actors.get(selectedId);
+  if (!a) return;
+  $('fbColorInput').value = a.color || '#d83d35';
+  $('fbColorInput').click();
+});
+$('fbColorInput').addEventListener('input', () => {
+  const a = actors.get(selectedId);
+  if (!a) return;
+  if (!fbUndone) { pushUndo(); fbUndone = true; }
+  applyColor(a, $('fbColorInput').value);
+  if ($('pColor')) $('pColor').value = $('fbColorInput').value;
+});
+$('fbColorInput').addEventListener('change', () => { fbUndone = false; });
+
+// ---------------------------------------------------------------- pengikatan UI
+$('addBtn').addEventListener('click', () => $('fileInput').click());
+$('fileInput').addEventListener('change', (e) => { addFiles([...e.target.files]); e.target.value = ''; });
+$('mMove').addEventListener('click', () => setMode('translate'));
+$('mRotate').addEventListener('click', () => setMode('rotate'));
+$('mScale').addEventListener('click', () => setMode('scale'));
+$('snap').addEventListener('change', applySnap);
+$('edges').addEventListener('change', () => {
+  edgesOn = $('edges').checked;
+  actors.forEach((a) => setEdgesVisible(a.model, edgesOn));
+});
+$('aspect').addEventListener('change', updateFrame);
+$('fitBtn').addEventListener('click', frameAll);
+$('dupBtn').addEventListener('click', duplicateSelected);
+$('delBtn').addEventListener('click', deleteSelected);
+$('saveBtn').addEventListener('click', () => {
+  if (!actors.size) { setInfo('Scene masih kosong.'); return; }
+  download('kota.scene.json', JSON.stringify(sceneToJSON()));
+  setInfo('Scene disimpan.');
+});
+$('loadBtn').addEventListener('click', () => $('sceneInput').click());
+$('sceneInput').addEventListener('change', async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try { await loadSceneJSON(JSON.parse(await file.text())); } catch (err) {
+    console.error(err);
+    setInfo(`Gagal memuat scene: ${err.message || err}`);
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (playing) { playKey(e, true); return; }
+  const tag = (document.activeElement && document.activeElement.tagName) || '';
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  const k = e.key.toLowerCase();
+  if (wizard) {
+    if (k === 'escape') closeWizard();
+    else if (k === 'enter') $('wizNext').click();
+    return;
+  }
+  if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
+  if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); redo(); return; }
+  if ((e.ctrlKey || e.metaKey) && k === 'd') { e.preventDefault(); duplicateSelected(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (NAV_KEYS.has(k)) { navKeys.add(k); navFast = e.shiftKey; return; }
+  const cur = actors.get(selectedId);
+  if (brickMode && cur && selPart !== null) {
+    const arrows = { arrowleft: ['x', -1], arrowright: ['x', 1], arrowup: ['z', -1], arrowdown: ['z', 1], pageup: ['y', 1], pagedown: ['y', -1] };
+    if (arrows[k]) { e.preventDefault(); nudge(cur, selPart, ...arrows[k]); return; }
+    if (k === 'delete' || k === 'backspace') { hidePart(cur, selPart); return; }
+    if (k === 'escape') { selPart = null; renderProps(); return; }
+  }
+  if (pathMode) {
+    if (k === 'delete' || k === 'backspace') { removePathPoint(cur, selPoint); return; }
+    if (k === 'escape') { setPathMode(false); return; }
+  }
+  if (brickMode && k === 'escape') { setBrickMode(false); return; }
+  if (k === 'g' || k === '1') setMode('translate');
+  else if (k === 'r' || k === '2') setMode('rotate');
+  else if (k === '3') setMode('scale');
+  else if (k === 'f') focusSelected();
+  else if (k === 'home') frameAll();
+  else if (k === 'delete' || k === 'backspace') deleteSelected();
+  else if (k === 'escape') select(null);
+});
+
+// Seret-lepas berkas.
+let dragDepth = 0;
+const dropEl = $('drop');
+window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth += 1; dropEl.style.display = 'grid'; });
+window.addEventListener('dragleave', () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) dropEl.style.display = 'none'; });
+window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('drop', (e) => {
+  e.preventDefault();
+  dragDepth = 0; dropEl.style.display = 'none';
+  const files = [...e.dataTransfer.files].filter((f) => /\.(mpd|ldr|io|dat)$/i.test(f.name));
+  if (files.length) addFiles(files); else setInfo('Berkas tidak dikenali. Pakai .mpd, .ldr, atau .io.');
+});
+
+// Model bawaan dari models/manifest.json.
+fetch('models/manifest.json').then((r) => r.json()).then((names) => {
+  const sel = $('builtin');
+  names.forEach((n) => {
+    const o = document.createElement('option');
+    o.value = n; o.textContent = n.replace(/\.[^.]+$/, '');
+    sel.appendChild(o);
+  });
+}).catch(() => { $('builtin').style.display = 'none'; });
+$('builtin').addEventListener('change', async (e) => {
+  const name = e.target.value;
+  e.target.value = '';
+  if (!name) return;
+  try {
+    setBusy(`Mengunduh ${name}...`);
+    const res = await fetch(`models/${encodeURIComponent(name)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const text = await res.text();
+    await addModelFromText(text, name.replace(/\.[^.]+$/, ''));
+  } catch (err) {
+    console.error(err);
+    setInfo(`Gagal mengambil ${name}: ${err.message || err}`);
+    setBusy('');
+  }
+});
+
+// ---------------------------------------------------------------- loop
+loadWheelIds();
+bindLookUI();
+applySens();
+setQuality(quality);
+setModeTabs();
+if (welcomeWanted()) showWelcome();
+setMode('translate');
+applySnap();
+resize();
+refreshList();
+let lastT = performance.now();
+let shadowTick = 0;
+let editShadowSig = '';
+function frame() {
+  const now = performance.now();
+  tickFps(now);
+  const dt = Math.min((now - lastT) / 1000, 0.1);
+  lastT = now;
+  lodTick(now);
+  if (!playing && !wizard && orbit.enabled && (navKeys.size || navVel.lengthSq() > 0)) stepNav(dt);
+  updateFloatbar();
+  if (wizard) {
+    if (wizard.test) stepWizardTest(dt);
+    if (wizard.step >= 2) updateWizardLabels(); else $('wizLabels').textContent = '';
+  }
+  if (testing) {
+    testing.t += dt;
+    // Menggelinding di tempat sambil membelokkan roda depan kiri-kanan.
+    rollWheels(testing.actor.vehicle, 150 * dt, 0.5 * Math.sin(testing.t * 1.6));
+  }
+  if (playing && !paused) {
+    stepPlay(dt);
+    shadowTick += 1;
+    if (shadowTick % (recording ? 3 : 2) === 0) renderer.shadowMap.needsUpdate = true;   // bayangan 30x (merekam: 20x) per detik cukup
+  }
+  if (!playing) {
+    // Bangun: bayangan dihitung ulang hanya bila posisi/ukuran actor berubah (atau tiap ~0,5 dtk untuk perubahan lain).
+    shadowTick += 1;
+    let sig = `${actors.size}`;
+    actors.forEach((a) => { sig += `|${a.id}:${a.root.position.x.toFixed(1)},${a.root.position.z.toFixed(1)},${a.root.rotation.y.toFixed(3)},${a.root.scale.x.toFixed(3)},${a.root.visible}`; });
+    if (sig !== editShadowSig || shadowTick % 30 === 0 || gizmo.dragging) { editShadowSig = sig; renderer.shadowMap.needsUpdate = true; }
+  }
+  updatePathVisuals();
+  actors.forEach((a) => { if (a.id === selectedId) a.helpers.forEach((h) => h.update()); });
+  const sa = actors.get(selectedId);
+  const sp = sa && brickMode && selPart !== null ? sa.parts[selPart] : null;
+  partHelper.visible = !!sp && !recording;
+  pathGroup.visible = !recording;
+  if (sp) partHelper.setFromObject(sp);
+  if (!playing) orbit.update();
+  looks.render();
+  requestAnimationFrame(frame);
+}
+frame();
+
+// Untuk pengujian dan debug dari console.
+window.__scene = { renderer, passState, looks, getLook: () => look, setLook, recorder, getLastRecording: () => lastRecording, startRecording, stopRecording, audio, soundLib, addSounds, runners, manual, pathState: () => ({ pathMode, selPoint }), setPathMode, addPathPoint, rig, cameras, saveCamera, THREE, enterPlay, exitPlay, keys, getPlay: () => ({ playing, player, drivers }), stepPlay, setBrickMode, editPart, getSel: () => ({ selectedId, selPart, brickMode }), pickPart: (i) => { selPart = i; renderProps(); }, actors, scene, camera, orbit, sceneToJSON, loadSceneJSON, addModelFromText, select };

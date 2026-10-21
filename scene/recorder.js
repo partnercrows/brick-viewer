@@ -1,0 +1,95 @@
+// Perekam video (docs/GAME_MODE_DESIGN.md §12): menyalin kanvas renderer yang dipotong sesuai
+// bingkai 16:9 atau 9:16 ke kanvas keluaran, lalu merekamnya bersama suara kendaraan.
+//
+// Mengikuti pelajaran dari perekam di viewer: captureStream(0) memakai mode manual dan frame
+// diminta pada jam tetap, supaya laju frame video rata (frame yang tidak rata terlihat
+// patah-patah setelah di-encode). Bitrate dibuat eksplisit agar beban encoder terduga.
+
+const CANDIDATES = [
+  'video/mp4;codecs=avc1.4d002a',
+  'video/mp4;codecs=avc1',
+  'video/mp4',
+  'video/webm;codecs=vp9,opus',
+  'video/webm;codecs=vp8,opus',
+  'video/webm',
+];
+
+/** pref: 'auto' (MP4 dulu), 'mp4', atau 'webm'. */
+export function pickMime(pref = 'auto') {
+  const list = CANDIDATES.filter((c) => pref === 'auto' || c.startsWith(`video/${pref}`));
+  return list.find((c) => window.MediaRecorder && MediaRecorder.isTypeSupported(c)) || '';
+}
+
+/** Ukuran keluaran genap untuk rasio dan resolusi (sisi pendek) yang dipilih. */
+export function outputSize(aspect, res, viewW, viewH) {
+  const even = (n) => Math.max(2, Math.round(n / 2) * 2);
+  if (aspect === '16:9') return { w: even((res * 16) / 9), h: even(res) };
+  if (aspect === '9:16') return { w: even(res), h: even((res * 16) / 9) };
+  return viewW >= viewH
+    ? { w: even((res * viewW) / viewH), h: even(res) }
+    : { w: even(res), h: even((res * viewH) / viewW) };
+}
+
+export class Recorder {
+  constructor() {
+    this.active = false;
+    this.startedAt = 0;
+  }
+
+  /**
+   * @param {{source:HTMLCanvasElement, getCrop:()=>{sx:number,sy:number,sw:number,sh:number},
+   *   w:number, h:number, fps:number, mbps:number, audioStream?:MediaStream}} o
+   */
+  start(o) {
+    if (!window.MediaRecorder) throw new Error('browser ini belum mendukung MediaRecorder');
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = o.w;
+    this.canvas.height = o.h;
+    this.ctx2d = this.canvas.getContext('2d');
+    const draw = () => {
+      const c = o.getCrop();
+      this.ctx2d.drawImage(o.source, c.sx, c.sy, c.sw, c.sh, 0, 0, o.w, o.h);
+    };
+    draw();
+    const videoStream = this.canvas.captureStream(0);
+    this.track = videoStream.getVideoTracks()[0];
+    const audioTracks = o.audioStream ? o.audioStream.getAudioTracks() : [];
+    this.stream = new MediaStream([this.track, ...audioTracks]);
+    this.hasAudio = audioTracks.length > 0;
+    const mime = pickMime(o.format || 'auto');
+    this.mr = new MediaRecorder(this.stream, {
+      ...(mime ? { mimeType: mime } : {}),
+      videoBitsPerSecond: o.mbps * 1_000_000,
+      audioBitsPerSecond: 160_000,
+    });
+    this.chunks = [];
+    this.mr.ondataavailable = (e) => { if (e.data && e.data.size) this.chunks.push(e.data); };
+    this.done = new Promise((resolve) => {
+      this.mr.onstop = () => {
+        const type = this.mr.mimeType || mime || 'video/webm';
+        resolve({ blob: new Blob(this.chunks, { type }), mime: type, ms: performance.now() - this.startedAt });
+      };
+    });
+    this.mr.start(1000);
+    this.startedAt = performance.now();
+    this.active = true;
+    this.frames = 0;
+    this.timer = setInterval(() => { draw(); this.track.requestFrame(); this.frames += 1; }, 1000 / o.fps);
+  }
+
+  get elapsed() { return this.active ? performance.now() - this.startedAt : 0; }
+
+  async stop() {
+    if (!this.active) return null;
+    this.active = false;
+    clearInterval(this.timer);
+    this.mr.stop();
+    const result = await this.done;
+    this.stream.getTracks().forEach((t) => { if (t.kind === 'video') t.stop(); });
+    result.frames = this.frames;
+    result.width = this.canvas.width;
+    result.height = this.canvas.height;
+    result.hasAudio = this.hasAudio;
+    return result;
+  }
+}

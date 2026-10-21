@@ -1,0 +1,234 @@
+// Setup kendaraan untuk scene: mengenali roda, arah depan, dan memutarnya.
+//
+// Logikanya diturunkan dari mode gerak di app.js (collectDriveWheels / stepDrive), tetapi
+// bekerja pada satu actor dan tidak bergantung pada variabel global halaman lain. Yang
+// berbeda: poros roda dibaca dari bentuknya saja (graf sambungan part milik viewer tidak ada
+// di sini), dan roda dikenali dari katalog part (kategori "wheel"), bukan dari bentuk.
+import * as THREE from 'three';
+
+export const isPartNode = (n) => !!n.userData && (n.userData.type === 'Part' || n.userData.type === 'Unofficial_Part');
+
+/** Semua node part (keping) dalam urutan penelusuran tetap, tanpa masuk ke dalam part. */
+export function listParts(model) {
+  const out = [];
+  const walk = (n) => {
+    if (isPartNode(n)) { out.push(n); return; }
+    n.children.forEach(walk);
+  };
+  walk(model);
+  return out;
+}
+
+let wheelIds = null;
+export async function loadWheelIds() {
+  if (wheelIds) return wheelIds;
+  try {
+    const data = await (await fetch('data/partsCatalog.json')).json();
+    wheelIds = new Set((data.parts || []).filter((p) => p.category === 'wheel').map((p) => p.id.toLowerCase()));
+  } catch {
+    wheelIds = new Set();
+  }
+  return wheelIds;
+}
+const isWheelName = (name) => !!wheelIds && wheelIds.has(String(name || '').toLowerCase());
+
+/** Apakah keping ini bagian roda menurut katalog part (kategori wheel)? */
+export const isWheelPartNode = (part) => isWheelName(part.userData.fileName);
+
+const FORWARD_VECTORS = {
+  '+x': [1, 0, 0], '-x': [-1, 0, 0], '+z': [0, 0, 1], '-z': [0, 0, -1],
+};
+const CONCENTRIC_TOL = 4;      // LDU antara pusat dua roda yang dianggap satu poros
+const ROUND_LIMIT = 0.15;      // di atas ini bukan roda yang menggelinding
+const STEER_FRACTION = 0.1;    // roda lebih jauh dari ini (x panjang) ke depan ikut berbelok
+
+// Menghitung dalam ruang "holder" actor: root dan geseran pivot dilepas sementara, supaya
+// kotak-kotaknya tidak ikut posisi/putaran/skala actor di scene.
+function inModelFrame(actor, fn) {
+  const { root, model } = actor;
+  const saved = {
+    p: root.position.clone(), q: root.quaternion.clone(), s: root.scale.clone(), m: model.position.clone(),
+  };
+  root.position.set(0, 0, 0); root.quaternion.identity(); root.scale.set(1, 1, 1); model.position.set(0, 0, 0);
+  root.updateMatrixWorld(true);
+  try { return fn(); } finally {
+    root.position.copy(saved.p); root.quaternion.copy(saved.q); root.scale.copy(saved.s); model.position.copy(saved.m);
+    root.updateMatrixWorld(true);
+  }
+}
+
+function context(parts, choice) {
+  const box = new THREE.Box3();
+  parts.forEach((p) => box.union(new THREE.Box3().setFromObject(p)));
+  const centre = box.getCenter(new THREE.Vector3());
+  const size = box.getSize(new THREE.Vector3());
+  const chosen = FORWARD_VECTORS[choice];
+  const forward = chosen
+    ? new THREE.Vector3(...chosen)
+    : new THREE.Vector3(size.x >= size.z ? 1 : 0, 0, size.x >= size.z ? 0 : 1);
+  const forwardIsX = Math.abs(forward.x) > Math.abs(forward.z);
+  const sign = (forwardIsX ? forward.x : forward.z) >= 0 ? 1 : -1;
+  return { centre, size, forward, forwardIsX, sign, minY: box.min.y };
+}
+
+function steersAt(centreWorld, ctx) {
+  const along = (ctx.forwardIsX ? centreWorld.x - ctx.centre.x : centreWorld.z - ctx.centre.z) * ctx.sign;
+  return along > ctx.size[ctx.forwardIsX ? 'x' : 'z'] * STEER_FRACTION;
+}
+
+// Satu roda: poros (sumbu yang paling bulat), jari-jari, dan pusat hub. Bagian ini diambil
+// dari viewer: part berputar mengelilingi porosnya LEWAT PUSAT HUB, bukan titik asal part,
+// karena asal part LDraw bisa di mana saja.
+function measureWheel(part, idx, ctx, { force }) {
+  const box = new THREE.Box3().setFromObject(part);
+  if (box.isEmpty()) return null;
+  const s = box.getSize(new THREE.Vector3());
+  const dims = [s.x, s.y, s.z];
+  let bestAxis = 0;
+  let bestRoundness = Infinity;
+  for (let i = 0; i < 3; i += 1) {
+    const a = dims[(i + 1) % 3];
+    const b = dims[(i + 2) % 3];
+    const roundness = Math.abs(a - b) / Math.max(a, b, 1e-6);
+    if (roundness < bestRoundness) { bestRoundness = roundness; bestAxis = i; }
+  }
+  if (!force && bestRoundness > ROUND_LIMIT) return null;
+  const axisWorld = new THREE.Vector3(bestAxis === 0 ? 1 : 0, bestAxis === 1 ? 1 : 0, bestAxis === 2 ? 1 : 0);
+  part.parent.updateWorldMatrix(true, false);
+  const invParent = new THREE.Matrix4().copy(part.parent.matrixWorld).invert();
+  const across = dims.filter((_, i) => i !== bestAxis);
+  const centreWorld = box.getCenter(new THREE.Vector3());
+  // Arah putar yang membuat roda menggelinding SEARAH depan: titik sentuh tanah harus
+  // bergerak berlawanan dengan arah jalan; tanda (poros x atas) . depan menentukannya.
+  // Contoh: poros +X, depan +Z -> x x y = +Z -> putaran positif memajukan bagian atas roda.
+  const dir = Math.sign(axisWorld.clone().cross(new THREE.Vector3(0, 1, 0)).dot(ctx.forward)) || 1;
+  return {
+    dir,
+    upLocal: new THREE.Vector3(0, 1, 0).transformDirection(invParent).normalize(),
+    idx,
+    part,
+    axisLocal: axisWorld.clone().transformDirection(invParent).normalize(),
+    radius: Math.max(...across, 1) / 2,
+    steers: steersAt(centreWorld, ctx),
+    restQuat: part.quaternion.clone(),
+    restPos: part.position.clone(),
+    centreWorld,
+    bottom: box.min.y,
+    centreLocal: centreWorld.clone().applyMatrix4(invParent),
+    roundness: bestRoundness,
+    spin: 0,
+  };
+}
+
+// Pelek di dalam ban adalah satu roda, bukan dua: poros dan jari-jarinya diambil dari anggota
+// terluar (yang menyentuh tanah) supaya keduanya berputar serempak.
+function groupConcentric(wheels) {
+  wheels.forEach((w) => {
+    let leader = w;
+    wheels.forEach((o) => {
+      if (o === w || o.centreWorld.distanceTo(w.centreWorld) > CONCENTRIC_TOL) return;
+      if (o.radius > leader.radius + 1e-6
+        || (Math.abs(o.radius - leader.radius) <= 1e-6 && o.roundness < leader.roundness)) leader = o;
+    });
+    if (leader === w) return;
+    w.axisLocal = leader.axisLocal.clone();
+    w.radius = leader.radius;
+  });
+}
+
+/** Mengembalikan semua roda ke pose diam. */
+export function resetPose(vehicle) {
+  vehicle.wheels.forEach((w) => {
+    w.part.quaternion.copy(w.restQuat);
+    w.part.position.copy(w.restPos);
+    w.spin = 0;
+  });
+}
+
+/**
+ * Menyiapkan (ulang) kendaraan sebuah actor. `vehicle.cfg` null berarti deteksi otomatis;
+ * selain itu daftar [{ idx, steer }] yang sudah ditetapkan (hasil deteksi sebelumnya atau
+ * koreksi pengguna) dipakai apa adanya.
+ * @returns vehicle
+ */
+export function prepareVehicle(actor, parts) {
+  const vehicle = actor.vehicle;
+  resetPose(vehicle);
+  inModelFrame(actor, () => {
+    const ctx = context(parts, vehicle.forward);
+    let wheels;
+    if (!vehicle.cfg) {
+      wheels = [];
+      parts.forEach((part, idx) => {
+        if (!isWheelName(part.userData.fileName)) return;
+        const w = measureWheel(part, idx, ctx, { force: false });
+        // Roda yang menapak tanah: dasarnya dekat dasar kendaraan. Ini menyaring roda cadangan
+        // di punggung dan setir di dalam kabin, yang di katalog juga berkategori roda.
+        if (w && w.bottom <= ctx.minY + w.radius * 0.6) wheels.push(w);
+      });
+      groupConcentric(wheels);
+      vehicle.cfg = wheels.map((w) => ({ idx: w.idx, steer: w.steers }));
+    } else {
+      wheels = vehicle.cfg
+        .filter((c) => parts[c.idx])
+        .map((c) => {
+          const w = measureWheel(parts[c.idx], c.idx, ctx, { force: true });
+          if (w) w.steers = !!c.steer;
+          return w;
+        })
+        .filter(Boolean);
+      groupConcentric(wheels);
+    }
+    vehicle.wheels = wheels;
+    vehicle.forwardVec = ctx.forward.clone();
+    vehicle.modelSize = ctx.size.clone();
+    vehicle.modelCentre = ctx.centre.clone();
+    // Pivot bawaan: tengah poros belakang, seperti mobil sungguhan berbelok.
+    const rear = wheels.filter((w) => !w.steers);
+    const basis = rear.length ? rear : wheels;
+    vehicle.defaultPivot = basis.length
+      ? { x: basis.reduce((a, w) => a + w.centreWorld.x, 0) / basis.length, z: basis.reduce((a, w) => a + w.centreWorld.z, 0) / basis.length }
+      : { x: 0, z: 0 };
+  });
+  return vehicle;
+}
+
+/** Ganti arah depan: roda yang berbelok ditentukan ulang dari posisinya. */
+export function setForward(actor, parts, choice) {
+  const vehicle = actor.vehicle;
+  vehicle.forward = choice;
+  if (vehicle.cfg) {
+    resetPose(vehicle);
+    inModelFrame(actor, () => {
+      const ctx = context(parts, choice);
+      vehicle.cfg.forEach((c) => {
+        const w = vehicle.wheels.find((x) => x.idx === c.idx);
+        if (w) c.steer = steersAt(w.centreWorld, ctx);
+      });
+    });
+  }
+  return prepareVehicle(actor, parts);
+}
+
+const spinQ = new THREE.Quaternion();
+const turnQ = new THREE.Quaternion();
+const steerQ = new THREE.Quaternion();
+const offset = new THREE.Vector3();
+
+/** Menggelindingkan roda sejauh `distance` (LDU) dan membelokkan roda depan sebesar `steer` radian. */
+export function rollWheels(vehicle, distance, steer) {
+  vehicle.wheels.forEach((w) => {
+    w.spin += (w.dir * distance) / w.radius;
+    spinQ.setFromAxisAngle(w.axisLocal, w.spin);
+    turnQ.copy(spinQ);
+    if (w.steers) {
+      // Dikalikan di depan (premultiply): belok memutar poros yang sudah menggelinding.
+      steerQ.setFromAxisAngle(w.upLocal, steer);
+      turnQ.premultiply(steerQ);
+    }
+    w.part.quaternion.copy(w.restQuat).premultiply(turnQ);
+    // Berputar di hub, bukan di asal part.
+    offset.copy(w.restPos).sub(w.centreLocal).applyQuaternion(turnQ);
+    w.part.position.copy(w.centreLocal).add(offset);
+  });
+}
