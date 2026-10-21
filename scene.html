@@ -149,9 +149,23 @@
   .slide output { text-align:right; color:var(--fg); font-variant-numeric:tabular-nums; }
   .psl { margin:12px 0 4px; grid-template-columns:130px 1fr 36px; }
 
-  #perf { position:absolute; right:12px; bottom:12px; z-index:4; display:none; padding:8px 12px; border-radius:10px; background:rgba(20,22,26,.88); border:1px solid var(--line); font:12px/1.5 'Rubik', sans-serif; color:var(--dim2); pointer-events:none; font-variant-numeric:tabular-nums; }
+  #perf { position:absolute; right:12px; top:12px; z-index:4; display:none; padding:8px 12px; border-radius:10px; background:rgba(20,22,26,.88); border:1px solid var(--line); font:12px/1.5 'Rubik', sans-serif; color:var(--dim2); pointer-events:none; font-variant-numeric:tabular-nums; }
   #perf b { color:var(--accent); font-size:14px; }
+  body.playing #perf { top:72px; }
   body.wizard #perf { display:none !important; }
+  #left { overflow-x:hidden; }
+
+  /* layar sempit: panel mengecil, di ponsel ditumpuk dan bar petunjuk diringkas */
+  @media (max-width: 1100px) { main { grid-template-columns:210px 1fr 250px; } #hintItems .hintItem:nth-child(n+6) { display:none; } }
+  @media (max-width: 760px) {
+    main { grid-template-columns:1fr; grid-template-rows:auto minmax(260px, 1fr) auto; }
+    #left, #right { max-height:28vh; overflow:auto; border:0; }
+    #hintItems .hintItem:nth-child(n+4) { display:none; }
+    #topbar { grid-template-columns:auto 1fr auto; padding:0 8px; }
+    .fb { width:46px; } .fb span { display:none; } .fb { height:46px; }
+  }
+  /* panel Pengaturan: bagian dapat dilipat */
+  #settings details.sec > summary { font-size:12px; color:var(--dim2); }
 
   /* R5: pilihan kualitas grafis */
   .seg { display:flex; gap:4px; padding:4px; background:var(--panel2); border-radius:12px; }

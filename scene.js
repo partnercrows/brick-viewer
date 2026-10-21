@@ -370,7 +370,7 @@ function duplicateSelected() {
     transform: { x: spot.x, z: spot.z, yaw: THREE.MathUtils.radToDeg(a.root.rotation.y), scale: a.root.scale.x },
     color: a.color, edits: a.edits, pivot: a.pivot, partBase: a.partBase, collide: a.collide,
     audio: a.audio,
-    path: a.path ? { ...a.path, points: a.path.points.map((p) => [p[0] + spot.x - a.root.position.x, p[1] + spot.z - a.root.position.z]) } : null,
+    path: a.path ? { ...a.path, points: a.path.points.map((p) => [p[0] + spot.x - a.root.position.x, p[1] + spot.z - a.root.position.z, ...(p[2] ? [p[2]] : [])]) } : null,
     vehicle: { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye },
   });
   select(copy.id);
@@ -764,6 +764,7 @@ function renderProps() {
     <div class="row"><label>Kecepatan</label><input id="pathSpeed" type="number" step="1" min="1" title="stud per detik" /></div>
     <div class="row"><label>Mode</label><select id="pathModeSel"><option value="loop">Berputar (loop)</option><option value="pingpong">Bolak-balik</option><option value="once">Sekali jalan</option></select></div>
     <div class="row"><label>Tunda (dtk)</label><input id="pathDelay" type="number" step="0.5" min="0" /></div>
+    <div class="row" id="pathWaitRow" style="display:none"><label>Tunggu di titik</label><input id="pathWait" type="number" step="1" min="0" title="Kendaraan berhenti sekian detik di titik terpilih (lampu merah, halte). 0 = tidak berhenti." /></div>
     <div class="row"><label>Sabar (dtk)</label><input id="pathPatience" type="number" step="1" min="0" title="Lama menunggu bila terhalang kendaraan lain sebelum menembus. 0 = langsung tembus." /></div>
     <div class="row"><label>Radius belok</label><input id="pathRadius" type="number" step="20" min="0" title="LDU; makin besar makin landai" /></div>
     <p class="hint" id="pathInfo"></p>
@@ -1794,7 +1795,10 @@ let paused = false;
 let playT0 = 0;
 let lastVehSig = '';
 let lastCamSig = '';
-const KMH = 0.09;                    // LDU per detik -> km/jam tampilan (26 stud/detik jadi ±47 km/jam)
+// Skala kecepatan ala game arcade: angka km/jam bukan konversi fisik. Kecepatan jelajah kendaraan (0,7 x panjangnya per detik)
+// ditampilkan sebagai kecepatan jelajah umum jenisnya, dan ngebut/gas penuh otomatis lebih tinggi. Jadi model kecil dan besar
+// sama-sama terbaca wajar (mobil ~60, truk ~50, bus ~45, motor ~70 km/jam saat jelajah).
+const CRUISE_KMH = { car: 60, truck: 50, bus: 45, motorcycle: 70, none: 60 };
 const CAM_ICONS = {
   tps: 'M4 17l3-9h10l3 9M7 8l1-3h8l1 3M8 17v2M16 17v2',
   side: 'M3 15h18l-2-5H8l-2 3zM7 15v2M17 15v2',
@@ -1841,8 +1845,9 @@ function vehicleState(v) {
 const swatchOf = (v) => v.color || '#f7d44c';
 
 function renderHud(view, input, auto, driving, modeText) {
-  const kmh = Math.abs(view.speed) * KMH;
-  const cruiseKmh = view.length * player.root.scale.x * 0.7 * speedMul * KMH;
+  const baseKmh = CRUISE_KMH[player.audio.preset] || 60;
+  const kmh = (Math.abs(view.speed) / Math.max(view.length * player.root.scale.x * 0.7, 1)) * baseKmh;
+  const cruiseKmh = baseKmh * speedMul;
   const gaugeMax = Math.max(60, Math.ceil((cruiseKmh * 1.7) / 20) * 20);
   $('speedoArc').setAttribute('stroke-dashoffset', String(100 * (1 - Math.min(1, kmh / gaugeMax))));
   $('speedoVal').textContent = String(Math.round(kmh));
@@ -2165,7 +2170,7 @@ window.addEventListener('pointermove', (e) => {
   if (dragPoint === null) return;
   const a = actors.get(selectedId);
   const g = groundPoint(e);
-  if (a && a.path && g) a.path.points[dragPoint] = snapXZ(g);
+  if (a && a.path && g) { const old = a.path.points[dragPoint]; a.path.points[dragPoint] = old && old[2] ? [...snapXZ(g), old[2]] : snapXZ(g); }
 });
 window.addEventListener('pointerup', () => {
   if (dragPoint === null) return;
@@ -2198,7 +2203,7 @@ function updatePathVisuals() {
     }
     if (sel && !playing) {
       [[o.x, o.z, -1], ...a.path.points.map((p, i) => [p[0], p[1], i])].forEach(([x, z, i]) => {
-        const color = i === -1 ? 0x35d07f : (i === selPoint ? 0xffffff : 0xffd400);
+        const color = i === -1 ? 0x35d07f : (i === selPoint ? 0xffffff : (a.path.points[i][2] > 0 ? 0xff7a1a : 0xffd400));
         const m = new THREE.Mesh(new THREE.SphereGeometry(i === selPoint ? 20 : 14, 12, 8),
           new THREE.MeshBasicMaterial({ color, depthTest: false }));
         m.position.set(x, 10, z);
@@ -2219,6 +2224,17 @@ function bindPathPanel(a) {
   $('pathDelay').value = pp.delay;
   $('pathRadius').value = pp.radius;
   $('pathPatience').value = pp.patience ?? PATH_DEFAULTS.patience;
+  const sp = a.path && selPoint !== null ? a.path.points[selPoint] : null;
+  $('pathWaitRow').style.display = sp ? '' : 'none';
+  if (sp) $('pathWait').value = sp[2] || 0;
+  $('pathWait').addEventListener('change', () => {
+    const pt = a.path && a.path.points[selPoint];
+    if (!pt) return;
+    pushUndo();
+    const w = Math.max(0, Number($('pathWait').value) || 0);
+    pt.length = 2;
+    if (w > 0) pt[2] = w;
+  });
   $('pathInfo').textContent = a.path && a.path.points.length
     ? `${a.path.points.length} titik. Titik hijau = awal (posisi kendaraan). Kendaraan lain bergerak sendiri saat Main.`
     : 'Belum ada jalur. Klik "Gambar jalur", lalu klik tanah untuk menambah titik.';
@@ -2786,6 +2802,33 @@ function tickFps(now) {
   fpsFrames = 0;
   fpsT = now;
 }
+
+// Panel Pengaturan dirapikan: tiap judul (h3) menjadi bagian yang bisa dilipat; keadaannya diingat. Kualitas dan
+// Sensitivitas terbuka secara bawaan, sisanya tertutup supaya panel tidak panjang.
+(function foldSettings() {
+  const box = $('settings');
+  const key = 'sceneSettingsOpen';
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(key) || '{}'); } catch { /* abaikan */ }
+  const openByDefault = new Set(['Sensitivitas kamera', 'Kualitas grafis']);
+  [...box.querySelectorAll('h3')].forEach((h3) => {
+    const det = document.createElement('details');
+    det.className = 'sec';
+    const title = h3.textContent;
+    det.open = title in saved ? saved[title] : openByDefault.has(title);
+    const sum = document.createElement('summary');
+    sum.textContent = title;
+    det.appendChild(sum);
+    let n = h3.nextSibling;
+    box.insertBefore(det, h3);
+    while (n && n.nodeName !== 'H3') { const nx = n.nextSibling; det.appendChild(n); n = nx; }
+    h3.remove();
+    det.addEventListener('toggle', () => {
+      saved[title] = det.open;
+      try { localStorage.setItem(key, JSON.stringify(saved)); } catch { /* tanpa penyimpanan */ }
+    });
+  });
+})();
 
 // ---------------------------------------------------------------- sensitivitas kamera
 // Tiga penggeser (gerak WASD, mouse, zoom) berlaku di Bangun dan Main; pilihan disimpan di browser.

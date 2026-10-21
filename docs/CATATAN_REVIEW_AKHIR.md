@@ -205,3 +205,9 @@ Pengguna minta catatan ini disimpan untuk **review terakhir** setelah semua fase
 - M5: tombol "Rekam jalur / Hentikan jalur" di bar Main; toast ditutup saat keluar dari Main.
 - M6: actor terhapus: hanya 6 terakhir disimpan untuk undo, sisanya dilepas dari GPU (geometri/bahan yang dipakai actor lain tidak disentuh). Undo ke actor yang sudah dilepas diabaikan. Teruji 9x duplikat+hapus tanpa error; penggunaan memori GPU tidak diukur.
 - M8: titik mata kokpit per kendaraan (Mata maju %, Mata tinggi %) di panel Kendaraan, tersimpan di scene, ikut undo/duplikat. Belum dicoba visual dengan kamera Kokpit pada model nyata; kamera masih bisa menembus kabin (near 20).
+
+**Skala dunia + sebagian prioritas rendah - 2026-10-21**
+- Skala dunia diputuskan "ala game": speedometer menampilkan kecepatan jelajah per jenis (mobil 60, truk 50, bus 45, motor 70 km/jam), bukan konversi fisik. Kecepatan gerak tidak berubah. Dicatat di docs/GAME_MODE_DESIGN.md.
+- L3: titik jalur punya "Tunggu di titik" (detik; elemen ke-3 titik), kendaraan melambat, berhenti, menunggu, lanjut; titik bertunggu berwarna oranye. Teruji: van berhenti ±4 dtk di titik lalu lanjut. Belum: penghitung mundur visual, tunggu di mode bolak-balik belum diuji.
+- L7: panel Pengaturan dilipat per bagian (ingat keadaan). L5: CSS layar sempit (<=1100px dan <=760px) ditambahkan tetapi belum dicoba di jendela/ponsel nyata. L9: GAME_MODE_DESIGN.md diperbarui. Panel performa dipindah ke kanan atas agar tak menimpa bar petunjuk.
+- Tersisa (besar): L1 decal, L2 Edit brick menulis MPD, L4 kotak tabrakan non-persegi, L6 lampu kendaraan/jalan untuk tema Malam.

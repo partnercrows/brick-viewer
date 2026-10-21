@@ -403,3 +403,17 @@ Setiap fase ditutup dengan pengujian manual di browser dan satu commit tersendir
 - Tiap kendaraan bersuara sesuai tipe, terdengar spasial.
 - Rasio 16:9 dan 9:16 dapat dipilih dan hasil rekaman sesuai bingkai viewport.
 - Video 30 detik berisi gambar dan suara kendaraan dapat direkam dan diunduh.
+
+---
+
+## Perubahan setelah fase 8 (2026-10-21)
+
+Rancangan di atas berhenti di fase 8. Hal-hal berikut ditambahkan sesudahnya; rinciannya ada di `docs/GAME_UI_DESIGN.md` (rencana R1-R6) dan `docs/CATATAN_REVIEW_AKHIR.md` (hasil uji dan risiko).
+
+- **Antarmuka dua mode** (Bangun/Main), HUD speedometer, menu jeda, wizard "Atur kendaraan", toolbar mengambang, navigasi WASD/Q/E dengan zoom ke kursor (R1-R4).
+- **Kualitas grafis**: preset Rendah/Sedang/Tinggi/Otomatis, panel performa (F3) dengan waktu CPU/GPU (R5 dan lanjutan).
+- **Rekam jalur dengan menyetir** (tombol "Rekam jalur" / J di Main), dipasang saat kembali ke Bangun (R6). Jalur punya waktu tunggu per titik, kesabaran saat terhalang, dan kecepatan dari rata-rata setiran.
+- **Performa Bangun**: bayangan dihitung hanya bila ada perubahan dan actor yang tidak dipilih digabung per bahan (LOD Bangun).
+- **Sensitivitas kamera** (WASD, mouse, zoom) dengan seretan mouse yang dihaluskan; layar tunggu "Please wait..." yang memblokir seluruh halaman saat memuat.
+- **Pustaka suara** disimpan di IndexedDB; titik mata kokpit per kendaraan.
+- **Keputusan skala dunia (diputuskan 2026-10-21, ikut kebiasaan game)**: tidak ada konversi fisik 1 stud = n meter. Kecepatan jelajah kendaraan (0,7 x panjangnya per detik) ditampilkan sebagai kecepatan jelajah umum jenisnya: mobil 60, truk 50, bus 45, motor 70 km/jam; gas penuh/ngebut otomatis menunjukkan angka lebih tinggi. Dengan begitu model kecil dan besar sama-sama terbaca wajar. Kecepatan gerak sebenarnya tidak berubah.

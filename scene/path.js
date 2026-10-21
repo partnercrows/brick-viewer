@@ -132,6 +132,9 @@ export function createRunner(actor, wheelbase, { attach = false, speed = 0, star
   const runner = {
     curve, s: 0, dir: 1, speed, wheelbase, state: 'run', turnT: 0, turnBase: 0,
     delayLeft: attach ? 0 : path.delay, blockedT: 0, finished: false, sig: pathSig(path),
+    // Titik dengan waktu tunggu (elemen ke-3: detik), mis. lampu merah atau halte: posisinya pada kurva.
+    stops: path.points.map((q, i) => (q[2] > 0 ? { i, t: q[2], s: nearestS(curve, q[0], q[1]) } : null)).filter(Boolean),
+    waitLeft: 0, lastStop: -1,
   };
   // Pada loop, sudut di titik awal dibulatkan sehingga kurva tidak tepat melewatinya:
   // mulai dari titik kurva terdekat (selisih paling jauh sebesar radius belok).
@@ -162,6 +165,7 @@ export function stepRunner(actor, r, dt, solids) {
     return;
   }
   if (r.finished) { r.speed *= Math.exp(-4 * dt); return; }
+  if (r.waitLeft > 0) { r.waitLeft -= dt; r.speed *= Math.exp(-8 * dt); return; }
 
   const curve = r.curve;
   const kappa = curvatureAt(curve, r.s) * r.dir;
@@ -172,6 +176,16 @@ export function stepRunner(actor, r, dt, solids) {
     const remaining = r.dir > 0 ? curve.length - r.s : r.s;
     target = Math.min(target, Math.sqrt(2 * vTop * 1.2 * Math.max(remaining, 0)) + 6);
   }
+  // Titik tunggu di depan: melambat dan berhenti tepat di titik, menunggu, lalu lanjut.
+  const L = curve.length;
+  r.stops.forEach((st) => {
+    let ahead = (st.s - r.s) * r.dir;
+    if (curve.closed) ahead = ((ahead % L) + L) % L;
+    if (st.i === r.lastStop) { if (ahead > 80 && ahead < L - 80) r.lastStop = -1; return; }
+    if (ahead < 0 || ahead > 400) return;
+    target = Math.min(target, Math.sqrt(2 * vTop * 1.2 * Math.max(ahead - 6, 0)) + 6);
+    if (ahead < 10) { r.waitLeft = st.t; r.lastStop = st.i; r.speed = 0; }
+  });
   r.speed += (target - r.speed) * (1 - Math.exp(-1.8 * dt));
 
   const pos = actor.root.position;
