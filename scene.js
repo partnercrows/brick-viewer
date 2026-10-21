@@ -13,6 +13,7 @@ import { isSolid, obbOf, obbsOf, ensureHull, clipSegment } from './scene/collisi
 import { CameraRig } from './scene/cameraRig.js';
 import { Look, THEMES, defaultLook } from './scene/look.js';
 import { mergeActor } from './scene/merge.js';
+import { bakeEdits } from './scene/exportMpd.js';
 import { Recorder, outputSize } from './scene/recorder.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
 import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig } from './scene/path.js';
@@ -807,7 +808,8 @@ function renderProps() {
     <div class="btns"><button id="pColorReset">Kembalikan warna asli</button></div>
     <p class="hint" id="pSize"></p>
     <div class="row"><label>Tabrakan</label><select id="pCollide"><option value="auto">Otomatis (pelat tembus)</option><option value="solid">Padat</option><option value="ghost">Tembus</option></select></div>
-    <div class="btns"><button id="bToggle" class="${brickMode ? 'on' : ''}">${brickMode ? 'Selesai edit brick' : 'Edit brick'}</button></div>
+    <div class="btns"><button id="bToggle" class="${brickMode ? 'on' : ''}">${brickMode ? 'Selesai edit brick' : 'Edit brick'}</button>
+      ${Object.keys(a.edits).length ? '<button id="bExport" title="Menulis geseran, sembunyi, dan warna per keping ke berkas MPD yang bisa dibuka di editor atau viewer">Unduh MPD hasil edit</button>' : ''}</div>
     ${vehiclePanel}
     ${brickPanel}`;
 
@@ -836,6 +838,18 @@ function renderProps() {
   $('pColor').addEventListener('change', () => { colorUndone = false; });
   $('pColorReset').addEventListener('click', () => { pushUndo(); applyColor(a, null); });
   $('bToggle').addEventListener('click', () => setBrickMode(!brickMode));
+  if ($('bExport')) {
+    $('bExport').addEventListener('click', () => {
+      try {
+        const res = bakeEdits(sources.get(a.sourceKey) || '', a);
+        download(`${a.name.replace(/[^\w.-]+/g, '_')}-edit.mpd`, res.text, 'text/plain');
+        setInfo(`MPD hasil edit diunduh: ${res.changed} perubahan posisi/warna, ${res.hidden} keping dihapus${res.copies ? `, ${res.copies} submodel disalin khusus instans ini` : ''}. Warna objek keseluruhan dan tanda roda tidak ikut (khusus scene).`);
+      } catch (err) {
+        console.error(err);
+        setInfo(`Gagal membuat MPD: ${err.message || err}`);
+      }
+    });
+  }
   $('pCollide').addEventListener('change', commit((x) => { x.collide = $('pCollide').value; }));
 
   if (isVehicle) { bindVehiclePanel(a); bindPathPanel(a); bindAudioPanel(a); }
@@ -1037,8 +1051,8 @@ function sceneToJSON() {
   };
 }
 
-function download(name, text) {
-  const url = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+function download(name, text, type = 'application/json') {
+  const url = URL.createObjectURL(new Blob([text], { type }));
   const a = document.createElement('a');
   a.href = url; a.download = name;
   document.body.appendChild(a); a.click(); a.remove();
@@ -3175,4 +3189,4 @@ function frame() {
 frame();
 
 // Untuk pengujian dan debug dari console.
-window.__scene = { renderer, passState, looks, getLook: () => look, setLook, recorder, getLastRecording: () => lastRecording, startRecording, stopRecording, audio, soundLib, addSounds, runners, manual, pathState: () => ({ pathMode, selPoint }), setPathMode, addPathPoint, rig, cameras, saveCamera, THREE, enterPlay, exitPlay, keys, getPlay: () => ({ playing, player, drivers }), stepPlay, setBrickMode, editPart, getSel: () => ({ selectedId, selPart, brickMode }), pickPart: (i) => { selPart = i; renderProps(); }, actors, scene, camera, orbit, sceneToJSON, loadSceneJSON, addModelFromText, select };
+window.__scene = { renderer, sources, bakeEdits, editPartFn: null, passState, looks, getLook: () => look, setLook, recorder, getLastRecording: () => lastRecording, startRecording, stopRecording, audio, soundLib, addSounds, runners, manual, pathState: () => ({ pathMode, selPoint }), setPathMode, addPathPoint, rig, cameras, saveCamera, THREE, enterPlay, exitPlay, keys, getPlay: () => ({ playing, player, drivers }), stepPlay, setBrickMode, editPart, getSel: () => ({ selectedId, selPart, brickMode }), pickPart: (i) => { selPart = i; renderProps(); }, actors, scene, camera, orbit, sceneToJSON, loadSceneJSON, addModelFromText, select };
