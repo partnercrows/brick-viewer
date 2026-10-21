@@ -51,6 +51,34 @@ export const isCapePartNode = (part) => {
 /** Apakah keping ini bagian roda menurut katalog part (kategori wheel)? */
 export const isWheelPartNode = (part) => isWheelName(part.userData.fileName);
 
+/**
+ * Apakah actor ini tampak seperti kendaraan beroda? Sedikitnya 3 roda (kategori "wheel" di katalog) yang menapak di dasar
+ * model dan tersebar sepanjang sedikitnya 40% panjangnya; model sangat besar (gedung) dikecualikan. Dipakai untuk
+ * menjadikan mobil/truk kendaraan secara otomatis tanpa pengguna mengatur satu per satu.
+ */
+export function looksLikeVehicle(actor) {
+  if (!wheelIds || !wheelIds.size || !actor.parts.length) return false;
+  return inModelFrame(actor, () => {
+    const box = new THREE.Box3();
+    actor.parts.forEach((p) => box.union(new THREE.Box3().setFromObject(p)));
+    const size = box.getSize(new THREE.Vector3());
+    const len = Math.max(size.x, size.z);
+    if (len > 1600 || len < 60) return false;
+    const centres = [];
+    actor.parts.forEach((p) => {
+      if (!isWheelName(p.userData.fileName)) return;
+      const b = new THREE.Box3().setFromObject(p);
+      const h = b.max.y - b.min.y;
+      if (h < 8 || b.min.y > box.min.y + h * 0.5 + 4) return;
+      const c = b.getCenter(new THREE.Vector3());
+      if (!centres.some((o) => o.distanceTo(c) < 6)) centres.push(c);
+    });
+    if (centres.length < 3) return false;
+    const span = (k) => Math.max(...centres.map((c) => c[k])) - Math.min(...centres.map((c) => c[k]));
+    return Math.max(span('x'), span('z')) >= len * 0.4;
+  });
+}
+
 const FORWARD_VECTORS = {
   '+x': [1, 0, 0], '-x': [-1, 0, 0], '+z': [0, 0, 1], '-z': [0, 0, -1],
 };

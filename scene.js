@@ -7,7 +7,7 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { readModelText } from './io.js';
 import { parseLDraw } from './scene/ldraw.js';
-import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode } from './scene/vehicle.js';
+import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode, looksLikeVehicle } from './scene/vehicle.js';
 import { createDriver, stepDriver, worldForward } from './scene/drive.js';
 import { isSolid, obbOf, obbsOf, ensureHull, clipSegment } from './scene/collision.js';
 import { CameraRig } from './scene/cameraRig.js';
@@ -18,7 +18,7 @@ import { createCraft, stepBoat, stepPlane, floatBoat, flyPlanePath, resetAttitud
 import { FLOORS } from './scene/floor.js';
 import { WEATHER } from './scene/sky.js';
 import { SPIN_DEFAULT, prepareSpin, stepSpin, resetSpin, spinNodesOf } from './scene/spin.js';
-import { prepareRig, resetRig, rigParts, animateRig, poseSeated, createWalker, stepWalker, summarizeRig, MINIFIG_LDR, MINIFIG_CAPE_LDR } from './scene/person.js';
+import { prepareRig, resetRig, rigParts, animateRig, poseSeated, createWalker, stepWalker, describeLimbs, MINIFIG_LDR, MINIFIG_CAPE_LDR } from './scene/person.js';
 import { Recorder, outputSize } from './scene/recorder.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
 import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig, followTrailers } from './scene/path.js';
@@ -132,7 +132,7 @@ const FORWARD_CHOICES = ['auto', '+x', '-x', '+z', '-z'];
 
 // Titik mata kamera kokpit: f = maju dari tengah (x setengah panjang), h = tinggi (x tinggi kendaraan).
 const DEFAULT_EYE = { f: 0.25, h: 0.68 };
-function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, spin, trailers, audio: audioCfg }) {
+function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, spin, trailers, noAuto, audio: audioCfg }) {
   const root = new THREE.Group();
   root.add(model);
   const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
@@ -142,6 +142,7 @@ function makeActor({ id, name, kind, motion, sourceKey, model, transform, color,
     vehicle: { forward: 'auto', cfg: null, wheels: [], eye: { ...DEFAULT_EYE } }, helpers: [], collide: collide || 'auto',
     path: path ? JSON.parse(JSON.stringify(path)) : null,
     trailers: trailers ? [...trailers] : [],
+    noAuto: !!noAuto,
     spin: { ...SPIN_DEFAULT(), ...(spin || {}), parts: spin && spin.parts ? [...spin.parts] : [] },
     audio: { ...DEFAULT_AUDIO(), ...(audioCfg || {}), pitch: audioCfg && audioCfg.pitch ? [...audioCfg.pitch] : null },
   };
@@ -346,6 +347,7 @@ async function addModelFromText(text, label) {
     refreshList();
     if (actors.size === 1) focusSelected();
     setInfo(`${actor.name} ditambahkan (${Math.round(size.x)} x ${Math.round(size.z)} LDU).`);
+    if (autoDetectVehicles().includes(actor.name)) setInfo(`${actor.name} dikenali sebagai kendaraan (roda terdeteksi). Pilih Jenis > Statis bila hanya hiasan.`);
   } catch (err) {
     console.error(err);
     setInfo(`Gagal memuat ${label}: ${err.message || err}`);
@@ -450,6 +452,7 @@ function snapshot() {
       path: a.path ? JSON.parse(JSON.stringify(a.path)) : null,
       spin: { ...a.spin, parts: [...a.spin.parts] },
       trailers: [...a.trailers],
+      noAuto: a.noAuto,
       audio: { ...a.audio, pitch: a.audio.pitch ? [...a.audio.pitch] : null },
       forward: a.vehicle.forward,
       cfg: a.vehicle.cfg ? a.vehicle.cfg.map((c) => ({ ...c })) : null,
@@ -482,6 +485,7 @@ function restore(snap) {
     a.path = s.path ? JSON.parse(JSON.stringify(s.path)) : null;
     a.spin = { ...SPIN_DEFAULT(), ...(s.spin || {}), parts: s.spin && s.spin.parts ? [...s.spin.parts] : [] };
     a.trailers = s.trailers ? [...s.trailers] : [];
+    a.noAuto = !!s.noAuto;
     a.audio = { ...DEFAULT_AUDIO(), ...s.audio, pitch: s.audio && s.audio.pitch ? [...s.audio.pitch] : null };
     a.edits = JSON.parse(JSON.stringify(s.edits));
     a.vehicle.forward = s.forward;
@@ -712,6 +716,29 @@ $('props').addEventListener('toggle', (e) => {
   if (d.dataset && d.dataset.sec) { if (d.open) openSecs.add(d.dataset.sec); else openSecs.delete(d.dataset.sec); }
 }, true);
 
+// Mobil/truk yang masih statis dijadikan kendaraan otomatis (roda, arah depan, pivot disiapkan sendiri), supaya tidak perlu
+// diatur satu per satu. Actor yang sengaja dipilih "Statis" (noAuto) dilewati. Kembali daftar nama yang diubah.
+function autoDetectVehicles() {
+  const found = [...actors.values()].filter((a) => {
+    if (a.kind !== 'static' || a.motion || a.noAuto || a.vehChecked) return false;
+    const r = looksLikeVehicle(a);
+    if (r === null) return false;     // katalog belum siap: periksa lagi nanti
+    a.vehChecked = true;
+    return r;
+  });
+  if (!found.length) return [];
+  pushUndo();
+  found.forEach((a) => {
+    a.kind = 'vehicle';
+    a.vehicle.wheels = [];
+    refreshVehicle(a);
+  });
+  syncHelperVisibility();
+  refreshList();
+  renderProps();
+  return found.map((a) => a.name);
+}
+
 // Statis <-> kendaraan: kendaraan menyiapkan roda, arah depan, dan pivot.
 function setActorKind(a, kindIn) {
   pushUndo();
@@ -721,6 +748,7 @@ function setActorKind(a, kindIn) {
   const kind = motion === 'water' ? 'static' : (motion ? 'vehicle' : kindIn);
   a.kind = kind;
   a.motion = motion;
+  a.noAuto = kindIn === 'static';   // pilihan manual Statis (mis. mobil terparkir sebagai dekorasi) tidak diubah otomatis
   if (motion === 'boat' || motion === 'plane') a.audio.preset = motion;
   if (person) {
     a.vehicle.forward = a.vehicle.forward === 'auto' ? '+z' : a.vehicle.forward;   // minifig LDraw menghadap -Z, setelah dibalik menjadi +Z
@@ -936,8 +964,7 @@ function bindSpinPanel(a) {
 function bindPersonPanel(a) {
   $('perForward').value = a.motion === 'person' && a.vehicle.forward === 'auto' ? '+z' : a.vehicle.forward;
   if (a.motion === 'person') {
-    const rig = a.rig || prepareRig(a);
-    $('perInfo').textContent = `Terdeteksi: ${summarizeRig(rig)}. Kaki dan lengan hanya bergerak bila bagian itu berupa part terpisah (kaki 3816/3817, lengan 3818/3819).`;
+    $('perInfo').textContent = `Terdeteksi: ${describeLimbs(a)}. Kaki dan lengan hanya bergerak bila bagian itu berupa part terpisah (kaki 3816/3817, lengan 3818/3819).`;
   } else {
     const f = a.vehicle.forwardVec;
     const nm = f ? (Math.abs(f.x) > Math.abs(f.z) ? (f.x >= 0 ? '+X' : '-X') : (f.z >= 0 ? '+Z' : '-Z')) : '?';
@@ -1129,6 +1156,7 @@ function sceneToJSON() {
       path: a.path || undefined,
       spin: a.spin.mode !== 'off' ? a.spin : undefined,
       trailers: a.trailers.length ? a.trailers : undefined,
+      noAuto: a.noAuto || undefined,
       audio: a.kind === 'vehicle' ? a.audio : undefined,
       edits: Object.keys(a.edits).length ? a.edits : undefined,
       vehicle: a.kind === 'vehicle' ? { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye } : undefined,
@@ -1192,7 +1220,7 @@ async function loadSceneJSON(data) {
       makeActor({
         id: s.id, name: s.name, kind: s.kind, motion: s.motion, sourceKey: s.source,
         model: base.clone(true), transform: s.transform, color: s.color,
-        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, audio: s.audio,
+        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, noAuto: s.noAuto, audio: s.audio,
       });
       idCounter = Math.max(idCounter, (Number(String(s.id).replace(/\D/g, '')) || 0) + 1);
     }
@@ -1288,6 +1316,8 @@ function applyPixelRatio() {
 async function enterPlay() {
   if (entering || playing) return;
   lodUnmergeAll();
+  const auto = autoDetectVehicles();
+  if (auto.length) setInfo(`Kendaraan terdeteksi otomatis: ${auto.join(', ')}. Pilih Jenis > Statis pada actor yang hanya hiasan.`);
   const list = vehicles();
   if (!list.length) {
     // Tanpa kendaraan tidak ada yang bisa disetir atau berjalan, jadi Play tampak "tidak berbuat apa-apa".
@@ -1414,6 +1444,8 @@ function switchPlayer(next) {
 }
 
 const camFwd = new THREE.Vector3();
+// Kamera kokpit untuk orang = pandangan orang pertama: setinggi mata dan sedikit di depan wajah supaya kepala/rambut tidak terlihat.
+const PERSON_EYE = { f: 1.65, h: 0.84 };
 function updatePlayCamera(dt, d) {
   const a = player;
   const s = a.root.scale.x;
@@ -1432,7 +1464,7 @@ function updatePlayCamera(dt, d) {
     lift: a.root.position.y,
     liftFull: a.motion === 'plane',
     keys,
-    eye: a.vehicle.eye,
+    eye: a.motion === 'person' ? PERSON_EYE : a.vehicle.eye,
     fixed: cameras,
     clip: (from, to) => clipSegment(from, to, solids, a),
   });

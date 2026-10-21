@@ -12,12 +12,13 @@ float vnoise(vec2 p) {
   vec2 i = floor(p); vec2 f = fract(p); f = f * f * (3.0 - 2.0 * f);
   return mix(mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x), mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x), f.y);
 }
-float fbm(vec2 p) { float s = 0.0; float a = 0.5; for (int i = 0; i < 5; i++) { s += a * vnoise(p); p = p * 2.03 + 7.1; a *= 0.5; } return s; }
+float fbm(vec2 p) { float s = 0.0; float a = 0.5; for (int i = 0; i < 4; i++) { s += a * vnoise(p); p = p * 2.03 + 7.1; a *= 0.5; } return s; }
+float fbm3(vec2 p) { float s = 0.0; float a = 0.5; for (int i = 0; i < 3; i++) { s += a * vnoise(p); p = p * 2.03 + 7.1; a *= 0.5; } return s; }
 float cloudDensity(vec3 d, float time, float cover) {
   float h = d.y;
   if (h <= 0.0) return 0.0;
   vec2 uv = d.xz / (h + 0.2) * 0.85 + vec2(time * 0.012, time * 0.004);
-  float n = fbm(uv * 1.3) * 0.72 + fbm(uv * 3.4 + 11.0) * 0.28;
+  float n = fbm(uv * 1.3) * 0.72 + fbm3(uv * 3.4 + 11.0) * 0.28;
   return smoothstep(1.0 - cover, 1.0 - cover + 0.13, n) * smoothstep(0.0, 0.16, h);
 }
 `;
@@ -51,8 +52,7 @@ uniform float uTime; uniform float uCover; uniform float uSunVis; uniform float 
 ${NOISE}
 void main() {
   vec3 d = normalize(vDir);
-  float dens = cloudDensity(d, uTime, uCover);
-  float vis = 1.0 - dens * 0.92;
+  if (uSunVis + uNight <= 0.001 || d.y < -0.02) discard;
   float sd = max(dot(d, uSunDir), 0.0);
   vec3 col = vec3(1.0, 0.92, 0.75) * (smoothstep(0.99935, 0.99975, sd) * 7.0 + pow(sd, 380.0) * 0.8 + pow(sd, 48.0) * 0.16) * uSunVis;
   float md = max(dot(d, uMoonDir), 0.0);
@@ -64,7 +64,9 @@ void main() {
   vec3 off = (vec3(hash21(sc.xy + 3.1), hash21(sc.yz + 7.7), hash21(sc.zx + 1.9)) - 0.5) * 0.6;
   float star = step(0.97, r) * smoothstep(0.1, 0.0, length(sf - off)) * (0.6 + 0.4 * sin(uTime * 2.0 + r * 80.0)) * smoothstep(0.02, 0.25, d.y);
   col += vec3(0.85, 0.9, 1.0) * star * 1.9 * uNight;
-  gl_FragColor = vec4(col * vis, 1.0);
+  if (dot(col, vec3(1.0)) < 0.002) discard;
+  float dens = cloudDensity(d, uTime, uCover);
+  gl_FragColor = vec4(col * (1.0 - dens * 0.92), 1.0);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }
@@ -126,22 +128,59 @@ export class SkyLayers {
 const BOX = 2600;
 const RAIN_H = 1700;
 
+const RAIN_VERT = `
+attribute float aEnd;
+uniform float uTime; uniform vec3 uCam; uniform float uBox; uniform float uH; uniform float uSpeed; uniform float uWind; uniform float uLen;
+varying float vEnd;
+void main() {
+  float fall = mod(position.y - uTime * uSpeed, uH);
+  float x = uCam.x + mod(position.x + uTime * uWind - uCam.x, uBox) - uBox * 0.5;
+  float z = uCam.z + mod(position.z - uCam.z, uBox) - uBox * 0.5;
+  float y = max(uCam.y - 700.0 + fall, 0.0);
+  vEnd = aEnd;
+  vec3 p = vec3(x + aEnd * uWind * 0.03, y + aEnd * uLen, z);
+  gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+}
+`;
+const RAIN_FRAG = `
+varying float vEnd;
+uniform vec3 uColor; uniform float uOpacity;
+void main() {
+  gl_FragColor = vec4(uColor, uOpacity * (1.0 - 0.55 * vEnd));
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+// Hujan dihitung seluruhnya di GPU (posisi tiap butir dari waktu dan posisi kamera di vertex shader), jadi tidak ada
+// pekerjaan CPU per frame berapa pun jumlah butirnya.
 export class Rain {
   constructor(scene, max = 5200) {
     this.max = max;
     this.geo = new THREE.BufferGeometry();
-    this.pos = new Float32Array(max * 6);
-    this.geo.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
-    const r = (() => { let a = 12345; return () => { a = (a * 1664525 + 1013904223) >>> 0; return a / 4294967296; }; })();
-    this.base = new Float32Array(max * 3);
-    for (let i = 0; i < max; i += 1) { this.base[i * 3] = r() * BOX; this.base[i * 3 + 1] = r() * RAIN_H; this.base[i * 3 + 2] = r() * BOX; }
-    this.mat = new THREE.LineBasicMaterial({ color: 0xc4d4e4, transparent: true, opacity: 0.42, depthWrite: false, fog: false });
+    const pos = new Float32Array(max * 6);
+    const end = new Float32Array(max * 2);
+    let a = 12345;
+    const r = () => { a = (a * 1664525 + 1013904223) >>> 0; return a / 4294967296; };
+    for (let i = 0; i < max; i += 1) {
+      const x = r() * BOX; const y = r() * RAIN_H; const z = r() * BOX;
+      pos.set([x, y, z, x, y, z], i * 6);
+      end[i * 2 + 1] = 1;
+    }
+    this.geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    this.geo.setAttribute('aEnd', new THREE.BufferAttribute(end, 1));
+    this.mat = new THREE.ShaderMaterial({
+      vertexShader: RAIN_VERT, fragmentShader: RAIN_FRAG, transparent: true, depthWrite: false, fog: false,
+      uniforms: {
+        uTime: { value: 0 }, uCam: { value: new THREE.Vector3() }, uBox: { value: BOX }, uH: { value: RAIN_H },
+        uSpeed: { value: 1500 }, uWind: { value: 160 }, uLen: { value: 46 }, uColor: { value: new THREE.Color(0xc4d4e4) }, uOpacity: { value: 0.42 },
+      },
+    });
     this.lines = new THREE.LineSegments(this.geo, this.mat);
     this.lines.frustumCulled = false;
     this.lines.renderOrder = 900;
     this.lines.visible = false;
     scene.add(this.lines);
-    this.t = 0;
     this.count = 0;
   }
 
@@ -154,25 +193,7 @@ export class Rain {
 
   update(dt, cam) {
     if (!this.lines.visible || !this.count) return;
-    this.t += dt;
-    const speed = 1500;
-    const wind = 160;
-    const len = 46;
-    const p = this.pos;
-    const wrap = (v, size) => ((v % size) + size) % size;
-    for (let i = 0; i < this.count; i += 1) {
-      const bx = this.base[i * 3]; const by = this.base[i * 3 + 1]; const bz = this.base[i * 3 + 2];
-      const fall = wrap(by - this.t * speed, RAIN_H);
-      const drift = this.t * wind;
-      const x = cam.x + wrap(bx + drift - cam.x, BOX) - BOX / 2;
-      const z = cam.z + wrap(bz - cam.z, BOX) - BOX / 2;
-      let y = cam.y - 700 + fall;
-      let y2 = y + len;
-      if (y < 0) { y = 0; y2 = Math.max(0, y2); }
-      const j = i * 6;
-      p[j] = x; p[j + 1] = y; p[j + 2] = z;
-      p[j + 3] = x + wind * 0.03; p[j + 4] = y2; p[j + 5] = z;
-    }
-    this.geo.attributes.position.needsUpdate = true;
+    this.mat.uniforms.uTime.value += dt;
+    this.mat.uniforms.uCam.value.copy(cam);
   }
 }

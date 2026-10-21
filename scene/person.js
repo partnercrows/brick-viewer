@@ -23,6 +23,17 @@ const LIMB = [
 ];
 const baseName = (p) => String(p.userData.fileName || '').toLowerCase().replace(/\.dat$/, '');
 
+/** Ringkasan tanpa efek samping (tidak menyiapkan rangka): menghitung kaki/lengan/tangan dari nama keping. */
+export function describeLimbs(actor) {
+  const n = { leg: 0, arm: 0, hand: 0, cape: 0 };
+  actor.parts.forEach((part) => {
+    if (isCapePartNode(part)) { n.cape += 1; return; }
+    const hit = LIMB.find(([re]) => re.test(baseName(part)));
+    if (hit) n[hit[1]] += 1;
+  });
+  return `${n.leg} kaki, ${n.arm} lengan, ${n.hand} tangan${n.cape ? ', jubah' : ''}`;
+}
+
 /** Apakah actor ini punya kaki dan lengan yang bisa digerakkan? Dipakai untuk memberi tahu pengguna. */
 export function summarizeRig(rig) {
   if (!rig) return 'Belum disiapkan';
@@ -86,7 +97,7 @@ export function prepareRig(actor) {
       const fwdL = f.clone().transformDirection(inv).normalize();
       const moved = down.clone().applyAxisAngle(l.axis, 0.2).sub(down);
       l.fwdSign = moved.dot(fwdL) >= 0 ? 1 : -1;
-      if (l.kind === 'cape') prepareCape(l, f, lat);
+      if (l.kind === 'cape') prepareCape(l, f, lat, backObstacles(actor, usable, l, f));
     });
     const hasCape = usable.some((l) => l.kind === 'cape');
     return { limbs: usable, phase: 0, bob: 0, model, baseModelY: model.position.y, hasCape, flare: 0, air: 0 };
@@ -94,6 +105,22 @@ export function prepareRig(actor) {
     root.position.copy(saved.p); root.quaternion.copy(saved.q); root.scale.copy(saved.s);
     root.updateMatrixWorld(true);
   }
+}
+
+/** Perlengkapan yang berada DI BELAKANG jubah (mis. sarung pedang): jubah yang mengembang tidak boleh menembusnya. */
+function backObstacles(actor, limbs, cape, f) {
+  const raw = actor.model.children.find((c) => c.userData && c.userData.fileName !== undefined) || actor.model.children[0];
+  if (!raw) return [];
+  const isAnc = (a, b) => { for (let n = b; n; n = n.parent) if (n === a) return true; return false; };
+  const skip = limbs.map((l) => l.part);
+  const capeBack = cape.centre.dot(new THREE.Vector3(f.x, 0, f.z));
+  return raw.children.filter((c) => {
+    if (!c.userData || c.userData.fileName === undefined) return false;
+    if (skip.some((o) => isAnc(c, o) || isAnc(o, c))) return false;
+    const box = new THREE.Box3().setFromObject(c);
+    if (box.isEmpty()) return false;
+    return box.getCenter(new THREE.Vector3()).dot(new THREE.Vector3(f.x, 0, f.z)) < capeBack - 1;
+  });
 }
 
 const NOT_CAPE_DESC = /(sword|katana|blade|gun|rifle|blaster|pistol|(?<![a-z])bow(?![a-z])|axe|spear|staff|wand|scabbard|shield|wing|backpack|jetpack|quiver)/i;
@@ -133,7 +160,7 @@ function findLooseCape(actor, limbs, f, lat) {
 // Jubah kaku (part LDraw) dilenturkan dengan menggeser titik-titiknya: makin ke bawah makin besar putarannya di sekitar
 // leher, jadi ujung bawah mengembang ke belakang saat bergerak dan menjauhi lengan yang berayun. Geometri disalin
 // per actor (duplikat berbagi geometri), dan dikembalikan saat Play selesai.
-function prepareCape(l, f, lat) {
+function prepareCape(l, f, lat, obstacles = []) {
   const part = l.part;
   part.updateWorldMatrix(true, false);
   const invPart = new THREE.Matrix4().copy(part.matrixWorld).invert();
@@ -147,6 +174,7 @@ function prepareCape(l, f, lat) {
   const fwdP = f.clone().transformDirection(invPart).normalize();
   const moved = l.cape.downP.clone().applyAxisAngle(l.cape.axisP, 0.2).sub(l.cape.downP);
   l.cape.backSign = moved.dot(fwdP) >= 0 ? -1 : 1;     // putaran dengan tanda ini menggerakkan bawah jubah ke belakang
+  l.cape.obstacles = obstacles;
   part.traverse((n) => {
     if (!(n.isMesh || n.isLineSegments) || !n.geometry || !n.geometry.attributes.position) return;
     const orig = n.geometry;
@@ -167,10 +195,153 @@ function prepareCape(l, f, lat) {
       geo,
       pos,
       tArr,
+      kmax: null,
       nor: orig.attributes.normal ? orig.attributes.normal.array.slice() : null,
     });
   });
+  if (obstacles.length) computeClearance(l);
 }
+
+// Kelonggaran jubah: untuk tiap titik, mengembang sampai berapa (nilai "flare") sebelum jalurnya menembus perlengkapan di
+// belakangnya. Jalur titik = busur putaran di sekitar leher; diuji terhadap segitiga penghalang lewat hash ruang.
+function computeClearance(l) {
+  const c = l.cape;
+  const part = l.part;
+  part.updateWorldMatrix(true, false);
+  const inv = new THREE.Matrix4().copy(part.matrixWorld).invert();
+  const CELL = 6;
+  const grid = new Map();
+  const tris = [];
+  const key = (x, y, z) => `${x},${y},${z}`;
+  c.obstacles.forEach((node) => {
+    node.updateWorldMatrix(true, true);
+    node.traverse((o) => {
+      if (!o.isMesh || !o.geometry || !o.geometry.attributes.position) return;
+      const p = o.geometry.attributes.position;
+      const idx = o.geometry.index;
+      const m = new THREE.Matrix4().multiplyMatrices(inv, o.matrixWorld);
+      const n = idx ? idx.count : p.count;
+      for (let i = 0; i < n; i += 3) {
+        const v = [0, 1, 2].map((k) => new THREE.Vector3().fromBufferAttribute(p, idx ? idx.getX(i + k) : i + k).applyMatrix4(m));
+        const t = tris.length;
+        tris.push(v);
+        const mn = new THREE.Vector3().copy(v[0]).min(v[1]).min(v[2]);
+        const mx = new THREE.Vector3().copy(v[0]).max(v[1]).max(v[2]);
+        for (let x = Math.floor(mn.x / CELL); x <= Math.floor(mx.x / CELL); x += 1) for (let y = Math.floor(mn.y / CELL); y <= Math.floor(mx.y / CELL); y += 1) for (let z = Math.floor(mn.z / CELL); z <= Math.floor(mx.z / CELL); z += 1) {
+          const k = key(x, y, z);
+          if (!grid.has(k)) grid.set(k, []);
+          grid.get(k).push(t);
+        }
+      }
+    });
+  });
+  if (!tris.length) return;
+  // Titik jubah yang dekat penghalang (< NEAR) tetap di tempat; makin jauh makin bebas mengembang (sampai FAR). Mencegah
+  // jubah menyapu sarung/pedang yang menempel di punggung saat berlari, termasuk yang lolos dari uji tembus di bawah.
+  const NEAR = 7;
+  const FAR = 42;
+  const CC = 24;
+  const coarse = new Map();
+  tris.forEach((v, t) => {
+    const mn = new THREE.Vector3().copy(v[0]).min(v[1]).min(v[2]);
+    const mx = new THREE.Vector3().copy(v[0]).max(v[1]).max(v[2]);
+    for (let x = Math.floor(mn.x / CC); x <= Math.floor(mx.x / CC); x += 1) for (let y = Math.floor(mn.y / CC); y <= Math.floor(mx.y / CC); y += 1) for (let z = Math.floor(mn.z / CC); z <= Math.floor(mx.z / CC); z += 1) {
+      const k2 = key(x, y, z);
+      if (!coarse.has(k2)) coarse.set(k2, []);
+      coarse.get(k2).push(t);
+    }
+  });
+  const tri3 = new THREE.Triangle();
+  const cp = new THREE.Vector3();
+  const nearest = (pt) => {
+    let best = Infinity;
+    const seen = new Set();
+    const cx = Math.floor(pt.x / CC); const cy = Math.floor(pt.y / CC); const cz = Math.floor(pt.z / CC);
+    for (let x = cx - 2; x <= cx + 2; x += 1) for (let y = cy - 2; y <= cy + 2; y += 1) for (let z = cz - 2; z <= cz + 2; z += 1) {
+      const list = coarse.get(key(x, y, z));
+      if (!list) continue;
+      for (const t of list) {
+        if (seen.has(t)) continue;
+        seen.add(t);
+        tri3.set(tris[t][0], tris[t][1], tris[t][2]);
+        tri3.closestPointToPoint(pt, cp);
+        const d = cp.distanceTo(pt);
+        if (d < best) best = d;
+      }
+    }
+    return best;
+  };
+  const segHits = (a, b) => {
+    const mnx = Math.min(a.x, b.x); const mxx = Math.max(a.x, b.x);
+    const mny = Math.min(a.y, b.y); const mxy = Math.max(a.y, b.y);
+    const mnz = Math.min(a.z, b.z); const mxz = Math.max(a.z, b.z);
+    const seen = new Set();
+    const d = new THREE.Vector3().subVectors(b, a);
+    for (let x = Math.floor(mnx / CELL); x <= Math.floor(mxx / CELL); x += 1) for (let y = Math.floor(mny / CELL); y <= Math.floor(mxy / CELL); y += 1) for (let z = Math.floor(mnz / CELL); z <= Math.floor(mxz / CELL); z += 1) {
+      const list = grid.get(key(x, y, z));
+      if (!list) continue;
+      for (const t of list) {
+        if (seen.has(t)) continue;
+        seen.add(t);
+        const [v0, v1, v2] = tris[t];
+        const e1 = _e1.subVectors(v1, v0); const e2 = _e2.subVectors(v2, v0);
+        const h = _h.crossVectors(d, e2);
+        const det = e1.dot(h);
+        if (Math.abs(det) < 1e-9) continue;
+        const f = 1 / det;
+        const s = _s.subVectors(a, v0);
+        const u = f * s.dot(h);
+        if (u < 0 || u > 1) continue;
+        const q = _qv.crossVectors(s, e1);
+        const w = f * d.dot(q);
+        if (w < 0 || u + w > 1) continue;
+        const tt = f * e2.dot(q);
+        if (tt >= 0 && tt <= 1) return true;
+      }
+    }
+    return false;
+  };
+  const STEPS = 22;
+  const STEP = 0.05;
+  const cache = new Map();
+  const H = c.hingeP;
+  const k = c.axisP;
+  const cur = new THREE.Vector3();
+  const prev = new THREE.Vector3();
+  c.meshes.forEach((m) => {
+    const n = m.tArr.length;
+    m.kmax = new Float32Array(n).fill(STEPS * STEP);
+    for (let i = 0; i < n; i += 1) {
+      const t = m.tArr[i];
+      if (t === 0) continue;
+      const j = i * 3;
+      const ck = `${m.pos[j].toFixed(2)},${m.pos[j + 1].toFixed(2)},${m.pos[j + 2].toFixed(2)}`;
+      if (cache.has(ck)) { m.kmax[i] = cache.get(ck); continue; }
+      prev.set(m.pos[j], m.pos[j + 1], m.pos[j + 2]);
+      const dist = nearest(prev);
+      const free = dist <= NEAR ? 0 : (dist >= FAR ? STEPS * STEP : ((dist - NEAR) / (FAR - NEAR)) * STEPS * STEP);
+      let safe = STEPS * STEP;
+      for (let s = 1; s <= STEPS; s += 1) {
+        const ang = c.backSign * (s * STEP * t * (0.4 + 0.6 * t));
+        cur.set(m.pos[j] - H.x, m.pos[j + 1] - H.y, m.pos[j + 2] - H.z);
+        _q2.setFromAxisAngle(k, ang);
+        cur.applyQuaternion(_q2).add(H);
+        if (segHits(prev, cur)) { safe = Math.max(0, (s - 2) * STEP); break; }
+        prev.copy(cur);
+      }
+      safe = Math.min(safe, free);
+      cache.set(ck, safe);
+      m.kmax[i] = safe;
+    }
+  });
+}
+
+const _e1 = new THREE.Vector3();
+const _e2 = new THREE.Vector3();
+const _h = new THREE.Vector3();
+const _s = new THREE.Vector3();
+const _qv = new THREE.Vector3();
+const _q2 = new THREE.Quaternion();
 
 // Putaran Rodrigues skalar per titik (tanpa alokasi): jubah bisa berisi puluhan ribu titik dan dihitung tiap frame.
 function bendCape(l, flare, flutter, phase) {
@@ -192,7 +363,9 @@ function bendCape(l, flare, flutter, phase) {
         if (na) { na[j] = m.nor[j]; na[j + 1] = m.nor[j + 1]; na[j + 2] = m.nor[j + 2]; }
         continue;
       }
-      const ang = c.backSign * (flare * t * (0.4 + 0.6 * t) + flutter * Math.sin(phase * 2 + t * 3.2) * t);
+      const lim = m.kmax ? m.kmax[i] : 9;
+      const fl = flare < lim ? flare : lim;
+      const ang = c.backSign * (fl * t * (0.4 + 0.6 * t) + flutter * (fl < flare ? 0.25 : 1) * Math.sin(phase * 2 + t * 3.2) * t);
       const cs = Math.cos(ang);
       const sn = Math.sin(ang);
       const omc = 1 - cs;
