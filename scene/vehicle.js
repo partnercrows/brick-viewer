@@ -105,6 +105,45 @@ function inModelFrame(actor, fn) {
 // kotak model, yang menyesatkan pada kendaraan berbentuk L atau berbagai aksesori); bila roda kurang dari 3, sumbu
 // terpanjang kotak. Tanda: ke arah kaca depan (windscreen) dari pusat; tanpa kaca depan tetap positif.
 function guessForward(parts, box, centre, size) {
+  // Rata-rata poros roda yang menapak (searah satu sama lain); depan = tegak lurus poros di bidang tanah.
+  const axles = [];
+  parts.forEach((p) => {
+    if (!isWheelName(p.userData.fileName)) return;
+    const b = new THREE.Box3().setFromObject(p);
+    const h = b.max.y - b.min.y;
+    if (b.min.y > box.min.y + h * 0.35 + 1) return;
+    const ax = wheelAxle(p);
+    if (!ax || ax.roundness > ROUND_LIMIT || Math.abs(ax.axisWorld.y) > 0.5) return;
+    axles.push(ax.axisWorld);
+  });
+  let along = null;
+  if (axles.length >= 2) {
+    const ref = axles[0];
+    const sum = new THREE.Vector3();
+    axles.forEach((a) => sum.addScaledVector(a, a.dot(ref) >= 0 ? 1 : -1));
+    sum.y = 0;
+    if (sum.lengthSq() > 1e-6) {
+      sum.normalize();
+      along = new THREE.Vector3(-sum.z, 0, sum.x);
+      // hampir sejajar sumbu: luruskan (hindari kemiringan semu akibat pembulatan)
+      const ang = Math.atan2(along.x, along.z);
+      const snap = Math.round(ang / (Math.PI / 2)) * (Math.PI / 2);
+      if (Math.abs(ang - snap) < 0.05) along.set(Math.round(Math.sin(snap)), 0, Math.round(Math.cos(snap)));
+    }
+  }
+  if (along) {
+    // Bentuk baku: komponen terbesar positif (sama dengan aturan lama +X/+Z). Lalu dibalik ke arah kaca depan bila ada.
+    if ((Math.abs(along.x) >= Math.abs(along.z) ? along.x : along.z) < 0) along.negate();
+    const glass = parts.filter((p) => windscreenIds.has(String(p.userData.fileName || '').toLowerCase()));
+    if (glass.length) {
+      const mean = new THREE.Vector3();
+      glass.forEach((p) => mean.add(new THREE.Box3().setFromObject(p).getCenter(new THREE.Vector3())));
+      mean.divideScalar(glass.length).sub(centre);
+      const off = mean.x * along.x + mean.z * along.z;
+      if (Math.abs(off) > Math.max(size.x, size.z) * 0.03 && off < 0) along.negate();
+    }
+    return along;
+  }
   const centres = [];
   parts.forEach((p) => {
     if (!isWheelName(p.userData.fileName)) return;
@@ -138,24 +177,42 @@ function context(parts, choice) {
   const centre = box.getCenter(new THREE.Vector3());
   const size = box.getSize(new THREE.Vector3());
   const chosen = FORWARD_VECTORS[choice];
-  const forward = chosen ? new THREE.Vector3(...chosen) : guessForward(parts, box, centre, size);
+  let forward = chosen ? new THREE.Vector3(...chosen) : guessForward(parts, box, centre, size);
+  if (choice === 'auto-r') forward = forward.clone().negate();
   const forwardIsX = Math.abs(forward.x) > Math.abs(forward.z);
   const sign = (forwardIsX ? forward.x : forward.z) >= 0 ? 1 : -1;
   return { centre, size, forward, forwardIsX, sign, minY: box.min.y };
 }
 
 function steersAt(centreWorld, ctx) {
-  const along = (ctx.forwardIsX ? centreWorld.x - ctx.centre.x : centreWorld.z - ctx.centre.z) * ctx.sign;
-  return along > ctx.size[ctx.forwardIsX ? 'x' : 'z'] * STEER_FRACTION;
+  const f = ctx.forward;
+  const along = (centreWorld.x - ctx.centre.x) * f.x + (centreWorld.z - ctx.centre.z) * f.z;
+  const extent = Math.abs(f.x) * ctx.size.x + Math.abs(f.z) * ctx.size.z;
+  return along > extent * STEER_FRACTION;
 }
 
-// Satu roda: poros (sumbu yang paling bulat), jari-jari, dan pusat hub. Bagian ini diambil
-// dari viewer: part berputar mengelilingi porosnya LEWAT PUSAT HUB, bukan titik asal part,
-// karena asal part LDraw bisa di mana saja.
-function measureWheel(part, idx, ctx, { force }) {
-  const box = new THREE.Box3().setFromObject(part);
-  if (box.isEmpty()) return null;
-  const s = box.getSize(new THREE.Vector3());
+// Kotak sebuah keping di ruang lokalnya sendiri. Keping LDraw digambar sejajar sumbunya sendiri, jadi poros roda ada
+// di salah satu sumbu lokal; kotak dunia (sejajar sumbu dunia) menyesatkan bila model atau keping diputar miring.
+function localBox(part) {
+  part.updateWorldMatrix(true, true);
+  const inv = new THREE.Matrix4().copy(part.matrixWorld).invert();
+  const box = new THREE.Box3();
+  const tmp = new THREE.Box3();
+  const m = new THREE.Matrix4();
+  part.traverse((o) => {
+    if (!(o.isMesh || o.isLineSegments) || !o.geometry || o.userData.isDecal) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    tmp.copy(o.geometry.boundingBox).applyMatrix4(m.multiplyMatrices(inv, o.matrixWorld));
+    box.union(tmp);
+  });
+  return box;
+}
+
+/** Poros sebuah keping roda di dunia (vektor satuan), jari-jari, kebulatan, dan pusat hub di dunia. */
+export function wheelAxle(part) {
+  const lb = localBox(part);
+  if (lb.isEmpty()) return null;
+  const s = lb.getSize(new THREE.Vector3());
   const dims = [s.x, s.y, s.z];
   let bestAxis = 0;
   let bestRoundness = Infinity;
@@ -165,12 +222,27 @@ function measureWheel(part, idx, ctx, { force }) {
     const roundness = Math.abs(a - b) / Math.max(a, b, 1e-6);
     if (roundness < bestRoundness) { bestRoundness = roundness; bestAxis = i; }
   }
+  const local = new THREE.Vector3(bestAxis === 0 ? 1 : 0, bestAxis === 1 ? 1 : 0, bestAxis === 2 ? 1 : 0);
+  const axisWorld = local.transformDirection(part.matrixWorld).normalize();
+  const across = dims.filter((_, i) => i !== bestAxis);
+  const centreWorld = lb.getCenter(new THREE.Vector3()).applyMatrix4(part.matrixWorld);
+  return { axisWorld, radius: Math.max(...across, 1) / 2, roundness: bestRoundness, centreWorld };
+}
+
+// Satu roda: poros (sumbu yang paling bulat), jari-jari, dan pusat hub. Bagian ini diambil
+// dari viewer: part berputar mengelilingi porosnya LEWAT PUSAT HUB, bukan titik asal part,
+// karena asal part LDraw bisa di mana saja.
+function measureWheel(part, idx, ctx, { force }) {
+  const box = new THREE.Box3().setFromObject(part);
+  if (box.isEmpty()) return null;
+  const ax = wheelAxle(part);
+  if (!ax) return null;
+  const bestRoundness = ax.roundness;
   if (!force && bestRoundness > ROUND_LIMIT) return null;
-  const axisWorld = new THREE.Vector3(bestAxis === 0 ? 1 : 0, bestAxis === 1 ? 1 : 0, bestAxis === 2 ? 1 : 0);
+  const axisWorld = ax.axisWorld;
   part.parent.updateWorldMatrix(true, false);
   const invParent = new THREE.Matrix4().copy(part.parent.matrixWorld).invert();
-  const across = dims.filter((_, i) => i !== bestAxis);
-  const centreWorld = box.getCenter(new THREE.Vector3());
+  const centreWorld = ax.centreWorld;
   // Arah putar yang membuat roda menggelinding SEARAH depan: titik sentuh tanah harus
   // bergerak berlawanan dengan arah jalan; tanda (poros x atas) . depan menentukannya.
   // Contoh: poros +X, depan +Z -> x x y = +Z -> putaran positif memajukan bagian atas roda.
@@ -181,7 +253,7 @@ function measureWheel(part, idx, ctx, { force }) {
     idx,
     part,
     axisLocal: axisWorld.clone().transformDirection(invParent).normalize(),
-    radius: Math.max(...across, 1) / 2,
+    radius: ax.radius,
     steers: steersAt(centreWorld, ctx),
     restQuat: part.quaternion.clone(),
     restPos: part.position.clone(),

@@ -7,7 +7,7 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { readModelText } from './io.js';
 import { parseLDraw } from './scene/ldraw.js';
-import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode, looksLikeVehicle } from './scene/vehicle.js';
+import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode, looksLikeVehicle, partDescOf } from './scene/vehicle.js';
 import { createDriver, stepDriver, worldForward } from './scene/drive.js';
 import { isSolid, obbOf, obbsOf, ensureHull, clipSegment } from './scene/collision.js';
 import { CameraRig } from './scene/cameraRig.js';
@@ -803,14 +803,14 @@ function renderProps() {
   const personPanel = (isPerson || isCraft) ? `
     <details class="sec" data-sec="vehicle" ${secOpen('vehicle')}><summary>${isPerson ? 'Orang' : (a.motion === 'boat' ? 'Perahu' : 'Pesawat')}</summary>
     <p class="hint" id="perInfo"></p>
-    <div class="row"><label>Depan</label><select id="perForward"><option value="auto">Otomatis</option><option value="+x">+X</option><option value="-x">-X</option><option value="+z">+Z</option><option value="-z">-Z</option></select></div>
+    <div class="row"><label>Depan</label><select id="perForward"><option value="auto">Otomatis</option><option value="auto-r">Otomatis (dibalik)</option><option value="+x">+X</option><option value="-x">-X</option><option value="+z">+Z</option><option value="-z">-Z</option></select></div>
     <p class="hint">${isPerson ? 'WASD jalan dan berputar, Shift lari, Spasi lompat.' : (a.motion === 'boat' ? 'W/S gas dan mundur, A/D belok, Shift ngebut. Hanya bergerak di atas Perairan.' : 'W/S gas dan rem, A/D belok, Spasi atau E naik, Q turun, Shift pembakar. Lepas landas setelah cukup cepat.')} Panah kuning = arah depan.</p>
     </details>` : '';
   const vehiclePanel = isVehicle ? `
     <details class="sec" data-sec="vehicle" ${secOpen('vehicle')}><summary>Kendaraan</summary>
     <div class="wizCard"><div class="hint" id="vSummary"></div><button id="wizStart" class="primary" type="button">Atur kendaraan</button></div>
     <div class="row"><label>Depan</label><select id="vForward">
-      <option value="auto">Otomatis</option><option value="+x">+X</option><option value="-x">-X</option>
+      <option value="auto">Otomatis</option><option value="auto-r">Otomatis (dibalik)</option><option value="+x">+X</option><option value="-x">-X</option>
       <option value="+z">+Z</option><option value="-z">-Z</option></select></div>
     <p class="hint" id="vInfo"></p>
     <div class="row"><label>Mata maju</label><input id="vEyeF" type="number" step="5" min="-100" max="100" title="Kamera kokpit: % dari setengah panjang kendaraan, maju dari tengah" /></div>
@@ -1410,7 +1410,7 @@ function exitPlay(keep = false) {
   runners.clear(); manual.clear(); everRan.clear(); playStarts.clear();
   // Esc: tata letak, roda, dan pivot kembali seperti sebelum Play. Enter: posisi sekarang dipertahankan
   // dan keadaan sebelum Play menjadi satu langkah undo.
-  actors.forEach((a) => { a.seat = null; a.rider = null; });
+  actors.forEach((a) => { a.seat = null; a.rider = null; a.seatLocal = undefined; });
   actors.forEach((a) => { if (a.motion === 'boat' || a.motion === 'plane') resetAttitude(a); });
   actors.forEach((a) => { if (a.rig) { resetRig(a.rig); a.rig = null; } });
   actors.forEach((a) => { if (a.spinRig) { resetSpin(a.spinRig); a.spinRig = null; } });
@@ -1757,6 +1757,12 @@ function forwardFromHit(a, hit) {
   const s = a.vehicle.modelSize;
   const dx = p.x - c.x;
   const dz = p.z - c.z;
+  // Model miring (arah otomatis tidak sejajar sumbu): pakai arah otomatis atau kebalikannya, sesuai sisi yang diklik.
+  const fv = a.vehicle.forwardVec;
+  if (fv && (a.vehicle.forward === 'auto' || a.vehicle.forward === 'auto-r') && Math.min(Math.abs(fv.x), Math.abs(fv.z)) > 0.05) {
+    const autoVec = a.vehicle.forward === 'auto-r' ? fv.clone().negate() : fv;
+    return dx * autoVec.x + dz * autoVec.z >= 0 ? 'auto' : 'auto-r';
+  }
   if (s.x >= s.z * 1.15) return dx >= 0 ? '+x' : '-x';
   if (s.z >= s.x * 1.15) return dz >= 0 ? '+z' : '-z';
   const nx = dx / Math.max(s.x / 2, 1);
@@ -1958,7 +1964,8 @@ $('wizBack').addEventListener('click', () => goWizardStep(wizard.step - 1));
 $('wizNext').addEventListener('click', () => { if (wizard.step < 3) goWizardStep(wizard.step + 1); else finishWizard(); });
 $('wizFlip').addEventListener('click', () => {
   const a = wizard.actor;
-  applyForward(a, OPPOSITE[forwardKey(a)]);
+  const cur = a.vehicle.forward;
+  applyForward(a, cur === 'auto' ? 'auto-r' : (cur === 'auto-r' ? 'auto' : OPPOSITE[forwardKey(a)]));
   if (wizard.step === 3) startWizardTest();
   renderWizard();
 });
@@ -2041,6 +2048,42 @@ function leaveSeat(v) {
 }
 
 // Menempatkan orang yang duduk di kursi pengemudi (kiri depan) dan mengikuti kendaraan tiap frame.
+// Titik pinggul pengemudi di ruang model kendaraan: di atas keping kursi terdepan, atau di belakang setir, atau tebakan.
+function findSeat(v) {
+  const vv = v.vehicle;
+  const f = vv.forwardVec;
+  v.model.updateMatrixWorld(true);
+  const inv = new THREE.Matrix4().copy(v.model.matrixWorld).invert();
+  const local = (p) => {
+    const b = new THREE.Box3().setFromObject(p);
+    const c = b.getCenter(new THREE.Vector3());
+    return { c: c.clone().applyMatrix4(inv), top: new THREE.Vector3(c.x, b.max.y, c.z).applyMatrix4(inv) };
+  };
+  const seats = v.parts.filter((p) => /seat/i.test(partDescOf(p)) && !/seatbelt/i.test(partDescOf(p)));
+  if (seats.length) {
+    const info = seats.map((p) => local(p));
+    info.sort((a, b) => (b.c.x * f.x + b.c.z * f.z) - (a.c.x * f.x + a.c.z * f.z));
+    const s0 = info[0];
+    return { x: s0.c.x, y: s0.top.y + 1, z: s0.c.z, from: 'kursi' };
+  }
+  const glass = v.parts.filter((p) => /wind(screen|shield)/i.test(partDescOf(p)));
+  if (glass.length) {
+    // Di belakang kaca depan, sedikit di bawah tepi bawahnya; di tengah kabin.
+    const g = glass.map((p) => {
+      const b = new THREE.Box3().setFromObject(p);
+      return { c: b.getCenter(new THREE.Vector3()).applyMatrix4(inv), bottom: new THREE.Vector3(0, b.min.y, 0).applyMatrix4(inv).y };
+    });
+    g.sort((a, b) => (b.c.x * f.x + b.c.z * f.z) - (a.c.x * f.x + a.c.z * f.z));
+    return { x: g[0].c.x - f.x * 30, y: g[0].bottom - 4, z: g[0].c.z - f.z * 30, from: 'kaca depan' };
+  }
+  const steer = v.parts.filter((p) => /steering/i.test(partDescOf(p)));
+  if (steer.length) {
+    const w = local(steer[0]);
+    return { x: w.c.x - f.x * 30, y: w.c.y - 14, z: w.c.z - f.z * 30, from: 'setir' };
+  }
+  return null;
+}
+
 function syncSeated() {
   actors.forEach((p) => {
     if (!p.seat) return;
@@ -2052,14 +2095,22 @@ function syncSeated() {
     const half = (alongX ? vv.modelSize.x : vv.modelSize.z) / 2;
     const width = alongX ? vv.modelSize.z : vv.modelSize.x;
     const lat = new THREE.Vector3(-f.z, 0, f.x);
-    _sv.copy(vv.modelCentre).addScaledVector(f, half * 0.28).addScaledVector(lat, -width * 0.16);
-    _sv.y = vv.modelSize.y * 0.16;
-    v.root.updateMatrixWorld(true);
-    v.model.updateMatrixWorld(true);
-    v.model.localToWorld(_sv);
+    if (v.seatLocal === undefined) v.seatLocal = findSeat(v);
     // Orang yang lebih tinggi dari kabin dikecilkan selama duduk supaya muat.
     const fit = Math.min(p.baseScale || 1, (vv.modelSize.y * v.root.scale.x * 0.5) / p.size.y);
     p.root.scale.setScalar(fit);
+    v.root.updateMatrixWorld(true);
+    v.model.updateMatrixWorld(true);
+    if (v.seatLocal) {
+      // Pinggul tepat di atas kursi: titik asal orang (telapak kaki) diturunkan setinggi pinggulnya.
+      _sv.set(v.seatLocal.x, v.seatLocal.y, v.seatLocal.z);
+      v.model.localToWorld(_sv);
+      _sv.y -= p.size.y * fit * 0.38;
+    } else {
+      _sv.copy(vv.modelCentre).addScaledVector(f, half * 0.28).addScaledVector(lat, -width * 0.12);
+      _sv.y = vv.modelSize.y * 0.16;
+      v.model.localToWorld(_sv);
+    }
     p.root.position.copy(_sv);
     const wf = worldForward(v, new THREE.Vector3());
     const fp = p.vehicle.forwardVec;
