@@ -3574,6 +3574,8 @@ let shadowTick = 0;
 let editShadowSig = '';
 function frame() {
   const now = performance.now();
+  // Saat merekam, gambar dibatasi ke laju rekam (mis. 30 fps) supaya jarak antar-frame rata dan beban GPU turun.
+  if (recorder.active && now - lastT < recorder.interval - 1.5) { requestAnimationFrame(frame); return; }
   perfStat.frame = ema(perfStat.frame, Math.min(now - lastT, 200), 0.1);
   renderer.info.reset();
   tickFps(now);
@@ -3620,6 +3622,7 @@ function frame() {
   looks.render();
   gpuEnd(gq);
   const tEnd = performance.now();
+  if (recorder.active) recorder.capture(tEnd);
   perfStat.cpu = ema(perfStat.cpu, tEnd - now);
   perfStat.logic = ema(perfStat.logic, tLogic - now);
   perfStat.submit = ema(perfStat.submit, tEnd - tLogic);

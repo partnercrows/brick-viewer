@@ -74,7 +74,20 @@ export class Recorder {
     this.startedAt = performance.now();
     this.active = true;
     this.frames = 0;
-    this.timer = setInterval(() => { draw(); this.track.requestFrame(); this.frames += 1; }, 1000 / o.fps);
+    // Frame diambil SESUDAH tiap gambar selesai (lihat capture), bukan oleh timer yang tidak peduli apakah gambar baru sudah ada:
+    // timer membuat frame ganda dan terlewat sehingga gerak tampak tersendat. Gambar dibatasi ke laju rekam supaya jaraknya rata.
+    this.draw = draw;
+    this.interval = 1000 / o.fps;
+    this.last = this.startedAt;
+  }
+
+  /** Dipanggil tepat setelah satu frame selesai digambar; mengambil frame bila sudah waktunya. */
+  capture(now) {
+    if (!this.active || now - this.last < this.interval * 0.85) return;
+    this.last = now - this.last > this.interval * 2 ? now : this.last + this.interval;
+    this.draw();
+    this.track.requestFrame();
+    this.frames += 1;
   }
 
   get elapsed() { return this.active ? performance.now() - this.startedAt : 0; }
@@ -82,7 +95,6 @@ export class Recorder {
   async stop() {
     if (!this.active) return null;
     this.active = false;
-    clearInterval(this.timer);
     this.mr.stop();
     const result = await this.done;
     this.stream.getTracks().forEach((t) => { if (t.kind === 'video') t.stop(); });
