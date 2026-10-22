@@ -3118,6 +3118,16 @@ window.addEventListener('keydown', (e) => { if (e.key === 'Escape' && helpEl.sty
 renderer.info.autoReset = false;
 const glx = renderer.getContext();
 const gpuExt = (() => { try { return glx.getExtension('EXT_disjoint_timer_query_webgl2'); } catch { return null; } })();
+// GPU yang dipakai browser (nama mentah dari driver), supaya terlihat bila yang dipakai bukan kartu grafis.
+const gpuName = (() => {
+  try {
+    const x = glx.getExtension('WEBGL_debug_renderer_info');
+    const raw = x ? String(glx.getParameter(x.UNMASKED_RENDERER_WEBGL)) : String(glx.getParameter(glx.RENDERER));
+    return raw.replace(/^ANGLE \((.*)\)$/, '$1').replace(/\(0x[0-9a-f]+\)/gi, '').replace(/Direct3D11.*$/i, '').replace(/,\s*$/, '').trim();
+  } catch { return 'tidak diketahui'; }
+})();
+const gpuSoftware = /swiftshader|basic render|llvmpipe|software|microsoft basic/i.test(gpuName);
+const gpuIntegrated = /intel\(r\)|uhd|iris|radeon\(tm\) graphics|vega \d+ graphics/i.test(gpuName) && !/arc|nvidia|geforce|rtx|gtx|radeon rx/i.test(gpuName);
 const perfStat = { cpu: 0, gpu: null, frame: 0, calls: 0, tris: 0 };
 const gpuQueries = [];
 let perfOn = (() => { try { return localStorage.getItem('scenePerf') === '1'; } catch { return false; } })();
@@ -3162,10 +3172,11 @@ function drawPerf(now) {
     : (gpu !== null && gpu > perfStat.cpu * 1.3 ? 'Berat di GPU (kurangi piksel/bayangan)'
       : (perfStat.calls > 800 ? 'Berat di CPU (terlalu banyak draw call)'
         : (perfStat.cpu > (gpu || 0) * 1.3 ? (perfStat.logic > perfStat.submit ? 'Berat di CPU (logika permainan)' : 'Berat di CPU (pengiriman gambar ke GPU)') : 'Seimbang / dibatasi layar')));
-  $('perf').innerHTML = `<b>${fps.toFixed(0)} fps</b> · ${verdict}<br>CPU ${perfStat.cpu.toFixed(1)} ms (logika ${(perfStat.logic || 0).toFixed(1)}, gambar ${(perfStat.submit || 0).toFixed(1)}) · GPU ${gpu === null ? 'n/a' : `${gpu.toFixed(1)} ms`}<br>`
+  $('perf').innerHTML = `<span style="color:${gpuSoftware ? '#ff6b5f' : (gpuIntegrated ? '#ffc83d' : 'inherit')}">${gpuName}${gpuSoftware ? ' (TANPA GPU, lambat!)' : (gpuIntegrated ? ' (GPU bawaan prosesor)' : '')}</span><br><b>${fps.toFixed(0)} fps</b> · ${verdict}<br>CPU ${perfStat.cpu.toFixed(1)} ms (logika ${(perfStat.logic || 0).toFixed(1)}, gambar ${(perfStat.submit || 0).toFixed(1)}) · GPU ${gpu === null ? 'n/a' : `${gpu.toFixed(1)} ms`}<br>`
     + `${perfStat.calls} draw · ${(perfStat.tris / 1000).toFixed(0)}k segitiga · piksel ${renderer.getPixelRatio().toFixed(2)}x${QUALITY[quality].auto ? ` (otomatis ${Math.round(autoScale * 100)}%)` : ''}`
     + (worst > 33 ? '<br>Perlu diringankan' : '');
 }
+if (gpuSoftware || gpuIntegrated) setTimeout(() => setInfo(gpuSoftware ? `Browser memakai render perangkat lunak (${gpuName}), bukan kartu grafis. Aktifkan akselerasi perangkat keras di pengaturan browser (chrome://gpu).` : `Browser memakai ${gpuName}. Bila komputer punya kartu grafis terpisah, atur chrome.exe ke "Performa tinggi" di Pengaturan Windows > Tampilan > Grafik.`), 2500);
 setPerfPanel(perfOn);
 $('perfChk').addEventListener('change', () => setPerfPanel($('perfChk').checked));
 window.addEventListener('keydown', (e) => { if (e.key === 'F3') { e.preventDefault(); setPerfPanel(!perfOn); } });
