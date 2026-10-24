@@ -13,9 +13,8 @@ const FRICTION = 1.1;            // per detik; jelajah = akselerasi / gesekan
 const BOOST = 1.6;
 const REVERSE_LIMIT = 0.5;
 const STEER_MAX_SLOW = 0.62;     // radian, sudut roda depan maksimum saat pelan
-const STEER_MAX_FAST = 0.4;      // dan saat ngebut
-const STEER_EASE = 16;           // per detik (cepat tanggap, seperti setir bertenaga)
-const ARCADE_YAW = 2.3;          // rad/dtk: laju belok minimum saat setir penuh (ala game), dikali pengali kemudi
+const STEER_MAX_FAST = 0.28;     // dan saat ngebut
+const STEER_EASE = 7;            // per detik
 let steerMul = 1;                // pengali kepekaan kemudi dari pengaturan
 export function setSteerSensitivity(m) { steerMul = m; }
 const BRAKE = 6;                 // per detik
@@ -60,13 +59,9 @@ export function stepDriver(actor, d, input, dt, solids, speedMul = 1) {
   const maxSteer = STEER_MAX_SLOW + (STEER_MAX_FAST - STEER_MAX_SLOW) * fast;
   d.steer += (input.turn * maxSteer - d.steer) * (1 - Math.exp(-STEER_EASE * dt));
 
-  // Arah baru dihitung dulu, lalu bergerak sepanjang arah itu. Model sepeda saja terasa berat untuk kendaraan panjang
-  // (jarak sumbu besar = belok lambat), jadi laju belok dijamin sedikitnya ARCADE_YAW saat setir penuh dan sudah melaju.
-  const bike = (d.speed / (d.wheelbase * s)) * Math.tan(d.steer);
-  const arcade = (d.steer / Math.max(maxSteer, 1e-3)) * ARCADE_YAW * steerMul
-    * Math.min(1, Math.abs(d.speed) / Math.max(cruise * 0.25, 1)) * Math.sign(d.speed)
-    * (input.brake && input.turn ? 1.5 : 1);     // rem tangan + belok = putar lebih tajam
-  actor.root.rotation.y += (Math.abs(arcade) > Math.abs(bike) ? arcade : bike * steerMul) * dt;
+  // Arah baru dihitung dulu, lalu bergerak sepanjang arah itu (model sepeda nyata: roda depan membelokkan,
+  // laju putar mengikuti jarak sumbu roda, bukan dipaksa ke laju tetap).
+  actor.root.rotation.y += (d.speed / (d.wheelbase * s)) * Math.tan(d.steer) * steerMul * dt;
   const travel = d.speed * dt;
   worldForward(actor, _f);
   actor.root.position.x = THREE.MathUtils.clamp(actor.root.position.x + _f.x * travel, -WORLD_LIMIT, WORLD_LIMIT);

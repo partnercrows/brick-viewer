@@ -23,11 +23,10 @@ export function pickMime(pref = 'auto') {
 /** Ukuran keluaran genap untuk rasio dan resolusi (sisi pendek) yang dipilih. */
 export function outputSize(aspect, res, viewW, viewH) {
   const even = (n) => Math.max(2, Math.round(n / 2) * 2);
-  if (aspect === '16:9') return { w: even((res * 16) / 9), h: even(res) };
-  if (aspect === '9:16') return { w: even(res), h: even((res * 16) / 9) };
-  return viewW >= viewH
-    ? { w: even((res * viewW) / viewH), h: even(res) }
-    : { w: even(res), h: even((res * viewH) / viewW) };
+  const [aw, ah] = aspect && aspect !== 'free' ? aspect.split(':').map(Number) : [viewW, viewH];
+  return aw >= ah
+    ? { w: even((res * aw) / ah), h: even(res) }
+    : { w: even(res), h: even((res * ah) / aw) };
 }
 
 export class Recorder {

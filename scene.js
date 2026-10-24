@@ -2850,6 +2850,8 @@ let recCounting = false;
 let recAspect = null;          // rasio yang dipakai selama merekam ("bebas" dipetakan ke 16:9 atau 9:16)
 let recSession = 0;            // membedakan hitung mundur yang dibatalkan dari yang baru dimulai
 let lastRecording = null;
+let recPrevAO = false;         // AO dimatikan sementara saat merekam (berat + tak bisa dipotong lewat scissor)
+let recWasFree = false;        // true bila Bingkai masih "Bebas" sebelum direkam, supaya dikembalikan sesudahnya
 
 // Kotak bingkai (piksel CSS) di dalam viewport; "bebas" = seluruh viewport.
 function frameRectCss(kind = $('aspect').value) {
@@ -2914,21 +2916,25 @@ async function startRecording() {
     const res = Number($('recRes').value);
     // "Bebas" mengikuti bentuk jendela (mis. 2460x1080) sehingga video sangat lebar dan berat di-encode.
     // Selama merekam dipakai bingkai baku: 16:9 untuk jendela lebar, 9:16 untuk jendela tegak.
-    recAspect = $('aspect').value === 'free'
+    recWasFree = $('aspect').value === 'free';
+    recAspect = recWasFree
       ? (viewportEl.clientWidth >= viewportEl.clientHeight ? '16:9' : '9:16')
       : $('aspect').value;
-    if ($('aspect').value === 'free') { $('aspect').value = recAspect; updateFrame(); }
+    if (recWasFree) { $('aspect').value = recAspect; updateFrame(); }
     const size = outputSize(recAspect, res, viewportEl.clientWidth, viewportEl.clientHeight);
     const f = frameRectCss(recAspect);
-    // Kerapatan piksel dibuat tepat cukup untuk bingkai (bukan seluruh jendela), dan hanya area bingkai
-    // yang diarsir (scissor): area di luar bingkai tidak dihitung GPU. Tidak dipakai bersama AO.
+    // AO tidak bisa dipotong lewat scissor (lintasannya butuh seluruh layar) dan merupakan beban GPU
+    // terberat; dimatikan sementara selama merekam supaya fps tidak anjlok, lalu dikembalikan sesudahnya.
+    recPrevAO = !!look.ao;
+    if (recPrevAO) setLook({ ao: false });
+    // Kerapatan piksel dibuat tepat cukup untuk bingkai (bukan seluruh jendela), dibatasi juga oleh
+    // preset kualitas yang dipilih, dan hanya area bingkai yang diarsir (scissor): area di luar bingkai
+    // tidak dihitung GPU.
     const want = Math.max(size.w / f.w, size.h / f.h);
-    renderer.setPixelRatio(THREE.MathUtils.clamp(want, 1, 2));
+    renderer.setPixelRatio(THREE.MathUtils.clamp(want, 1, Math.max(QUALITY[quality].pr, 1)));
     renderer.setSize(viewportEl.clientWidth, viewportEl.clientHeight, false);
-    if (!look.ao) {
-      renderer.setScissorTest(true);
-      renderer.setScissor(f.x, viewportEl.clientHeight - f.y - f.h, f.w, f.h);
-    }
+    renderer.setScissorTest(true);
+    renderer.setScissor(f.x, viewportEl.clientHeight - f.y - f.h, f.w, f.h);
     if ($('recCountdown').checked) {
       recCounting = true;
       setRecordingVisuals(true);
@@ -2967,6 +2973,10 @@ function endRecordingState() {
   recAspect = null;
   setRecordingVisuals(false);
   applyPixelRatio();
+  if (recPrevAO && !look.ao) setLook({ ao: true });
+  recPrevAO = false;
+  if (recWasFree) { $('aspect').value = 'free'; updateFrame(); }
+  recWasFree = false;
   $('recBtn').textContent = '● Rekam';
 }
 
