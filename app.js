@@ -478,6 +478,9 @@ const backgroundColorPickerEl = document.getElementById('backgroundColorPicker')
 const backgroundPatternEl = document.getElementById('backgroundPattern');
 const gradientColorsRowEl = document.getElementById('gradientColorsRow');
 const backgroundColorRowEl = document.getElementById('backgroundColorRow');
+const floorPatternEl = document.getElementById('floorPattern');
+const floorColorEl = document.getElementById('floorColor');
+const floorColorRowEl = document.getElementById('floorColorRow');
 const gradientColorCenterEl = document.getElementById('gradientColorCenter');
 const gradientColorEdgeEl = document.getElementById('gradientColorEdge');
 const gradientPresetRowEl = document.getElementById('gradientPresetRow');
@@ -556,7 +559,7 @@ function deconflictColorPicker(inputEl) {
   inputEl.addEventListener('input', () => { proxy.style.background = inputEl.value; });
   inputEl._colorProxy = proxy;
 }
-[colorThemeCustomEl, backgroundColorPickerEl, gradientColorCenterEl, gradientColorEdgeEl, watermarkColorEl]
+[colorThemeCustomEl, backgroundColorPickerEl, floorColorEl, gradientColorCenterEl, gradientColorEdgeEl, watermarkColorEl]
   .forEach(deconflictColorPicker);
 
 const SKY_RADIUS = 12000;
@@ -686,6 +689,9 @@ renderer.domElement.addEventListener(
       controls.minDistance,
       controls.maxDistance
     );
+    // Zoom roda lewat ini, bukan OrbitControls bawaan (lihat komentar di atas) - 'end' punya
+    // OrbitControls tidak pernah tertembak untuk zoom, jadi dijadwalkan sendiri di sini.
+    scheduleGroundScaleCheck();
   },
   { passive: false }
 );
@@ -728,6 +734,7 @@ renderer.domElement.addEventListener(
       controls.maxDistance
     );
     touchPinchLastDistance = dist;
+    scheduleGroundScaleCheck(); // lihat komentar di zoom roda - pinch juga di luar OrbitControls
   },
   { passive: false }
 );
@@ -797,8 +804,10 @@ scene.add(rimLight);
 // Sizing the frustum only for the assembled footprint left scattered parts outside
 // (or straddling the edge of) shadow coverage, which showed up as a faint dashed
 // line of shadow-map clipping artifacts roughly along the scatter ring.
+let currentLightScale = 0; // dibaca oleh controls 'end' di bawah untuk histeresis zoom-out
 function updateLightForModelScale(scaleOverride) {
   const scale = scaleOverride || modelMaxDim;
+  currentLightScale = scale;
   const lightDist = Math.max(scale * 1.5, 50);
   dirLight.position.copy(LIGHT_DIR).multiplyScalar(lightDist);
   const frustumSize = Math.max(scale * 1.5, 50);
@@ -835,6 +844,52 @@ function updateLightForModelScale(scaleOverride) {
 
   renderer.shadowMap.needsUpdate = true;
 }
+
+// Garis lantai yang sama (lihat komentar di atas) tadinya hanya diperbaiki untuk template
+// kamera Hero - tapi kamera manual yang di-orbit/zoom juga bisa memperbesar area lantai yang
+// sebenarnya terlihat tanpa menyentuh modelMaxDim sama sekali (dilaporkan: garis muncul lagi
+// sewaktu orbit biasa). Jarak-ke-kamera saja TIDAK CUKUP untuk menghitung area itu: memutar
+// kamera ke sudut rendah/menyerempet (umum untuk bidikan ala foto produk) membuat garis
+// pandang hampir sejajar lantai, dan area lantai yang masuk bingkai bisa jauh lebih lebar
+// daripada kerucut FOV sederhana pada jarak yang sama. Dihitung geometris yang benar: tembak
+// sinar lewat keempat sudut layar, potong dengan bidang lantai, ambil yang terjauh dari
+// `controls.target`. Dibatasi (GROUND_SCALE_CAP) karena pada sudut nyaris sejajar lantai
+// titik potongnya bisa meledak ke jarak sangat jauh yang tidak berguna diikuti.
+const GROUND_SCALE_CAP = 20000;
+const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const _groundRay = new THREE.Ray();
+const _groundNdc = new THREE.Vector3();
+const _groundHit = new THREE.Vector3();
+function visibleGroundRadius() {
+  _groundPlane.constant = -ground.position.y;
+  let maxDist = 0;
+  [[-1, -1], [1, -1], [-1, 1], [1, 1]].forEach(([x, y]) => {
+    _groundNdc.set(x, y, 0.5).unproject(camera);
+    _groundRay.origin.copy(camera.position);
+    _groundRay.direction.copy(_groundNdc).sub(camera.position).normalize();
+    if (_groundRay.direction.y >= -1e-4) return; // sejajar/menghadap ke atas: tidak kena lantai
+    if (_groundRay.intersectPlane(_groundPlane, _groundHit)) {
+      maxDist = Math.max(maxDist, Math.hypot(_groundHit.x - controls.target.x, _groundHit.z - controls.target.z));
+    }
+  });
+  return Math.min(maxDist, GROUND_SCALE_CAP);
+}
+// Didebounce (bukan dihitung tiap frame saat orbit/zoom jalan - menghitung ulang shadow map
+// itu sendiri sudah pernah diukur mahal di tempat lain): dijadwalkan ulang tiap gestur, baru
+// benar-benar mengecek 350ms setelah yang TERAKHIR berhenti. Histeresis 1.15x dan TIDAK PERNAH
+// mengecil lagi saat zoom-in - mengecil lagi berisiko menghidupkan kembali garisnya pada orbit
+// berikutnya; frustum yang sedikit lebih besar dari perlu cuma membuat bayangan sedikit kurang
+// tajam, bukan salah.
+let groundScaleCheckTimer = null;
+function scheduleGroundScaleCheck() {
+  clearTimeout(groundScaleCheckTimer);
+  groundScaleCheckTimer = setTimeout(() => {
+    if (!model) return;
+    const needed = visibleGroundRadius() * 1.15;
+    if (needed > currentLightScale * 1.15) updateLightForModelScale(needed);
+  }, 350); // > 3x ZOOM_TAU_SEC supaya animasi zoom roda benar-benar selesai duluan
+}
+controls.addEventListener('end', scheduleGroundScaleCheck);
 
 // Unlit, same as skyMat above: a MeshStandardMaterial ground picks up ambient/env
 // light and reflections, so even the identical hex renders visibly lighter/tinted
@@ -933,6 +988,14 @@ function makeBackgroundPatternTexture(pattern) {
         }
       }
     }
+  } else if (pattern === 'grid') {
+    // Lantai studio gelap dengan garis grid tipis (ala referensi foto produk/CAD) - dipakai
+    // lewat "Pattern lantai" bersama tembok polos terang untuk tampilan studio kontras.
+    fill('#1b212c');
+    for (let i = 0; i <= 256; i += 32) {
+      line('rgba(255,255,255,.16)', 1, i, 0, i, 256);
+      line('rgba(255,255,255,.16)', 1, 0, i, 256, i);
+    }
   } else {
     return null;
   }
@@ -1010,17 +1073,38 @@ function applyGradientBackground() {
   applyRadialGradientColors(skySphere.geometry, 'z', falloffK, centerHex, edgeHex);
 }
 
+// Menata satu material (lantai ATAU tembok) ke sebuah pola: 'none' = warna polos dari
+// color picker, selain itu = tekstur prosedural (warna dasar diputihkan supaya teksturnya
+// tampil apa adanya, tidak ikut dikalikan warna). Melepas tekstur lama kalau diganti.
+function applyBackdropPattern(mat, patternValue, colorValue) {
+  const oldMap = mat.map;
+  mat.vertexColors = false;
+  if (patternValue === 'none') {
+    mat.map = null;
+    mat.color.set(colorValue);
+  } else {
+    mat.map = makeBackgroundPatternTexture(patternValue);
+    mat.color.set('#ffffff');
+  }
+  mat.needsUpdate = true;
+  if (oldMap && oldMap !== mat.map) oldMap.dispose();
+}
+
 function updateBackgroundPattern() {
   const isGradient = backgroundPatternEl.value === 'gradient';
   gradientColorsRowEl.style.display = isGradient ? 'block' : 'none';
-  // "Warna latar" only does anything for the plain studio background — every other pattern
+  // "Warna tembok" only does anything for the plain studio background — every other pattern
   // paints over it. It used to stay visible and enabled regardless, so for six of the seven
   // patterns it silently did nothing, which reads as the app being broken rather than the
   // control being inapplicable. Hidden on the same principle as the gradient colours above.
   backgroundColorRowEl.style.display = backgroundPatternEl.value === 'none' ? '' : 'none';
-  const oldMap = groundMat.map;
+  floorColorRowEl.style.display = floorPatternEl.value === 'none' ? '' : 'none';
 
   if (isGradient) {
+    // Gradasi tidak didukung terpisah per permukaan (lihat applyRadialGradientColors):
+    // lantai dan tembok WAJIB sama supaya peralihannya menyambung mulus di cakrawala.
+    const oldGroundMap = groundMat.map;
+    const oldSkyMap = skyMat.map;
     groundMat.map = null;
     skyMat.map = null;
     // vertexColors is a shader-compile-time flag — flip it and mark for recompile
@@ -1032,23 +1116,16 @@ function updateBackgroundPattern() {
     applyGradientBackground();
     groundMat.needsUpdate = true;
     skyMat.needsUpdate = true;
-    if (oldMap) oldMap.dispose();
+    if (oldGroundMap) oldGroundMap.dispose();
+    if (oldSkyMap && oldSkyMap !== oldGroundMap) oldSkyMap.dispose();
     return;
   }
 
-  groundMat.vertexColors = false;
-  skyMat.vertexColors = false;
-  const patternMap = makeBackgroundPatternTexture(backgroundPatternEl.value);
-  // Keep the floor and the curved studio wall as one continuous backdrop. A
-  // pattern selected for the floor should not leave the wall in the old color.
-  groundMat.map = patternMap;
-  skyMat.map = patternMap;
-  const backdropColor = backgroundPatternEl.value === 'none' ? backgroundColorPickerEl.value : '#ffffff';
-  groundMat.color.set(backdropColor);
-  skyMat.color.set(backdropColor);
-  groundMat.needsUpdate = true;
-  skyMat.needsUpdate = true;
-  if (oldMap && oldMap !== patternMap) oldMap.dispose();
+  applyBackdropPattern(skyMat, backgroundPatternEl.value, backgroundColorPickerEl.value);
+  // Lantai mengikuti tembok kecuali pengguna secara eksplisit memilih pola sendiri untuk
+  // lantai ("Sama seperti tembok" = bawaan, perilaku lama tetap persis sama).
+  if (floorPatternEl.value === 'same') applyBackdropPattern(groundMat, backgroundPatternEl.value, backgroundColorPickerEl.value);
+  else applyBackdropPattern(groundMat, floorPatternEl.value, floorColorEl.value);
 }
 
 const rotationPivot = new THREE.Group();
@@ -1462,8 +1539,14 @@ function upgradeMaterialsToClearcoat(root) {
         node.userData.roughnessJitter = (Math.random() - 0.5) * 2 * MATERIAL_ROUGHNESS_JITTER;
         if (phys.color) {
           phys.color.getHSL(_jitterHsl);
+          // Jitter mutlak ±0.035 kecil untuk warna tengah (merah, biru, dst) tapi BESAR
+          // secara relatif dekat hitam/putih (L mendekati 0 atau 1) - dua keping hitam yang
+          // sama bisa jadi terbaca abu-abu vs hitam pekat. Diskalakan ke 0 di kedua ujung
+          // (4*L*(1-L), puncak 1 di L=0.5) supaya hitam/putih tetap hitam/putih, variasi
+          // tetap penuh untuk warna berwarna.
+          const extremeFalloff = 4 * _jitterHsl.l * (1 - _jitterHsl.l);
           _jitterHsl.l = THREE.MathUtils.clamp(
-            _jitterHsl.l + (Math.random() - 0.5) * 2 * MATERIAL_LIGHTNESS_JITTER, 0, 1
+            _jitterHsl.l + (Math.random() - 0.5) * 2 * MATERIAL_LIGHTNESS_JITTER * extremeFalloff, 0, 1
           );
           phys.color.setHSL(_jitterHsl.h, _jitterHsl.s, _jitterHsl.l);
         }
@@ -5611,6 +5694,19 @@ const BUILTIN_SOUNDS = {
   pop9: 'audio/pop9.mp3',
   fairydust: 'audio/Fairy Dust.mp3',
   wow: 'audio/Wow.mp3',
+  // Rekaman klik keping asli (bukan sintetis) - diminta untuk terdengar lebih "nyata"
+  // dibanding pop1-9.
+  clip: 'audio/clip.mp3',
+  bricksHit: 'audio/lego-bricks-hitting-each-other.mp3',
+  plasticClick: 'audio/surge-protector-switch-plastic-click.mp3',
+  slotIn: 'audio/slot-in.mp3',
+};
+// Pilihan "variasi" di dropdown: satu suara acak dari pool tiap keping terpasang, bukan
+// sama persis tiap kali - sama ide dengan pop-mix, sekarang digeneralisasi supaya pool baru
+// tidak perlu baris if terpisah di playCustomSound().
+const MIX_POOLS = {
+  'pop-mix': ['pop1', 'pop2', 'pop3', 'pop4', 'pop5', 'pop6', 'pop7', 'pop8', 'pop9'],
+  'brick-mix': ['clip', 'bricksHit', 'plasticClick', 'slotIn'],
 };
 // Ditunda lewat requestIdleCallback, BUKAN diambil langsung saat skrip ini jalan: 11 berkas
 // kecil yang semuanya fetch() di saat bersamaan dengan modul three.js, partsCatalog.json,
@@ -5633,11 +5729,11 @@ if (typeof requestIdleCallback === 'function') requestIdleCallback(loadBuiltinSo
 else setTimeout(loadBuiltinSounds, 1500); // Safari dkk. tidak punya requestIdleCallback
 
 function playCustomSound(ctx, choiceValue, startTime = ctx.currentTime, output = monitorGain) {
-  // "variasi" per-piece option: a different bundled pop each hit, like real bricks
+  // "variasi" per-piece option: a different bundled sound each hit, like real bricks
   // clicking together, instead of one identical sound repeated for every part
   let key = choiceValue;
-  if (key === 'pop-mix') {
-    const pool = ['pop1', 'pop2', 'pop3', 'pop4', 'pop5', 'pop6', 'pop7', 'pop8', 'pop9'].filter((k) => customSounds.has(k));
+  if (MIX_POOLS[key]) {
+    const pool = MIX_POOLS[key].filter((k) => customSounds.has(k));
     if (!pool.length) return false;
     key = pool[Math.floor(Math.random() * pool.length)];
   }
@@ -6194,6 +6290,13 @@ async function commitPendingImport() {
   applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
   if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
   frameModel(group);
+  // Orbit pertama kali setelah model dimuat terasa berat: WebGL baru benar-benar
+  // mengompilasi program shader (material baru model ini, plus lintasan AO/composer kalau
+  // Render premium menyala) saat draw call PERTAMA, dan draw call pertama itu biasanya jatuh
+  // tepat saat pengguna mulai menggeser mouse. Dipaksa terjadi di sini (masih di balik layar
+  // "memuat") supaya biayanya dibayar sebelum mouse disentuh, bukan saat itu juga.
+  renderer.compile(scene, camera);
+  try { renderScene(true); } catch { /* lintasan premium opsional, jangan gagalkan impor */ }
   updateWatermark(); // rescale/reposition a persisted watermark to this model's actual size
   collectParts(group).forEach((part) => {
     part.userData.restPosition = part.position.clone();
@@ -7408,6 +7511,14 @@ async function applyHeroPreset() {
     const heroBox = new THREE.Box3().setFromObject(model);
     if (!heroBox.isEmpty()) {
       frameCameraToBoxAroundAnchor(heroBox, heroBox.getCenter(new THREE.Vector3()), HERO_CAMERA_DIR, 0.72);
+      // Bidikan Hero sengaja menjauh (dibingkai ke 72% tinggi layar, kadang ke sebaran yang
+      // lebih lebar dari model jadi) - tapi shadow frustum/"shadow catcher" lantai masih
+      // disetel ke modelMaxDim oleh frameModel() sebelumnya, lebih kecil dari area lantai yang
+      // sekarang sungguh terlihat. Tepi catcher yang ditarik masuk ke dalam frustum (lihat
+      // updateLightForModelScale) jadi kelihatan sebagai garis di tengah lantai gradasi yang
+      // luas. Disetel ulang di sini seluas kotak Hero yang sebenarnya terlihat kamera.
+      const heroSize = heroBox.getSize(new THREE.Vector3());
+      updateLightForModelScale(Math.max(heroSize.x, heroSize.z, modelMaxDim) / 0.72);
     }
     setStatus('Template kamera Hero dipakai: potret 9:16, studio ungu, kamera diam.', 'ready');
   } else {
@@ -7731,11 +7842,15 @@ controls.maxPolarAngle = Math.PI / 2 - 0.02;
 
 backgroundColorPickerEl.addEventListener('input', () => {
   if (backgroundPatternEl.value !== 'none') return;
-  const hex = backgroundColorPickerEl.value;
-  skyMat.color.set(hex);
-  groundMat.color.set(hex);
+  skyMat.color.set(backgroundColorPickerEl.value);
+  if (floorPatternEl.value === 'same') groundMat.color.set(backgroundColorPickerEl.value);
+});
+floorColorEl.addEventListener('input', () => {
+  if (floorPatternEl.value !== 'none') return;
+  groundMat.color.set(floorColorEl.value);
 });
 backgroundPatternEl.addEventListener('change', updateBackgroundPattern);
+floorPatternEl.addEventListener('change', updateBackgroundPattern);
 // Highlights whichever preset swatch (if any) matches the two color pickers exactly, so
 // picking a preset and then nudging a picker by hand is visibly "off preset" again rather
 // than leaving a stale ring around a swatch that no longer matches.
@@ -10341,9 +10456,22 @@ async function runPhotoRender() {
   photoCancelBtn.disabled = false;
   photoBarFillEl.style.width = '0%';
   photoStatusEl.textContent = 'Menyiapkan...';
+  // GPU baru mengompilasi shader path tracer (uber-shader besar: BVH, MIS, bevel) saat sampel
+  // PERTAMA sungguhan diminta - itu bisa makan beberapa detik sampai puluhan detik tergantung
+  // GPU, dan selama itu `samples` diam di 0 sehingga layar terlihat seperti macet di
+  // "Merender..." tanpa progres. Dibedakan di sini supaya jelas itu normal, bukan hang.
+  let renderPhaseStart = 0;
   const onProgress = ({ samples, total: t, phase }) => {
     photoBarFillEl.style.width = `${Math.min(100, (samples / t) * 100)}%`;
-    photoStatusEl.textContent = samples > 0 ? `${phase} ${samples}/${t} sampel (${w}x${h})` : phase;
+    if (phase === 'Merender...' && samples === 0) {
+      renderPhaseStart ||= performance.now();
+      const waitedS = Math.round((performance.now() - renderPhaseStart) / 1000);
+      photoStatusEl.textContent = waitedS >= 2
+        ? `Mengompilasi shader GPU (sekali saja per sesi, bisa 5-30 dtk tergantung GPU)... ${waitedS} dtk`
+        : phase;
+    } else {
+      photoStatusEl.textContent = samples > 0 ? `${phase} ${samples}/${t} sampel (${w}x${h})` : phase;
+    }
     if (samples > 0) photoSaveBtn.disabled = false;
   };
   let job;
@@ -10352,7 +10480,7 @@ async function runPhotoRender() {
       model, camera, groundY: ground.position.y, modelMaxDim, keyDir: LIGHT_DIR,
       background: skyMat.color, transparent: exportTransparentEl.checked,
       width: w, height: h, samples: total, exposure: renderer.toneMappingExposure,
-      bevel: document.getElementById('photoBevel').checked, onProgress,
+      bevel: document.getElementById('photoBevel').checked, watermarkMesh, onProgress,
     });
   } catch (err) {
     photoStatusEl.textContent = `Gagal: ${err.message}`;

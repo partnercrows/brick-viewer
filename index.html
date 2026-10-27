@@ -482,7 +482,7 @@
           <div class="groupBody">
         <label class="row">Kunci kamera di atas lantai <input id="lockGroundOrbit" type="checkbox" checked /></label>
         <div class="field-row">
-          <span>Pattern lantai</span>
+          <span>Pattern tembok</span>
           <select id="backgroundPattern" style="width:auto;">
             <option value="none" selected>Studio polos</option>
             <option value="grass">Rumput</option>
@@ -490,11 +490,26 @@
             <option value="wood">Papan kayu</option>
             <option value="sand">Pasir</option>
             <option value="checker">Kotak-kotak</option>
+            <option value="grid">Grid studio</option>
             <option value="gradient">Gradasi</option>
           </select>
         </div>
-        <label class="row" id="backgroundColorRow">Warna latar <input id="backgroundColorPicker" type="color" value="#96989b" /></label>
-        <div class="hint explain">Pattern diterapkan ke lantai dan latar tembok sebagai satu studio, serta ikut masuk ke preview maupun rekaman.</div>
+        <label class="row" id="backgroundColorRow">Warna tembok <input id="backgroundColorPicker" type="color" value="#96989b" /></label>
+        <div class="field-row">
+          <span>Pattern lantai</span>
+          <select id="floorPattern" style="width:auto;">
+            <option value="same" selected>Sama seperti tembok</option>
+            <option value="none">Studio polos</option>
+            <option value="grass">Rumput</option>
+            <option value="lego">Blok LEGO</option>
+            <option value="wood">Papan kayu</option>
+            <option value="sand">Pasir</option>
+            <option value="checker">Kotak-kotak</option>
+            <option value="grid">Grid studio</option>
+          </select>
+        </div>
+        <label class="row" id="floorColorRow" style="display:none;">Warna lantai <input id="floorColor" type="color" value="#96989b" /></label>
+        <div class="hint explain">Tembok (dinding studio melengkung) dan lantai bisa dibuat beda pattern - misalnya lantai grid gelap dengan tembok polos terang. Pilih "Sama seperti tembok" supaya lantai ikut pattern tembok seperti sebelumnya. Gradasi hanya tersedia untuk tembok (lantai ikut gradasinya, tidak bisa beda sendiri). Semuanya ikut masuk ke preview maupun rekaman.</div>
         <div id="gradientColorsRow" style="display:none;">
           <div class="gradientPresetRow" id="gradientPresetRow">
             <button type="button" class="gradientPresetBtn" data-center="#e4e5e7" data-edge="#8c8f94" title="Abu Studio" style="background: radial-gradient(circle at 35% 30%, #e4e5e7 0%, #8c8f94 100%);"></button>
@@ -681,6 +696,11 @@
             <option value="pop7">Pop 7 - kayu diadu, hangat (bawaan)</option>
             <option value="pop8">Pop 8 - kayu diletakkan, lembut (bawaan)</option>
             <option value="pop9">Pop 9 - kayu diletakkan, padat (bawaan)</option>
+            <option value="brick-mix">Variasi keping asli 1-4 (bawaan)</option>
+            <option value="clip">Klip (bawaan)</option>
+            <option value="bricksHit">Keping beradu (bawaan)</option>
+            <option value="plasticClick">Klik plastik (bawaan)</option>
+            <option value="slotIn">Masuk slot (bawaan)</option>
           </select>
         </div>
         <div class="field-row">

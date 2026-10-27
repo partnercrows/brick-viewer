@@ -131,6 +131,24 @@ function convertDecalMaterial(src) {
   });
 }
 
+// Watermark di viewport sengaja TIDAK terkena cahaya (MeshBasicMaterial, toneMapped:false) -
+// selalu sama terangnya apa pun temanya. Path tracer tidak punya "unlit": albedo dibuat hitam
+// (tanpa kontribusi cahaya langsung/tak langsung) dan tekstur yang sama dipakai lewat emissive
+// supaya tampil terang rata, lepas dari pencahayaan studio - alfa transparan tetap dari `map`.
+function convertWatermarkMaterial(src) {
+  return new THREE.MeshStandardMaterial({
+    map: src.map || null,
+    emissiveMap: src.map || null,
+    emissive: new THREE.Color(1, 1, 1),
+    color: new THREE.Color(0, 0, 0),
+    transparent: true,
+    depthWrite: false,
+    roughness: 1,
+    metalness: 0,
+    side: THREE.DoubleSide,
+  });
+}
+
 // --- Bevel (sudut membulat) -----------------------------------------------------------
 // Model LDraw bersudut tajam, sedangkan brick asli punya tepi yang sedikit membulat yang
 // menangkap cahaya sebagai garis kilau tipis. Path tracer tidak punya "bevel node", dan
@@ -222,11 +240,20 @@ function buildBevelGeometry(src, scale) {
   return { geometry: g, hard };
 }
 
-function applyBevel(root) {
+// Dulu satu traverse() murni sinkron: untuk model ribuan keping ini bisa memblokir thread
+// utama berdetik-detik TANPA sempat menggambar ulang apa pun - layar terlihat beku total (bukan
+// cuma progress bar diam), "Hentikan" pun tidak responsif, dan pada model besar bisa memicu
+// peringatan "Page Unresponsive" browser. Sekarang async: jeda ke browser tiap ~80ms kerja
+// supaya UI tetap hidup, tombol Hentikan tetap responsif, dan ada progres nyata ("N/M bagian")
+// alih-alih layar kosong yang terlihat macet.
+async function applyBevel(root, onProgress, isCancelled) {
   let hardEdges = 0;
   const scaleVec = new THREE.Vector3();
-  root.traverse((n) => {
-    if (!n.isMesh || n.userData.isDecal || !n.geometry) return;
+  const meshes = [];
+  root.traverse((n) => { if (n.isMesh && !n.userData.isDecal && n.geometry) meshes.push(n); });
+  let lastYield = performance.now();
+  for (let i = 0; i < meshes.length; i += 1) {
+    const n = meshes[i];
     scaleVec.setFromMatrixScale(n.matrixWorld);
     const s = (scaleVec.x + scaleVec.y + scaleVec.z) / 3;
     const key = `${n.geometry.uuid}|${s.toFixed(3)}`;
@@ -234,7 +261,14 @@ function applyBevel(root) {
     if (!entry) { entry = buildBevelGeometry(n.geometry, s); bevelCache.set(key, entry); }
     n.geometry = entry.geometry;
     hardEdges += entry.hard;
-  });
+    if (performance.now() - lastYield > 80) {
+      onProgress?.(i + 1, meshes.length);
+      await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+      if (isCancelled?.()) return hardEdges;
+      lastYield = performance.now();
+    }
+  }
+  onProgress?.(meshes.length, meshes.length);
   return hardEdges;
 }
 
@@ -269,7 +303,7 @@ function patchShaderForBevel(material, width) {
   return true;
 }
 
-function buildPhotoScene({ model, groundY, modelMaxDim, background, transparent, keyDir, bevel }) {
+async function buildPhotoScene({ model, groundY, modelMaxDim, background, transparent, keyDir, bevel, watermarkMesh, onBevelProgress, isCancelled }) {
   const scene = new THREE.Scene();
   model.updateMatrixWorld(true);
 
@@ -314,7 +348,12 @@ function buildPhotoScene({ model, groundY, modelMaxDim, background, transparent,
       Math.min(0.95, target.g / env.floorIrradiance),
       Math.min(0.95, target.b / env.floorIrradiance),
     );
-    const size = Math.max(modelMaxDim * 80, 2000);
+    // 80x/2000 minimal (nilai lama) cukup untuk bidikan dekat, tapi bidikan yang kameranya
+    // ditarik jauh ke belakang (ala foto produk/galeri - lihat perbaikan serupa di viewport
+    // utama untuk "garis lantai") bisa melihat sampai lewat tepi lantai ini; di baliknya
+    // kosong dan terbaca sebagai pita gelap di bagian atas bingkai. Dilebarkan jauh supaya
+    // tepinya praktis tidak pernah masuk bingkai pada rasio zoom yang wajar.
+    const size = Math.max(modelMaxDim * 400, 8000);
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(size, size),
       new THREE.MeshPhysicalMaterial({ color: albedo, roughness: 1, metalness: 0, ior: 1.0, specularIntensity: 0, specularColor: new THREE.Color(0, 0, 0) }),
@@ -325,8 +364,18 @@ function buildPhotoScene({ model, groundY, modelMaxDim, background, transparent,
     scene.add(floor);
     scene.background = target;
   }
+
+  // Watermark hidup di `scene` viewport, bukan di `model` - clone(true) di atas tidak
+  // membawanya serta. Posisi/rotasi/skala sudah dalam ruang scene yang sama (bukan anak
+  // `model`), jadi cukup clone lalu tempel apa adanya, materialnya saja yang diganti supaya
+  // tetap "tidak kena cahaya" di path tracer.
+  if (watermarkMesh) {
+    const wmClone = watermarkMesh.clone();
+    wmClone.material = convertWatermarkMaterial(watermarkMesh.material);
+    scene.add(wmClone);
+  }
   scene.updateMatrixWorld(true);
-  const bevelEdges = bevel ? applyBevel(clone) : 0;
+  const bevelEdges = bevel ? await applyBevel(clone, onBevelProgress, isCancelled) : 0;
   return { scene, bevelEdges };
 }
 
@@ -339,7 +388,7 @@ function buildPhotoScene({ model, groundY, modelMaxDim, background, transparent,
 export async function startPhotoRender(opts) {
   const {
     model, camera, groundY, modelMaxDim, keyDir, background = 0x96989b, transparent = false,
-    width, height, samples = 256, bounces = 8, exposure = 0.85, bevel = true, onProgress = () => {},
+    width, height, samples = 256, bounces = 8, exposure = 0.85, bevel = true, watermarkMesh = null, onProgress = () => {},
   } = opts;
 
   onProgress({ samples: 0, total: samples, phase: 'Memuat path tracer...' });
@@ -384,7 +433,12 @@ export async function startPhotoRender(opts) {
     await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
     if (cancelled) { cleanup(); return false; }
 
-    const { scene, bevelEdges } = buildPhotoScene({ model, groundY, modelMaxDim, background, transparent, keyDir, bevel });
+    const { scene, bevelEdges } = await buildPhotoScene({
+      model, groundY, modelMaxDim, background, transparent, keyDir, bevel, watermarkMesh,
+      isCancelled: () => cancelled,
+      onBevelProgress: (done, total) => onProgress({ samples: 0, total: samples, phase: `Menyiapkan tepi membulat... ${done}/${total} bagian` }),
+    });
+    if (cancelled) { cleanup(); return false; }
     const cam = new THREE.PerspectiveCamera(camera.fov, width / height, camera.near, camera.far);
     cam.position.copy(camera.position);
     cam.quaternion.copy(camera.quaternion);
