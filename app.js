@@ -10291,10 +10291,14 @@ if (studioPresetBtn) {
   studioPresetBtn.addEventListener('click', () => {
     setControl(showEdgesEl, false);
     setControl(premiumRenderEl, true);
+    // Warna latar lama (abu-abu medium #96989b) tidak pernah disentuh preset ini, jadi
+    // hasilnya selalu lebih gelap dari foto produk referensi (backdrop nyaris putih).
+    // Diset dulu, baru backgroundPattern dipicu 'none' - itu yang membaca warna ini.
+    if (backgroundColorPickerEl) backgroundColorPickerEl.value = '#f0f0f0';
     setControl(backgroundPatternEl, 'none');
     setControl(materialRoughnessEl, 0.22);
     setControl(exposureEl, 0.9);
-    setStatus('Preset Studio dipakai: tanpa garis tepi, AO nyala, plastik mengilap.', 'ready');
+    setStatus('Preset Studio dipakai: latar nyaris putih, tanpa garis tepi, AO nyala, plastik mengilap.', 'ready');
   });
 }
 
@@ -10866,7 +10870,10 @@ function ensureComposer() {
     gtaoPass.blendMaterial.uniforms.tDiffuse.value = gtaoPass.pdRenderTarget.texture;
     gtaoPass.renderPass(r, gtaoPass.blendMaterial, target);
   };
-  gtaoPass.blendIntensity = 1.35;
+  // 1.35 (percobaan awal) membuat AO dominan sampai terbaca sebagai kotor/menyebar, bukan
+  // bayangan kontak halus ala foto produk - diturunkan supaya efeknya terasa tapi tidak
+  // menutupi warna plastik asli.
+  gtaoPass.blendIntensity = 0.85;
   // ?ao=1 di URL menampilkan buffer AO saja - untuk menala jari-jari dan kekuatannya.
   if (new URLSearchParams(location.search).get('ao') === '1') gtaoPass.output = GTAOPass.OUTPUT.Denoise;
   composer.addPass(gtaoPass);
@@ -11065,10 +11072,17 @@ function renderScene(force = false) {
   }
   // Jari-jari AO relatif terhadap ukuran model: tetap "selebar sela brick" untuk motor 48
   // keping maupun set 3000 keping.
+  //
+  // Radius 0.12x dan depthPhi/normalPhi rendah (2/3) membuat AO "menyebar" ke permukaan
+  // lengkung (tangki motor, fender) seperti awan abu-abu, bukan menempel di celah antar-keping
+  // saja - sama persis masalah yang sudah ditala di scene/look.js untuk AO kota (lihat radius
+  // kecil + depthPhi/normalPhi tinggi di sana). Radius dikecilkan jadi seukuran satu stud, dan
+  // denoiser dibuat menghormati tepi kedalaman/normal jauh lebih ketat supaya AO berhenti di
+  // tepi lengkungan alih-alih membaur ke seberangnya.
   if (gtaoScale !== modelMaxDim) {
     gtaoScale = modelMaxDim;
-    gtaoPass.updateGtaoMaterial({ radius: Math.max(modelMaxDim * 0.12, 4), distanceExponent: 1.0, thickness: Math.max(modelMaxDim * 0.05, 2), scale: 2.2, samples: 8 });
-    gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 2, normalPhi: 3, radius: 8, rings: 2, samples: 12 });
+    gtaoPass.updateGtaoMaterial({ radius: Math.max(modelMaxDim * 0.04, 3), distanceExponent: 1.0, thickness: Math.max(modelMaxDim * 0.025, 1.5), scale: 2.2, samples: 8 });
+    gtaoPass.updatePdMaterial({ lumaPhi: 10, depthPhi: 40, normalPhi: 6, radius: 6, rings: 2, samples: 12 });
   }
   composer.render();
   premiumFrameShown = true;

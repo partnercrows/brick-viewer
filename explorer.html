@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Brick Explorer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;500;600;700&display=swap">
+<style>
+  :root {
+    --bg:#14161a; --panel:#1d2026; --panel2:#262a32; --line:#343a45; --fg:#eceff4; --dim:#a8b0bd; --dim2:#c7ceda;
+    --accent:#ffc83d; --accent-fg:#1a1400; --go:#3dd68c; --go-fg:#06210f; --pick:#4c9aff; --rec:#c92a20; --danger:#ff6b5f;
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg); font:13px 'Rubik', system-ui, sans-serif; }
+  #app { display:grid; grid-template-rows:auto auto minmax(0,1fr); height:100%; }
+  #topbar { display:flex; align-items:center; gap:14px; height:56px; padding:0 16px; background:rgba(20,22,26,.96); border-bottom:1px solid #2b3038; }
+  .brand { display:flex; align-items:center; gap:10px; font:700 18px 'Rubik', sans-serif; white-space:nowrap; }
+  .brick { position:relative; width:26px; height:26px; background:var(--accent); border-radius:6px; }
+  .brick::before, .brick::after { content:''; position:absolute; top:-4px; width:7px; height:5px; background:var(--accent); border-radius:2px; }
+  .brick::before { left:4px; } .brick::after { left:14px; }
+  button, select, input[type=text] { background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:6px 10px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); font-weight:600; }
+  button.danger { color:var(--danger); border-color:var(--danger); }
+  button.danger:hover { background:rgba(255,107,95,.12); }
+  button:disabled { opacity:.5; cursor:default; }
+  .btnCol { display:flex; flex-direction:column; gap:6px; margin-top:6px; }
+  .btnCol button { width:100%; text-align:left; }
+  #search { width:220px; }
+  #crumbs { display:flex; align-items:center; gap:4px; padding:8px 16px; background:var(--bg); border-bottom:1px solid #2b3038; overflow:auto; white-space:nowrap; }
+  #crumbs button { background:none; border:0; color:var(--dim2); padding:4px 6px; }
+  #crumbs button:last-child { color:var(--fg); font-weight:600; }
+  #crumbs .sep { color:var(--dim); }
+  main { display:grid; grid-template-columns:1fr 320px; min-height:0; grid-row:3; }
+  #listWrap { overflow:auto; padding:8px 16px 24px; }
+  table { width:100%; border-collapse:collapse; }
+  thead th { text-align:left; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); padding:6px 8px; position:sticky; top:0; background:var(--bg); }
+  tbody tr { cursor:pointer; }
+  tbody tr:hover { background:var(--panel2); }
+  tbody tr.sel { background:#2d3340; }
+  tbody tr.dragover { outline:2px dashed var(--accent); outline-offset:-2px; }
+  tbody tr.cutting { opacity:.45; }
+  #ctxMenu { position:fixed; z-index:20; display:none; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:5px; box-shadow:0 10px 30px rgba(0,0,0,.5); min-width:220px; }
+  #ctxMenu button { display:block; width:100%; text-align:left; background:none; border:0; border-radius:7px; padding:8px 10px; color:var(--fg); }
+  #ctxMenu button:hover:not(:disabled) { background:var(--panel2); border-color:transparent; }
+  #ctxMenu button:disabled { color:var(--dim); opacity:.5; cursor:default; }
+  #ctxMenu button.danger { color:var(--danger); }
+  #ctxMenu hr { border:0; border-top:1px solid var(--line); margin:4px 2px; }
+  td { padding:6px 8px; border-top:1px solid #23262c; vertical-align:middle; }
+  .thumb { width:40px; height:40px; border-radius:6px; background:var(--panel2); object-fit:cover; display:block; }
+  .thumb.folder, .thumb.generic { display:flex; align-items:center; justify-content:center; font-size:18px; }
+  .nameCell { display:flex; align-items:center; gap:10px; min-width:0; }
+  .nameText { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .pill { display:inline-flex; align-items:center; height:20px; padding:0 8px; border-radius:10px; font:500 11px 'Rubik', sans-serif; background:rgba(255,255,255,.08); color:var(--dim2); flex:none; }
+  .pill.progress { background:rgba(255,200,61,.2); color:#ffe08a; }
+  .pill.done { background:rgba(61,214,140,.2); color:#7debb5; }
+  .dim { color:var(--dim); }
+  #right { border-left:1px solid var(--line); background:var(--panel); overflow:auto; padding:16px; }
+  #right h3 { margin:0 0 10px; font-size:13px; }
+  #detailThumb { width:100%; aspect-ratio:1/1; border-radius:12px; background:var(--panel2); object-fit:cover; margin-bottom:12px; }
+  .kv { display:grid; grid-template-columns:90px 1fr; gap:4px 8px; margin:4px 0; font-size:12px; }
+  .kv b { color:var(--dim); font-weight:500; }
+  .statusRow { display:flex; gap:6px; margin:14px 0; }
+  .statusRow button { flex:1; }
+  .statusRow button.on.none { background:var(--panel2); border-color:var(--accent); }
+  .statusRow button.on.progress { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); }
+  .statusRow button.on.done { background:var(--go); color:var(--go-fg); border-color:var(--go); }
+  #empty { padding:40px; text-align:center; color:var(--dim); }
+  #toast { position:fixed; left:50%; bottom:20px; transform:translateX(-50%); background:var(--panel); border:1px solid var(--accent); border-radius:12px; padding:10px 16px; display:none; z-index:10; max-width:80%; }
+
+  #viewTabs { display:flex; gap:4px; padding:4px; background:var(--panel2); border:1px solid var(--line); border-radius:10px; }
+  .tabbtn { border:0; background:none; color:var(--dim2); border-radius:7px; }
+  .tabbtn.on { background:var(--accent); color:var(--accent-fg); font-weight:600; }
+  #summaryView { grid-row:3; min-height:0; display:none; flex-direction:column; }
+  #summaryBar { display:flex; gap:8px; align-items:center; padding:8px 16px; border-bottom:1px solid #2b3038; flex-wrap:wrap; }
+  .chip-filter { display:flex; align-items:center; gap:6px; height:30px; padding:0 12px; border-radius:15px; background:var(--panel2); color:var(--dim2); border:1px solid var(--line); font-size:12px; }
+  .chip-filter.on { background:var(--accent); color:var(--accent-fg); border-color:var(--accent); font-weight:600; }
+  #summaryListWrap { overflow:auto; padding:8px 16px 24px; flex:1; }
+  .statusPill { border:0; border-radius:10px; height:24px; padding:0 10px; font:500 11px 'Rubik', sans-serif; cursor:pointer; background:rgba(255,255,255,.08); color:var(--dim2); }
+  .statusPill.progress { background:rgba(255,200,61,.2); color:#ffe08a; }
+  .statusPill.done { background:rgba(61,214,140,.2); color:#7debb5; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand"><span class="brick"></span>Brick Explorer</div>
+    <button id="pickBtn" class="primary">Pilih folder...</button>
+    <button id="grantBtn" style="display:none;">Izinkan akses lagi</button>
+    <button id="refreshBtn" title="Muat ulang folder ini">⟳ Muat ulang</button>
+    <div id="viewTabs">
+      <button id="tabBrowse" class="tabbtn on" type="button">Jelajah</button>
+      <button id="tabSummary" class="tabbtn" type="button">Ringkasan status</button>
+    </div>
+    <span style="flex:1"></span>
+    <input id="search" type="text" placeholder="Cari nama berkas..." />
+  </header>
+  <nav id="crumbs"></nav>
+  <main>
+    <div id="listWrap">
+      <div id="empty">Pilih folder berisi model (.ldr, .mpd, .io, ...) untuk mulai menjelajah.</div>
+      <table id="list" style="display:none">
+        <thead><tr><th></th><th>Nama</th><th>Jenis</th><th>Lots / Keping</th><th>Ukuran</th><th>Diubah</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+    </div>
+    <aside id="right">
+      <div id="detailEmpty" class="dim">Pilih sebuah berkas untuk melihat detail.</div>
+      <div id="detail" style="display:none">
+        <img id="detailThumb" alt="" />
+        <h3 id="detailName"></h3>
+        <div class="kv"><b>Path</b><span id="detailPath"></span></div>
+        <div class="kv"><b>Jenis</b><span id="detailExt"></span></div>
+        <div class="kv"><b>Ukuran</b><span id="detailSize"></span></div>
+        <div class="kv"><b>Diubah</b><span id="detailMod"></span></div>
+        <div class="kv"><b>Lots</b><span id="detailLots"></span></div>
+        <div class="kv"><b>Total keping</b><span id="detailPieces"></span></div>
+        <div class="statusRow">
+          <button id="stNone" class="none" type="button">Belum</button>
+          <button id="stProgress" class="progress" type="button">Proses</button>
+          <button id="stDone" class="done" type="button">Selesai</button>
+        </div>
+        <div class="btnCol">
+          <button id="moveBtn" type="button">Pindahkan ke folder lain...</button>
+          <button id="copyBtn" type="button">Salin (Ctrl+C)</button>
+          <button id="cutBtn" type="button">Potong (Ctrl+X)</button>
+          <button id="delBtn" class="danger" type="button">Hapus (Del)</button>
+        </div>
+      </div>
+      <div id="bulk" style="display:none">
+        <h3 id="bulkTitle"></h3>
+        <div id="bulkOpenWrap" style="display:none"><button id="bulkOpenBtn" type="button" style="width:100%">Buka folder</button></div>
+        <div class="statusRow" id="bulkStatusRow">
+          <button id="bstNone" class="none" type="button">Belum</button>
+          <button id="bstProgress" class="progress" type="button">Proses</button>
+          <button id="bstDone" class="done" type="button">Selesai</button>
+        </div>
+        <div class="btnCol">
+          <button id="bulkMoveBtn" type="button">Pindahkan ke folder lain...</button>
+          <button id="bulkCopyBtn" type="button">Salin (Ctrl+C)</button>
+          <button id="bulkCutBtn" type="button">Potong (Ctrl+X)</button>
+          <button id="bulkDelBtn" class="danger" type="button">Hapus (Del)</button>
+        </div>
+      </div>
+    </aside>
+  </main>
+  <div id="summaryView">
+    <div id="summaryBar">
+      <button id="scanBtn" class="primary" type="button">Pindai folder</button>
+      <button class="chip-filter on" data-filter="all" type="button">Semua <span id="cntAll">0</span></button>
+      <button class="chip-filter" data-filter="none" type="button">Belum <span id="cntNone">0</span></button>
+      <button class="chip-filter" data-filter="progress" type="button">Proses <span id="cntProgress">0</span></button>
+      <button class="chip-filter" data-filter="done" type="button">Selesai <span id="cntDone">0</span></button>
+    </div>
+    <div id="summaryListWrap">
+      <div id="summaryEmpty" class="dim" style="padding:40px;text-align:center;">Klik "Pindai folder" untuk memindai semua file (termasuk subfolder) dan melihat mana yang sudah/belum ditandai.</div>
+      <table id="summaryTable" style="width:100%;border-collapse:collapse;display:none;">
+        <thead><tr><th>Status</th><th>Nama</th><th>Folder</th><th>Ukuran</th><th>Diubah</th><th></th></tr></thead>
+        <tbody id="summaryRows"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+<div id="ctxMenu"></div>
+<div id="toast"></div>
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+} }
+</script>
+<script type="module" src="explorer.js"></script>
+</body>
+</html>

@@ -7,12 +7,13 @@
 // - Geometri part LDraw, three.js dari CDN, audio, model bawaan: CACHE-FIRST. Isinya tidak
 //   pernah berubah untuk URL yang sama, dan jumlahnya ribuan - mengambil ulang tiap kali boros
 //   kuota HP. Hanya yang pernah dipakai yang tersimpan (tidak mengunduh 78 MB di muka).
-const VERSION = 'v2';
+const VERSION = 'v5';
 const SHELL = `eil-shell-${VERSION}`;
 const ASSETS = `eil-assets-${VERSION}`;
 const SHELL_FILES = [
   './', './index.html', './editor.html', './app.js', './editor.js', './io.js', './mpd.js', './decals.js', './photo.js',
   './connectors.js', './tracer.js', './ai-color-intent.js', './ai-fewshot.js', './ai-geometry.js', './scene.html', './scene.js', './scene/ldraw.js', './scene/vehicle.js', './scene/drive.js', './scene/collision.js', './scene/cameraRig.js', './scene/path.js', './scene/vehicleAudio.js', './scene/recorder.js', './scene/look.js',
+  './explorer.html', './explorer.js', './explorer/parts.js', './explorer/thumb.js', './explorer/fsdb.js', './explorer/status.js', './explorer/moves.js', './explorer/exts.js', './explorer/scan.js',
   './ui-bricks.css', './manifest.webmanifest', './icons/icon-192.png', './icons/icon-512.png',
 ];
 
