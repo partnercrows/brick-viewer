@@ -7,7 +7,7 @@
 // - Geometri part LDraw, three.js dari CDN, audio, model bawaan: CACHE-FIRST. Isinya tidak
 //   pernah berubah untuk URL yang sama, dan jumlahnya ribuan - mengambil ulang tiap kali boros
 //   kuota HP. Hanya yang pernah dipakai yang tersimpan (tidak mengunduh 78 MB di muka).
-const VERSION = 'v5';
+const VERSION = 'v7';
 const SHELL = `eil-shell-${VERSION}`;
 const ASSETS = `eil-assets-${VERSION}`;
 const SHELL_FILES = [

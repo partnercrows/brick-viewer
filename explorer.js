@@ -31,6 +31,16 @@ function toast(msg) {
   toastT = setTimeout(() => { el.style.display = 'none'; }, 3500);
 }
 
+// Thumbnail dibuat satu per satu lewat antrean (lihat explorer/thumb.js) supaya tidak
+// membebani GPU sekaligus - tapi tanpa penanda apa pun, kotak yang belum kebagian giliran
+// cuma diam gelap, tidak terbedakan dari macet. Dihitung global supaya kelihatan progres
+// keseluruhan, bukan cuma per-baris.
+let thumbPending = 0;
+function updateThumbQueueUI() {
+  $('thumbQueueStatus').style.display = thumbPending > 0 ? 'flex' : 'none';
+  $('thumbQueueText').textContent = `Memuat ${thumbPending} thumbnail...`;
+}
+
 // --- navigasi --------------------------------------------------------------------------
 let pathStack = []; // [{ name, handle }], [0] = folder akar
 let manifest = {};  // status folder yang sedang dibuka (nama berkas -> {status, updatedAt})
@@ -246,6 +256,7 @@ function buildRow(e, idx) {
     if (e.parts || ext === GLB_EXT) tdLots.textContent = e.parts ? `${e.parts.lots} lots · ${e.parts.pieces} keping` : '-';
     const key = `${pathKey()}/${e.name}|${e.size}|${e.lastModified}`;
     const load = async () => {
+      thumbPending += 1; updateThumbQueueUI();
       try {
         const cached = await getThumb(key);
         let dataUrl = cached?.dataUrl;
@@ -262,11 +273,18 @@ function buildRow(e, idx) {
         if (selectedNames.has(e.name)) renderDetailPanel();
       } catch (err) {
         tdLots.textContent = 'gagal';
+        img?.classList.add('thumbError');
         console.warn('Gagal memuat', e.name, err);
+      } finally {
+        img?.classList.remove('loading');
+        thumbPending -= 1; updateThumbQueueUI();
       }
     };
     const alreadyLoaded = e.dataUrl && (e.parts || ext === GLB_EXT);
-    if (!alreadyLoaded) { if (io) { tr.__load = load; io.observe(tr); } else load(); }
+    if (!alreadyLoaded) {
+      img.classList.add('loading');
+      if (io) { tr.__load = load; io.observe(tr); } else load();
+    }
   }
 
   return tr;
@@ -468,7 +486,23 @@ document.addEventListener('keydown', (ev) => {
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'c') { copySelection('copy'); return; }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'x') { copySelection('cut'); return; }
   if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'v') { pasteClipboard(); return; }
-  if (ev.key === 'Delete') { deleteSelection(); }
+  if (ev.key === 'Delete') { deleteSelection(); return; }
+  if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+    if (!visible.length) return;
+    ev.preventDefault();
+    const dir = ev.key === 'ArrowDown' ? 1 : -1;
+    const lastSel = anchorIndex !== null ? anchorIndex : (selectedNames.size ? indexOfName([...selectedNames].pop()) : -1);
+    const next = Math.min(visible.length - 1, Math.max(0, (lastSel < 0 ? (dir > 0 ? 0 : visible.length - 1) : lastSel + dir)));
+    if (ev.shiftKey && anchorIndex !== null) { selectRange(anchorIndex, next); }
+    else { selectedNames = new Set([visible[next].name]); anchorIndex = next; }
+    refreshSelectionClasses(); renderDetailPanel();
+    document.querySelector(`#rows tr[data-name="${CSS.escape(visible[next].name)}"]`)?.scrollIntoView({ block: 'nearest' });
+    return;
+  }
+  if (ev.key === 'Enter') {
+    const e = selectedEntries()[0];
+    if (e && e.kind === 'directory') { ev.preventDefault(); enterFolder(e); }
+  }
 });
 
 // --- tab Jelajah / Ringkasan status -------------------------------------------------------
