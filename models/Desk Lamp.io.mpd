@@ -1,0 +1,15 @@
+0 FILE Desk Lamp
+0 Untitled Model
+0 Name: Desk Lamp
+0 Author: 
+0 CustomBrick
+0 FlexibleBrickControlPointUnitLength -1
+0 FlexibleBrickLockedControlPoint 
+0 NumOfBricks 6
+1 64 10.54798 -67.4642 20.06001 0.642788 -0.766045 0 0.766045 0.642788 0 0 0 1 20952.dat
+1 16 -1.70874 -57.1796 20.06002 0.642788 -0.766045 0 0.766045 0.642788 0 0 0 1 6141.dat
+1 64 16.67635 -72.60652 20.06001 0 -0.766045 -0.642788 0 0.642788 -0.766045 1 0 0 26047.dat
+1 64 39.99999 -18 20.06 0 0 1 0 -1 0 1 0 0 30377.dat
+1 64 40 -8 20 0 0 1 0 -1 0 1 0 0 79194.dat
+1 64 40 -8 20 1 0 0 0 1 0 0 0 1 15535.dat
+0 NOFILE

@@ -5700,13 +5700,14 @@ const BUILTIN_SOUNDS = {
   bricksHit: 'audio/lego-bricks-hitting-each-other.mp3',
   plasticClick: 'audio/surge-protector-switch-plastic-click.mp3',
   slotIn: 'audio/slot-in.mp3',
+  ctakCtak: 'audio/ctak ctak.mp3',
 };
 // Pilihan "variasi" di dropdown: satu suara acak dari pool tiap keping terpasang, bukan
 // sama persis tiap kali - sama ide dengan pop-mix, sekarang digeneralisasi supaya pool baru
 // tidak perlu baris if terpisah di playCustomSound().
 const MIX_POOLS = {
   'pop-mix': ['pop1', 'pop2', 'pop3', 'pop4', 'pop5', 'pop6', 'pop7', 'pop8', 'pop9'],
-  'brick-mix': ['clip', 'bricksHit', 'plasticClick', 'slotIn'],
+  'brick-mix': ['clip', 'bricksHit', 'plasticClick', 'slotIn', 'ctakCtak'],
 };
 // Ditunda lewat requestIdleCallback, BUKAN diambil langsung saat skrip ini jalan: 11 berkas
 // kecil yang semuanya fetch() di saat bersamaan dengan modul three.js, partsCatalog.json,
@@ -7116,7 +7117,11 @@ function applyAspectPreset(key) {
 
 // --- Recording ---
 function pickSupportedMimeType() {
+  // Codec audio AAC (mp4a.40.2) wajib disebut eksplisit: tanpa itu Chrome memilih Opus di dalam
+  // MP4 dan TikTok menolaknya ("audio_codec_unsupported").
   const candidates = [
+    'video/mp4;codecs=avc1.4d002a,mp4a.40.2',
+    'video/mp4;codecs=avc1,mp4a.40.2',
     'video/mp4;codecs=avc1.4d002a',
     'video/mp4;codecs=avc1',
     'video/mp4',

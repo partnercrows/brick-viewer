@@ -1,0 +1,12 @@
+0 FILE main.mpd
+1 4 0 0 0 1 0 0 0 1 0 0 0 1 sub_edit1.ldr
+1 1 200 0 0 1 0 0 0 1 0 0 0 1 sub.ldr
+0 NOFILE
+0 FILE sub.ldr
+1 33597952 80 0 0 1 0 0 0 1 0 0 0 1 3001.dat
+0 NOFILE
+
+0 FILE sub_edit1.ldr
+1 4 40 0 0 1 0 0 0 1 0 0 0 1 3001.dat
+1 2 80 0 0 1 0 0 0 1 0 0 0 1 3001.dat
+0 NOFILE

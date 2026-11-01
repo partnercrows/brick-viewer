@@ -5,7 +5,10 @@
 // diminta pada jam tetap, supaya laju frame video rata (frame yang tidak rata terlihat
 // patah-patah setelah di-encode). Bitrate dibuat eksplisit agar beban encoder terduga.
 
+// AAC (mp4a.40.2) disebut eksplisit: tanpa itu Chrome memakai Opus di MP4 dan TikTok menolaknya.
 const CANDIDATES = [
+  'video/mp4;codecs=avc1.4d002a,mp4a.40.2',
+  'video/mp4;codecs=avc1,mp4a.40.2',
   'video/mp4;codecs=avc1.4d002a',
   'video/mp4;codecs=avc1',
   'video/mp4',
