@@ -19,6 +19,10 @@ import { FLOORS } from './scene/floor.js';
 import { WEATHER } from './scene/sky.js';
 import { SPIN_DEFAULT, prepareSpin, stepSpin, resetSpin, spinNodesOf } from './scene/spin.js';
 import { prepareRig, resetRig, rigParts, animateRig, poseSeated, createWalker, stepWalker, describeLimbs, MINIFIG_LDR, MINIFIG_CAPE_LDR } from './scene/person.js';
+import { OBSTACLES } from './scene/obstacles.js';
+import { HazardSound } from './scene/hazardSound.js';
+import { RainbowSmoke } from './scene/rainbow.js';
+import { NPC_ROLES, NPC_ACTIVITIES, NPC_DEFAULT, createNpcState, stepNpc } from './scene/npc.js';
 import { Recorder, outputSize } from './scene/recorder.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
 import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig, followTrailers } from './scene/path.js';
@@ -132,7 +136,7 @@ const FORWARD_CHOICES = ['auto', '+x', '-x', '+z', '-z'];
 
 // Titik mata kamera kokpit: f = maju dari tengah (x setengah panjang), h = tinggi (x tinggi kendaraan).
 const DEFAULT_EYE = { f: 0.25, h: 0.68 };
-function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, spin, trailers, noAuto, audio: audioCfg }) {
+function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, spin, trailers, noAuto, audio: audioCfg, lights, ramp, hazard, npc }) {
   const root = new THREE.Group();
   root.add(model);
   const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
@@ -143,6 +147,10 @@ function makeActor({ id, name, kind, motion, sourceKey, model, transform, color,
     path: path ? JSON.parse(JSON.stringify(path)) : null,
     trailers: trailers ? [...trailers] : [],
     noAuto: !!noAuto,
+    ramp: !!ramp,
+    hazard: hazard ? { ...hazard } : null,
+    npc: npc ? { ...NPC_DEFAULT(), ...npc } : null,
+    lights: ['on', 'off'].includes(lights) ? lights : 'auto',
     spin: { ...SPIN_DEFAULT(), ...(spin || {}), parts: spin && spin.parts ? [...spin.parts] : [] },
     audio: { ...DEFAULT_AUDIO(), ...(audioCfg || {}), pitch: audioCfg && audioCfg.pitch ? [...audioCfg.pitch] : null },
   };
@@ -453,6 +461,10 @@ function snapshot() {
       spin: { ...a.spin, parts: [...a.spin.parts] },
       trailers: [...a.trailers],
       noAuto: a.noAuto,
+      lights: a.lights,
+      ramp: a.ramp,
+      hazard: a.hazard ? { ...a.hazard } : null,
+      npc: a.npc ? { ...a.npc } : null,
       audio: { ...a.audio, pitch: a.audio.pitch ? [...a.audio.pitch] : null },
       forward: a.vehicle.forward,
       cfg: a.vehicle.cfg ? a.vehicle.cfg.map((c) => ({ ...c })) : null,
@@ -486,6 +498,11 @@ function restore(snap) {
     a.spin = { ...SPIN_DEFAULT(), ...(s.spin || {}), parts: s.spin && s.spin.parts ? [...s.spin.parts] : [] };
     a.trailers = s.trailers ? [...s.trailers] : [];
     a.noAuto = !!s.noAuto;
+    a.lights = s.lights || 'auto';
+    a.ramp = !!s.ramp;
+    a.hazard = s.hazard ? { ...s.hazard } : null;
+    a.npc = s.npc ? { ...s.npc } : null;
+    a.root.rotation.x = 0; a.root.rotation.z = 0;
     a.audio = { ...DEFAULT_AUDIO(), ...s.audio, pitch: s.audio && s.audio.pitch ? [...s.audio.pitch] : null };
     a.edits = JSON.parse(JSON.stringify(s.edits));
     a.vehicle.forward = s.forward;
@@ -806,6 +823,14 @@ function renderProps() {
     <div class="row"><label>Depan</label><select id="perForward"><option value="auto">Otomatis</option><option value="auto-r">Otomatis (dibalik)</option><option value="+x">+X</option><option value="-x">-X</option><option value="+z">+Z</option><option value="-z">-Z</option></select></div>
     <p class="hint">${isPerson ? 'WASD jalan dan berputar, Shift lari, Spasi lompat.' : (a.motion === 'boat' ? 'W/S gas dan mundur, A/D belok, Shift ngebut. Hanya bergerak di atas Perairan.' : 'W/S gas dan rem, A/D belok, Spasi atau E naik, Q turun, Shift pembakar. Lepas landas setelah cukup cepat.')} Panah kuning = arah depan.</p>
     </details>` : '';
+  const npcPanel = isPerson ? `
+    <details class="sec" data-sec="npc" ${a.npc ? 'open' : secOpen('npc')}><summary>NPC (bergerak sendiri)</summary>
+    <div class="row"><label>NPC</label><select id="npcOn"><option value="0">Mati (orang biasa)</option><option value="1">Aktif saat Main</option></select></div>
+    <div class="row"><label>Peran</label><select id="npcRole">${Object.entries(NPC_ROLES).map(([k, r]) => `<option value="${k}">${r.label}</option>`).join('')}</select></div>
+    <div class="row"><label>Kegiatan</label><select id="npcMode">${Object.entries(NPC_ACTIVITIES).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select></div>
+    <div class="row"><label>Radius (LDU)</label><input id="npcRadius" type="number" step="50" min="50" title="Seberapa jauh NPC berjalan dari tempat awalnya" /></div>
+    <p class="hint">Peran menentukan kegiatan acak yang paling sering (polisi berpatroli, pekerja memalu, turis menoleh). Pilih satu kegiatan untuk mengunci. NPC tidak bisa menembus bangunan, kendaraan, dan orang lain.</p>
+    </details>` : '';
   const vehiclePanel = isVehicle ? `
     <details class="sec" data-sec="vehicle" ${secOpen('vehicle')}><summary>Kendaraan</summary>
     <div class="wizCard"><div class="hint" id="vSummary"></div><button id="wizStart" class="primary" type="button">Atur kendaraan</button></div>
@@ -813,6 +838,7 @@ function renderProps() {
       <option value="auto">Otomatis</option><option value="auto-r">Otomatis (dibalik)</option><option value="+x">+X</option><option value="-x">-X</option>
       <option value="+z">+Z</option><option value="-z">-Z</option></select></div>
     <p class="hint" id="vInfo"></p>
+    <div class="row"><label>Lampu</label><select id="vLights" title="Lampu depan dan belakang. Otomatis = menyala saat tema gelap (Malam)."><option value="auto">Otomatis (gelap)</option><option value="on">Nyala</option><option value="off">Mati</option></select></div>
     <div class="row"><label>Mata maju</label><input id="vEyeF" type="number" step="5" min="-100" max="100" title="Kamera kokpit: % dari setengah panjang kendaraan, maju dari tengah" /></div>
     <div class="row"><label>Mata tinggi</label><input id="vEyeH" type="number" step="5" min="10" max="100" title="Kamera kokpit: % dari tinggi kendaraan" /></div>
     <div class="row"><label>Pivot X</label><input id="vPivX" type="number" step="1" /></div>
@@ -864,10 +890,18 @@ function renderProps() {
     <details class="sec" data-sec="spin" ${secOpen('spin')}><summary>Putar (kincir, bianglala)</summary>
     <div class="row"><label>Mode</label><select id="spMode"><option value="off">Tidak berputar</option><option value="all">Seluruh objek</option><option value="parts">Keping pilihan</option></select></div>
     <div class="row"><label>Sumbu</label><select id="spAxis"><option value="y">Y (tegak, seperti komidi putar)</option><option value="x">X (kincir menghadap Z)</option><option value="z">Z (kincir menghadap X)</option></select></div>
+    <div class="row"><label>Ayun (°)</label><input id="spSwing" type="number" step="5" min="0" title="0 = berputar penuh; lebih dari 0 = mengayun bolak-balik seperti bandul" /></div>
+    <div class="row"><label>Engsel</label><select id="spHinge"><option value="center">Tengah</option><option value="top">Atas (bandul)</option></select></div>
     <div class="row"><label>Derajat/dtk</label><input id="spSpeed" type="number" step="5" title="Negatif = arah sebaliknya" /></div>
     <p class="hint" id="spInfo"></p>
     <p class="hint">Berputar mengelilingi pusat bagian yang berputar. Hanya bergerak saat Main. "Keping pilihan": pilih keping lewat Edit brick lalu tekan "Putar keping ini".</p>
     </details>`;
+  const hazardPanel = a.hazard ? `
+    <details class="sec" data-sec="hazard" open><summary>Bahaya</summary>
+    <div class="row"><label>Kendaraan</label><select id="hzKill"><option value="1">Dihancurkan saat tersentuh</option><option value="0">Aman (hanya hiasan)</option></select></div>
+    <div class="row"><label>Suara</label><select id="hzSound"><option value="1">Nyala</option><option value="0">Mati</option></select></div>
+    <p class="hint">Bagian yang bergerak (lihat Putar di bawah) berbahaya. Saat mobil hancur tekan Backspace untuk memulihkannya di titik awal.</p>
+    </details>` : '';
   const brickPanel = brickMode ? `
     <details class="sec" data-sec="brick" ${secOpen('brick')}><summary>Edit brick</summary>
     ${partPanel}
@@ -886,7 +920,9 @@ function renderProps() {
     <div class="row"><label>Tabrakan</label><select id="pCollide"><option value="auto">Otomatis (pelat tembus)</option><option value="solid">Padat</option><option value="ghost">Tembus</option></select></div>
     <div class="btns"><button id="bToggle" class="${brickMode ? 'on' : ''}">${brickMode ? 'Selesai edit brick' : 'Edit brick'}</button>
       ${Object.keys(a.edits).length ? '<button id="bExport" title="Menulis geseran, sembunyi, dan warna per keping ke berkas MPD yang bisa dibuka di editor atau viewer">Unduh MPD hasil edit</button>' : ''}</div>
+    ${hazardPanel}
     ${personPanel}
+    ${npcPanel}
     ${vehiclePanel}
     ${pathPanel}
     ${spinPanel}
@@ -935,7 +971,23 @@ function renderProps() {
   if (isVehicle) { bindVehiclePanel(a); bindPathPanel(a); bindAudioPanel(a); }
   if (isPerson || isCraft) { bindPersonPanel(a); bindPathPanel(a); }
   if (isCraft) bindAudioPanel(a);
+  if (isPerson) {
+    const n = a.npc || { ...NPC_DEFAULT(), on: false };
+    $('npcOn').value = a.npc && a.npc.on ? '1' : '0';
+    $('npcRole').value = n.role; $('npcMode').value = n.mode; $('npcRadius').value = n.radius;
+    const upd = () => {
+      pushUndo();
+      a.npc = { on: $('npcOn').value === '1', role: $('npcRole').value, mode: $('npcMode').value, radius: Math.max(50, Number($('npcRadius').value) || 500) };
+    };
+    ['npcOn', 'npcRole', 'npcMode', 'npcRadius'].forEach((id) => $(id).addEventListener('change', upd));
+  }
   bindSpinPanel(a);
+  if (a.hazard) {
+    $('hzKill').value = a.hazard.kill ? '1' : '0';
+    $('hzSound').value = a.hazard.sound ? '1' : '0';
+    $('hzKill').addEventListener('change', () => { pushUndo(); a.hazard.kill = $('hzKill').value === '1'; });
+    $('hzSound').addEventListener('change', () => { pushUndo(); a.hazard.sound = $('hzSound').value === '1'; });
+  }
   if (brickMode) bindBrickPanel(a);
 }
 
@@ -944,6 +996,10 @@ function bindSpinPanel(a) {
   $('spMode').value = sp.mode;
   $('spAxis').value = sp.axis;
   $('spSpeed').value = sp.speed;
+  $('spSwing').value = sp.swing || 0;
+  $('spHinge').value = sp.hinge || 'center';
+  $('spSwing').addEventListener('change', () => { pushUndo(); a.spin.swing = Math.abs(Number($('spSwing').value) || 0); });
+  $('spHinge').addEventListener('change', () => { pushUndo(); a.spin.hinge = $('spHinge').value; });
   $('spInfo').textContent = sp.mode === 'parts' ? `${sp.parts.length} keping dipilih untuk berputar.` : (sp.mode === 'all' ? 'Seluruh objek berputar.' : 'Tidak ada yang berputar.');
   const set = (patch) => { pushUndo(); Object.assign(a.spin, patch); renderProps(); };
   $('spMode').addEventListener('change', () => set({ mode: $('spMode').value }));
@@ -992,6 +1048,8 @@ function bindVehiclePanel(a) {
   });
   eyeBind('vEyeF', 'f', -1, 1);
   eyeBind('vEyeH', 'h', 0.1, 1);
+  $('vLights').value = a.lights;
+  $('vLights').addEventListener('change', () => { pushUndo(); a.lights = $('vLights').value; setInfo(`Lampu ${a.name}: ${{ auto: 'otomatis (menyala di tema gelap)', on: 'selalu nyala', off: 'mati' }[a.lights]}.`); });
   $('vForward').value = v.forward;
   const info = () => {
     const f = v.forwardVec;
@@ -1157,6 +1215,10 @@ function sceneToJSON() {
       spin: a.spin.mode !== 'off' ? a.spin : undefined,
       trailers: a.trailers.length ? a.trailers : undefined,
       noAuto: a.noAuto || undefined,
+      lights: a.lights !== 'auto' ? a.lights : undefined,
+      ramp: a.ramp || undefined,
+      hazard: a.hazard || undefined,
+      npc: a.npc || undefined,
       audio: a.kind === 'vehicle' ? a.audio : undefined,
       edits: Object.keys(a.edits).length ? a.edits : undefined,
       vehicle: a.kind === 'vehicle' ? { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye } : undefined,
@@ -1220,7 +1282,7 @@ async function loadSceneJSON(data) {
       makeActor({
         id: s.id, name: s.name, kind: s.kind, motion: s.motion, sourceKey: s.source,
         model: base.clone(true), transform: s.transform, color: s.color,
-        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, noAuto: s.noAuto, audio: s.audio,
+        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, noAuto: s.noAuto, audio: s.audio, lights: s.lights, ramp: s.ramp, hazard: s.hazard, npc: s.npc,
       });
       idCounter = Math.max(idCounter, (Number(String(s.id).replace(/\D/g, '')) || 0) + 1);
     }
@@ -1292,6 +1354,8 @@ const sunOffset = sun.position.clone();
 scene.add(sun.target);
 
 const vehicles = () => [...actors.values()].filter((a) => a.kind === 'vehicle');
+const isNpc = (a) => !!(a.npc && a.npc.on && a.motion === 'person');
+const drivable = () => vehicles().filter((a) => !isNpc(a));
 
 // Luas peta bayangan (LDU di tiap sisi). Saat Play dipersempit mengikuti kendaraan: bayangan lebih tajam
 // dan lebih sedikit keping yang digambar ulang tiap frame.
@@ -1302,6 +1366,8 @@ function setShadowExtent(half) {
 
 let entering = false;
 let autoScale = 1;           // pengali kerapatan piksel kualitas Otomatis (0,5-1)
+const npcStates = new Map();       // id NPC -> keadaan kegiatan
+const playMergeOf = new Map();   // id actor -> hasil mergeActor (untuk dibuka saat kendaraan hancur)
 let playMerges = [];          // pemulih penggabungan geometri selama Play
 
 // Kerapatan piksel render: di Play dibatasi 1,5 (layar resolusi tinggi dengan 2x membuat piksel 1,8x lebih banyak).
@@ -1318,7 +1384,7 @@ async function enterPlay() {
   lodUnmergeAll();
   const auto = autoDetectVehicles();
   if (auto.length) setInfo(`Kendaraan terdeteksi otomatis: ${auto.join(', ')}. Pilih Jenis > Statis pada actor yang hanya hiasan.`);
-  const list = vehicles();
+  const list = drivable();
   if (!list.length) {
     // Tanpa kendaraan tidak ada yang bisa disetir atau berjalan, jadi Play tampak "tidak berbuat apa-apa".
     const cand = actors.get(selectedId) || [...actors.values()][0];
@@ -1341,6 +1407,7 @@ async function enterPlay() {
   let stats = { before: 0, after: 0 };
   try {
     playMerges = [];
+    playMergeOf.clear();
     actors.forEach((a) => { if (a.motion === 'person') a.rig = prepareRig(a); });
     actors.forEach((a) => { a.spinRig = prepareSpin(a); });
     actors.forEach((a) => ensureHull(a));       // jejak denah dihitung sebelum keping digabung/disembunyikan
@@ -1348,6 +1415,7 @@ async function enterPlay() {
       const skip = new Set([...(a.motion === 'person' ? rigParts(a.rig) : (a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : [])), ...spinNodesOf(a.spinRig)]);
       const m = mergeActor(a, skip);
       playMerges.push(m);
+      playMergeOf.set(a.id, m);
       stats = { before: stats.before + m.before, after: stats.after + m.after };
     });
   } catch (err) {
@@ -1366,7 +1434,7 @@ async function enterPlay() {
   playCamBackup = { pos: camera.position.clone(), target: orbit.target.clone() };
   audio.setLibrary(soundLib);
   audio.start().then(() => audio.prepare(vehicles().map((v) => v.audio))).catch((err) => console.warn('Audio tidak aktif', err));
-  drivers.clear();
+  drivers.clear(); npcStates.clear();
   runners.clear(); manual.clear(); everRan.clear(); playStarts.clear();
   passState.clear(); passCam = { prev: null, vel: new THREE.Vector3() };
   showPathsPlay = false;
@@ -1414,6 +1482,8 @@ function exitPlay(keep = false) {
   actors.forEach((a) => { if (a.motion === 'boat' || a.motion === 'plane') resetAttitude(a); });
   actors.forEach((a) => { if (a.rig) { resetRig(a.rig); a.rig = null; } });
   actors.forEach((a) => { if (a.spinRig) { resetSpin(a.spinRig); a.spinRig = null; } });
+  unshatterAll();
+  resetRocket();
   const kept = keep ? snapshot() : null;
   if (kept) { undoStack.push(playSnap); redoStack.length = 0; }
   restore(kept || playSnap);
@@ -1509,7 +1579,7 @@ function updateColliders() {
 }
 
 function stepPlay(dt) {
-  if (!player || !actors.has(player.id)) { exitPlay(); return; }
+    if (!player || !actors.has(player.id)) { exitPlay(); return; }
   const driverOf = (a) => {
     let d = drivers.get(a.id);
     if (!d) { d = a.motion === 'person' ? createWalker(a) : ((a.motion === 'boat' || a.motion === 'plane') ? createCraft(a) : createDriver(a)); drivers.set(a.id, d); }
@@ -1523,6 +1593,7 @@ function stepPlay(dt) {
     fwd: driving ? (down('w', 'arrowup') ? 1 : 0) - (down('s', 'arrowdown') ? 1 : 0) : 0,
     turn: driving ? (down('a', 'arrowleft') ? 1 : 0) - (down('d', 'arrowright') ? 1 : 0) : 0,
     brake: driving && down('space'),
+    rocket: driving && !player.motion && rocket && rocket.id === player.id && rocket.left > 0 && !wrecked.has(player.id),
     boost: driving && down('shift'),
     jump: driving && down('space'),
     climb: driving && down('space', 'e'),
@@ -1538,21 +1609,21 @@ function stepPlay(dt) {
   const auto = hasPath(player) && !manual.has(player.id);
   const solids = [...actors.values()].filter((x) => !x.seat);
   const waters = solids.filter((x) => x.motion === 'water');
-  if (!auto) {
+  if (!auto && !wrecked.has(player.id)) {
     // Langkah dipecah supaya frame lambat tidak menembus dinding tipis.
     const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
     for (let i = 0; i < steps; i += 1) {
       if (player.motion === 'person') stepWalker(player, d, input, dt / steps, solids, speedMul);
       else if (player.motion === 'boat') stepBoat(player, d, input, dt / steps, solids, speedMul, waters);
       else if (player.motion === 'plane') stepPlane(player, d, input, dt / steps, solids, speedMul);
-      else stepDriver(player, d, input, dt / steps, solids, speedMul);
+      else stepDriver(player, d, input, dt / steps, solids, speedMul * damageFactor(player));
     }
-    if (player.motion === 'person') animateRig(player, player.rig, d.speed, !d.grounded, dt);
+    if (player.motion === 'person' && !wrecked.has(player.id)) animateRig(player, player.rig, d.speed, !d.grounded, dt);
   }
   d.braking = !auto && !player.motion && (input.brake || (input.fwd < 0 && d.speed > 20));
   samplePathRec(dt);
   vehicles().forEach((v) => {
-    if (v.seat || isTrailer(v) || !hasPath(v) || (v === player && manual.has(v.id))) return;
+    if (v.seat || wrecked.has(v.id) || isTrailer(v) || !hasPath(v) || (v === player && manual.has(v.id))) return;
     let r = runners.get(v.id);
     if (!r || r.sig !== pathSig(v.path)) {
       const dv = driverOf(v);
@@ -1569,14 +1640,23 @@ function stepPlay(dt) {
     else if (v.motion === 'boat') floatBoat(v, driverOf(v), r.speed, r.steer || 0, dt, waters.length > 0 && inWater(v.root.position.x, v.root.position.z, waters));
     else if (v.motion === 'plane') flyPlanePath(v, driverOf(v), r, v.path.alt ?? 500, dt);
   });
+  updateRocket(dt, input, d);
+  actors.forEach((a) => {
+    if (!isNpc(a) || a === player || a.seat || wrecked.has(a.id) || hasPath(a) || !a.rig) return;
+    let st = npcStates.get(a.id);
+    if (!st) { st = createNpcState(a); npcStates.set(a.id, st); }
+    stepNpc(a, st, driverOf(a), dt, solids);
+  });
   syncSeated();
   actors.forEach((a) => { if (a.spinRig) stepSpin(a.spinRig, dt); });
+  updateHazards(dt);
+  stepShatter(dt);
   const pr = auto ? runners.get(player.id) : null;
   const view = auto ? { speed: pr ? pr.speed : 0, steer: pr ? pr.steer || 0 : 0, length: d.length } : d;
   updatePlayCamera(dt, view);
   updateColliders();
   // Suara: tiap kendaraan membaca kecepatannya dari pelari jalur atau pengemudi.
-  audio.update(camera, vehicles().map((v) => {
+  audio.update(camera, vehicles().filter((v) => !wrecked.has(v.id)).map((v) => {
     const r = runners.get(v.id);
     const dv = driverOf(v);
     const speed = r ? r.speed : (v === player ? dv.speed : 0);
@@ -1600,6 +1680,264 @@ function stepPlay(dt) {
     lastHudWrite = performance.now();
     renderHud(view, input, auto, driving, mode);
   }
+}
+
+// ---------------------------------------------------------------- rintangan bergerak dan kendaraan hancur
+// Actor ber-`hazard` memakai sistem Putar (spin) untuk bergeraknya. Tiap frame kotak bagian yang bergerak diuji terhadap
+// kotak setiap kendaraan; bila bertemu, kendaraan pecah: tiap keping terlempar menjauhi bahaya, jatuh, memantul, lalu diam.
+// Backspace memulihkan kendaraan di titik awal Main.
+const hazSound = new HazardSound(audio);
+const shat = new Map();            // id kendaraan -> { items }
+const hazState = new Map();        // id bahaya -> { t, sign }
+const _hb = new THREE.Box3();
+const _hn = new THREE.Box3();
+const _hc = new THREE.Vector3();
+const _hs = new THREE.Vector3();
+const _hq = new THREE.Quaternion();
+
+function hazardGain(h) {
+  h.root.getWorldPosition(_hc);
+  const d = camera.position.distanceTo(_hc);
+  return Math.max(0, 1 - d / 3200) ** 2;
+}
+
+function boxHitsVehicle(box, v) {
+  const o = obbOf(v);
+  const s = v.root.scale.x;
+  const y0 = v.root.position.y;
+  if (box.max.y < y0 || box.min.y > y0 + v.size.y * s) return false;
+  const bcx = (box.min.x + box.max.x) / 2; const bcz = (box.min.z + box.max.z) / 2;
+  const bhx = (box.max.x - box.min.x) / 2; const bhz = (box.max.z - box.min.z) / 2;
+  const dx = o.cx - bcx; const dz = o.cz - bcz;
+  const axes = [[1, 0], [0, 1], [o.ux, o.uz], [o.vx, o.vz]];
+  return axes.every(([nx, nz]) => {
+    const rb = bhx * Math.abs(nx) + bhz * Math.abs(nz);
+    const ro = o.hx * Math.abs(nx * o.ux + nz * o.uz) + o.hz * Math.abs(nx * o.vx + nz * o.vz);
+    return Math.abs(dx * nx + dz * nz) <= rb + ro;
+  });
+}
+
+function updateHazards(dt) {
+  actors.forEach((h) => {
+    if (!h.hazard || !h.spinRig) return;
+    const rig = h.spinRig;
+    _hb.makeEmpty();
+    spinNodesOf(rig).forEach((n) => { _hn.setFromObject(n); _hb.union(_hn); });
+    if (_hb.isEmpty()) return;
+    let st = hazState.get(h.id);
+    if (!st) { st = { t: 0, sign: 0 }; hazState.set(h.id, st); }
+    st.t += dt;
+    if (h.hazard.sound && hazSound.ok) {
+      const g = hazardGain(h);
+      if (g > 0.02) {
+        if (h.hazard.kind === 'axe') {
+          // Ayun: tiap melewati titik terendah; berputar penuh: tiap setengah putaran (kapak melewati bawah atau atas).
+          const mark = rig.swing ? Math.sign(rig.theta) : Math.floor(rig.theta / Math.PI);
+          if (st.sign !== undefined && st.sign !== 0 && mark && mark !== st.sign) hazSound.axeHit(g);
+          if (mark || !rig.swing) st.sign = mark;
+        } else if (h.hazard.kind === 'gear' && st.t > 0.13) { st.t = 0; hazSound.saw(g); }
+        else if (h.hazard.kind === 'grinder' && st.t > 0.26) { st.t = 0; hazSound.grind(g); }
+      }
+    }
+    if (!h.hazard.kill) return;
+    // Tiap keping yang bergerak diuji sendiri-sendiri (kotak gabungan bagian yang berputar terlalu besar dan salah kena).
+    const shrink = h.hazard.kind === 'gear' ? 0.18 : 0.1;
+    const nodes = spinNodesOf(rig);
+    for (const v of vehicles()) {
+      if ((v.motion && v.motion !== 'person') || v.seat || wrecked.has(v.id) || v === h) continue;
+      for (const n of nodes) {
+        _hn.setFromObject(n);
+        _hn.getSize(_hs);
+        _hn.min.addScaledVector(_hs, shrink);
+        _hn.max.addScaledVector(_hs, -shrink);
+        if (boxHitsVehicle(_hn, v)) {
+          // Titik tabrak = titik kotak bagian bahaya yang terdekat dari pusat kendaraan.
+          const o = obbOf(v);
+          _hc.set(o.cx, v.root.position.y + (v.size.y * v.root.scale.x) / 2, o.cz).clamp(_hn.min, _hn.max);
+          damageVehicle(v, _hc, h.hazard.kind === 'grinder' || v.motion === 'person');
+          break;
+        }
+      }
+    }
+  });
+}
+
+const wrecked = new Set();         // kendaraan yang hancur total (tidak bisa jalan lagi sampai dipulihkan)
+const HIT_COOLDOWN = 0.35;         // detik antar benturan pada kendaraan yang sama
+const WRECK_FRACTION = 0.5;        // bila segini bagian keping sudah lepas, sisanya ikut runtuh
+
+/** Faktor kecepatan maksimum kendaraan rusak: makin banyak keping lepas, makin lambat. */
+function damageFactor(a) {
+  const st = shat.get(a.id);
+  return st && st.total ? 1 - 0.6 * (st.broken.size / st.total) : 1;
+}
+
+function breakPart(st, p, from, center) {
+  const dir = new THREE.Vector3(center.x - from.x, 0, center.z - from.z);
+  if (dir.lengthSq() < 1) dir.set(Math.random() - 0.5, 0, Math.random() - 0.5);
+  dir.normalize();
+  const sp = 120 + Math.random() * 480;
+  st.broken.add(p);
+  st.items.push({
+    node: p, pos: p.position.clone(), quat: p.quaternion.clone(),
+    inv: p.parent.matrixWorld.clone().invert(), wp: p.getWorldPosition(new THREE.Vector3()), off: new THREE.Vector3(),
+    vel: new THREE.Vector3(dir.x * sp, 250 + Math.random() * 650, dir.z * sp),
+    axis: new THREE.Vector3(Math.random() - 0.5, Math.random() - 0.5, Math.random() - 0.5).normalize(),
+    w: (Math.random() * 2 - 1) * 11, floor: center.floorY, rest: false,
+  });
+}
+
+/**
+ * Benturan dengan bahaya di titik `from`: keping di dekat titik itu lepas dan terlempar (radius makin besar bila makin cepat),
+ * kendaraan berhenti mendadak dan jadi lebih lambat. Bila `all` (penggiling) atau kerusakan melewati WRECK_FRACTION,
+ * seluruh kendaraan runtuh dan harus dipulihkan dengan Backspace.
+ */
+function damageVehicle(a, from, all) {
+  if (wrecked.has(a.id)) return;
+  let st = shat.get(a.id);
+  if (st && st.cd > 0) return;
+  if (!st) {
+    const m = playMergeOf.get(a.id);
+    if (m) { m.restore(); playMergeOf.delete(a.id); }       // keping harus lepas satu per satu, jadi tidak boleh digabung
+    st = { items: [], broken: new Set(), cd: 0, total: a.parts.filter((p) => p.visible).length };
+    shat.set(a.id, st);
+  }
+  st.cd = HIT_COOLDOWN;
+  a.root.updateMatrixWorld(true);
+  const d = drivers.get(a.id);
+  const len = Math.max(a.size.x, a.size.z) * a.root.scale.x;
+  const speedFrac = d ? Math.min(1, Math.abs(d.speed) / Math.max(d.length * a.root.scale.x * 0.7, 1)) : 0;
+  let radius = len * (0.16 + 0.3 * speedFrac);
+  const box = new THREE.Box3();
+  const cands = [];
+  a.parts.forEach((p) => {
+    if (!p.visible || st.broken.has(p)) return;
+    box.setFromObject(p);
+    if (box.isEmpty()) return;
+    const c = box.getCenter(new THREE.Vector3());
+    c.floorY = box.min.y;
+    cands.push({ p, c, dist: c.distanceTo(from) });
+  });
+  cands.sort((x, y) => x.dist - y.dist);
+  if (cands.length) radius = Math.max(radius, cands[Math.min(cands.length - 1, 5)].dist + 1);   // sedikitnya beberapa keping lepas
+  cands.forEach((x) => { if (all || x.dist <= radius) breakPart(st, x.p, from, x.c); });
+  const total = all || st.broken.size / Math.max(1, st.total) >= WRECK_FRACTION;
+  if (total) {
+    cands.forEach((x) => { if (!st.broken.has(x.p)) breakPart(st, x.p, from, x.c); });
+    wrecked.add(a.id);
+    if (d) d.speed = 0;
+    runners.delete(a.id);
+  } else if (d) d.speed *= -0.15;                              // terpental sedikit ke belakang
+  if (hazSound.ok) hazSound.crash(Math.max(0.4, hazardGain(a)) * (total ? 1 : 0.7));
+  const pct = Math.round((100 * st.broken.size) / Math.max(1, st.total));
+  if (total) {
+    setInfo(`${a.name} hancur total! Tekan Backspace untuk memulihkannya.`);
+    toast(`${a.name} hancur total!`, 'Pulihkan (Backspace)', respawnAll);
+  } else {
+    setInfo(`${a.name} rusak (${pct}% keping lepas). Makin parah bila terus menabrak; Backspace memulihkan.`);
+  }
+  renderer.shadowMap.needsUpdate = true;
+}
+
+function stepShatter(dt) {
+  shat.forEach((s, id) => {
+    if (!actors.has(id)) { shat.delete(id); wrecked.delete(id); return; }
+    if (s.cd > 0) s.cd -= dt;
+    s.items.forEach((it) => {
+      if (it.rest) return;
+      it.vel.y -= 1800 * dt;
+      it.off.addScaledVector(it.vel, dt);
+      if (it.off.y + it.floor <= 0) {
+        it.off.y = -it.floor;
+        if (Math.abs(it.vel.y) > 140) { it.vel.y *= -0.3; it.vel.x *= 0.6; it.vel.z *= 0.6; it.w *= 0.6; } else { it.rest = true; return; }
+      }
+      _hq.setFromAxisAngle(it.axis, it.w * dt);
+      it.node.quaternion.premultiply(_hq);
+      it.node.position.copy(it.wp).add(it.off).applyMatrix4(it.inv);
+    });
+  });
+}
+
+function unshatter(a) {
+  const s = shat.get(a.id);
+  if (!s) return;
+  s.items.forEach((it) => { it.node.position.copy(it.pos); it.node.quaternion.copy(it.quat); });
+  shat.delete(a.id);
+}
+function unshatterAll() {
+  [...shat.keys()].forEach((id) => { const a = actors.get(id); if (a) unshatter(a); });
+  shat.clear();
+  wrecked.clear();
+  hazState.clear();
+}
+function respawnAll() {
+  if (!shat.size) return;
+  [...shat.keys()].forEach((id) => {
+    const a = actors.get(id);
+    if (!a) { shat.delete(id); wrecked.delete(id); return; }
+    unshatter(a);
+    wrecked.delete(id);
+    const st = playSnap && playSnap.actors.find((x) => x.id === id);
+    if (st) { a.root.position.set(st.x, st.y, st.z); a.root.rotation.y = st.yaw; a.root.rotation.x = 0; a.root.rotation.z = 0; }
+    drivers.delete(id);
+    runners.delete(id);
+    everRan.delete(id);
+    if (hasPath(a)) playStarts.set(id, { x: a.root.position.x, z: a.root.position.z });
+  });
+  $('toast').style.display = 'none';
+  renderer.shadowMap.needsUpdate = true;
+  setInfo('Kendaraan dipulihkan di titik awal.');
+}
+
+// ---------------------------------------------------------------- roket pelangi
+// G menyalakan roket 3 detik pada kendaraan yang sedang disetir: dorongan maju besar (lihat ROCKET di drive.js) dan asap
+// pelangi dari dua knalpot. Setelah padam ada jeda sebelum bisa dipakai lagi.
+const ROCKET_TIME = 3;
+const ROCKET_COOLDOWN = 6;
+const rainbow = new RainbowSmoke(scene);
+let rocket = null;                 // { id, left, cool, acc }
+const _rp = new THREE.Vector3();
+const _rf = new THREE.Vector3();
+function resetRocket() { rocket = null; rainbow.clear(); }
+function fireRocket() {
+  if (!playing || paused || !player || player.kind !== 'vehicle' || player.motion || wrecked.has(player.id)) return;
+  if (rocket && (rocket.left > 0 || rocket.cool > 0)) {
+    if (rocket.left <= 0) setInfo(`Roket belum siap, tunggu ${Math.ceil(rocket.cool)} dtk lagi.`);
+    return;
+  }
+  rocket = { id: player.id, left: ROCKET_TIME, cool: ROCKET_TIME + ROCKET_COOLDOWN, acc: 0 };
+  if (hazSound.ok) hazSound.rocket(1);
+  setInfo('Roket pelangi menyala!');
+}
+function updateRocket(dt, input, d) {
+  if (rocket) {
+    rocket.cool -= dt;
+    if (rocket.left > 0) rocket.left -= dt;
+    if (rocket.cool <= -1) rocket = null;
+  }
+  if (rocket && input.rocket && rocket.left > 0) {
+    const v = player.vehicle;
+    const f = v.forwardVec;
+    if (f && v.modelSize) {
+      const alongX = Math.abs(f.x) > Math.abs(f.z);
+      const half = (alongX ? v.modelSize.x : v.modelSize.z) / 2;
+      const width = alongX ? v.modelSize.z : v.modelSize.x;
+      const lat = new THREE.Vector3(-f.z, 0, f.x);
+      worldForward(player, _rf);
+      rocket.acc += dt * 150;
+      const n = Math.floor(rocket.acc);
+      rocket.acc -= n;
+      const speed = 160 + Math.abs(d.speed) * 0.25;
+      [-1, 1].forEach((side) => {
+        _rp.copy(v.modelCentre).addScaledVector(f, -half * 1.02).addScaledVector(lat, side * width * 0.28);
+        _rp.y = v.modelSize.y * 0.22;
+        _rp.add(player.model.position);
+        player.root.localToWorld(_rp);
+        rainbow.emit(_rp, _rf.clone().multiplyScalar(-1), Math.ceil(n / 2), speed, Math.max(10, width * 0.05 * player.root.scale.x));
+      });
+    }
+  }
+  rainbow.update(dt, camera, renderer);
 }
 
 // ---------------------------------------------------------------- rekam jalur dengan menyetir (R6)
@@ -1685,16 +2023,19 @@ function playKey(e, down) {
     if (k === 'enter') { exitPlay(true); e.preventDefault(); return; }
     if (k === 'tab') {
       e.preventDefault();
-      const list = vehicles();
+      const list = drivable();
       switchPlayer(list[(list.indexOf(player) + (e.shiftKey ? -1 : 1) + list.length) % list.length]);
       return;
     }
-    if (/^[1-9]$/.test(k)) { switchPlayer(vehicles()[Number(k) - 1]); return; }
+    if (/^[1-9]$/.test(k)) { switchPlayer(drivable()[Number(k) - 1]); return; }
     if (k === 'b') { showColliders = !showColliders; return; }
     if (k === 'p') { manual.delete(player.id); return; }
     if (k === 'j') { togglePathRec(); return; }
     if (k === 'f') { toggleSeat(); return; }
     if (k === 'r') { toggleRecording(); return; }
+    if (k === 'g') { fireRocket(); return; }
+    if (k === 'backspace') { e.preventDefault(); respawnAll(); return; }
+    if (k === 'l') { if (player && player.kind === 'vehicle' && !player.motion) { const dark = look.light !== undefined && look.light <= 0.5; const on = player.lights === 'on' || (player.lights !== 'off' && dark); player.lights = on ? 'off' : 'on'; setInfo(`Lampu ${player.name} ${on ? 'dimatikan' : 'dinyalakan'}.`); } return; }
     if (k === 'h') { audio.oneShot(player.id, 'horn'); return; }
     if (k === 'm') { audio.muted = !audio.muted; return; }
     if (k === 'v') { showPathsPlay = !showPathsPlay; return; }
@@ -2219,7 +2560,7 @@ function renderHud(view, input, auto, driving, modeText) {
   }
 
   // kartu kendaraan bawah-kiri (dibangun ulang hanya bila berubah)
-  const list = vehicles();
+  const list = drivable();
   const sig = list.map((v) => `${v.id}:${v === player ? 1 : 0}:${vehicleState(v)}`).join('|');
   if (sig !== lastVehSig) {
     lastVehSig = sig;
@@ -2263,9 +2604,11 @@ function restartPlay() {
   actors.forEach((a) => { a.seat = null; a.rider = null; });
   actors.forEach((a) => { if (a.rig) resetRig(a.rig); if (a.spinRig) resetSpin(a.spinRig); });
   pathRec = null; pendingPath.clear(); syncPathRecBtn();
+  unshatterAll();
+  resetRocket();
   restore(playSnap);
   select(null);                       // restore memilih ulang actor; di Main tidak boleh ada gizmo
-  drivers.clear(); runners.clear(); manual.clear(); everRan.clear(); passState.clear(); playStarts.clear();
+  drivers.clear(); npcStates.clear(); runners.clear(); manual.clear(); everRan.clear(); passState.clear(); playStarts.clear();
   vehicles().forEach((v) => { if (hasPath(v)) playStarts.set(v.id, { x: v.root.position.x, z: v.root.position.z }); });
   playT0 = performance.now();
   rig.reset();
@@ -2288,7 +2631,7 @@ $('pAO').addEventListener('click', () => { setLook({ ao: !look.ao }); $('pAO').c
 // ---------------------------------------------------------------- mode (tab) dan petunjuk tombol
 const HINTS = {
   bangun: [['WASD', 'geser kamera'], ['Q E', 'putar kamera'], ['Roda', 'zoom'], ['Klik', 'pilih'], ['1 2 3', 'alat'], ['Ctrl D', 'duplikat'], ['Home', 'lihat semua']],
-  main: [['WASD', 'jalan'], ['Spasi', 'rem / lompat / naik'], ['Shift', 'ngebut'], ['H', 'klakson'], ['F', 'naik/turun'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
+  main: [['WASD', 'jalan'], ['G', 'roket pelangi'], ['Spasi', 'rem / lompat / naik'], ['Shift', 'ngebut'], ['H', 'klakson'], ['F', 'naik/turun'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
 };
 function setModeTabs() {
   $('tabBangun').classList.toggle('on', !playing);
@@ -3260,8 +3603,8 @@ function isBraking(a) {
 const _hp = new THREE.Vector3();
 function updateVehicleLights() {
   const dark = look.light !== undefined && look.light <= 0.5;
-  if (!dark) { headPool.forEach((e) => { if (e.actor) releaseHeadlights(e); }); return; }
-  const list = [...actors.values()].filter((a) => a.kind === 'vehicle' && a.motion !== 'person' && a.vehicle.forwardVec && a.vehicle.modelSize)
+  const lit = (a) => a.lights === 'on' || (a.lights !== 'off' && dark);
+  const list = [...actors.values()].filter((a) => a.kind === 'vehicle' && a.motion !== 'person' && !wrecked.has(a.id) && lit(a) && a.vehicle.forwardVec && a.vehicle.modelSize)
     .map((a) => ({ a, d: camera.position.distanceToSquared(a.root.getWorldPosition(_hp)) }))
     .sort((x, y) => x.d - y.d).slice(0, HEAD_MAX).map((x) => x.a);
   for (let i = 0; i < HEAD_MAX; i += 1) {
@@ -3543,6 +3886,33 @@ $('builtin').addEventListener('change', async (e) => {
       const a = [...actors.values()].pop();
       if (a) setActorKind(a, 'water');
     } catch (err) { console.error(err); setInfo(`Gagal menambah perairan: ${err.message || err}`); } finally { setBusy(''); }
+    return;
+  }
+  if (name.startsWith('__ob_')) {
+    const ob = OBSTACLES[name.slice(5)];
+    if (!ob) return;
+    await addModelFromText(ob.ldr, ob.label);
+    const a = [...actors.values()].pop();
+    if (a) { a.collide = ob.ramp ? 'ghost' : 'solid'; a.ramp = !!ob.ramp; a.noAuto = true; if (ob.ramp) a.root.scale.setScalar(1.5);
+      if (ob.hazard) { a.hazard = { ...ob.hazard }; a.spin = { ...SPIN_DEFAULT(), ...ob.spin, parts: [...ob.spin.parts] }; a.collide = 'solid'; a.root.scale.setScalar(ob.scale || 1); } renderProps(); setInfo(`${a.name} ditambahkan sebagai rintangan${ob.hazard ? ' (bahaya bergerak: menghancurkan kendaraan saat Main)' : ob.ramp ? ' (ramp: kendaraan naik dan melompat saat Main)' : ' (Tabrakan: Padat)'}. Geser dan putar di tengah jalan.`); }
+    return;
+  }
+  if (name.startsWith('__npc_')) {
+    const key = name.slice(6);
+    const role = NPC_ROLES[key];
+    if (!role) return;
+    setBusy('Menyiapkan NPC...');
+    try {
+      await addModelFromText(role.ldr, role.label);
+      const a = [...actors.values()].pop();
+      if (a) {
+        setActorKind(a, 'person');
+        a.npc = { ...NPC_DEFAULT(), role: key };
+        a.root.scale.setScalar(role.scale);
+        renderProps();
+        setInfo(`${a.name} ditambahkan sebagai NPC: berjalan, melambai, dan bekerja sendiri saat Main (atur kegiatan di panel NPC).`);
+      }
+    } catch (err) { console.error(err); setInfo(`Gagal menambah NPC: ${err.message || err}`); } finally { setBusy(''); }
     return;
   }
   if (name === '__minifig' || name === '__minifig_cape') {

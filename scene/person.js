@@ -5,7 +5,7 @@
 // putaran dihitung langsung pada node part (posisi dan kuarternion dasar disimpan supaya bisa dikembalikan).
 import * as THREE from 'three';
 import { resolve, obbOf, obbsOf, overlap, isSolid } from './collision.js';
-import { worldForward } from './drive.js';
+import { worldForward, groundHeight } from './drive.js';
 import { isCapePartNode, partDescOf } from './vehicle.js';
 
 const WORLD_LIMIT = 1950;
@@ -45,6 +45,14 @@ export function summarizeRig(rig) {
  * Mengenali anggota badan dan menyiapkan sendinya. Dipanggil dengan keping dalam posisi dasar (sebelum animasi).
  * @returns {{limbs:object[], phase:number, bob:number}}
  */
+// Sendi bahu lengan minifig LDraw ada di titik asal part (3818/3819); dipakai bila dekat ujung atas lengan, supaya lengan
+// berputar tepat di soket badan dan bahunya tidak terlepas. Selain itu (part bukan LDraw) kembali ke ujung atas kotaknya.
+function shoulderOf(arm) {
+  const top = new THREE.Vector3(arm.centre.x, arm.box.max.y - 3, arm.centre.z);
+  const origin = arm.part.getWorldPosition(new THREE.Vector3());
+  return origin.distanceTo(top) < 12 ? origin : top;
+}
+
 export function prepareRig(actor) {
   const { root, model } = actor;
   const saved = { p: root.position.clone(), q: root.quaternion.clone(), s: root.scale.clone() };
@@ -78,9 +86,11 @@ export function prepareRig(actor) {
         top = new THREE.Vector3(l.centre.x, l.box.max.y, l.centre.z);
       } else if (l.kind === 'hand') {
         const arm = limbs.find((o) => o.kind === 'arm' && o.side === l.side);
-        top = arm ? new THREE.Vector3(arm.centre.x, arm.box.max.y - 3, arm.centre.z) : null;
+        top = arm ? shoulderOf(arm) : null;
+      } else if (l.kind === 'arm') {
+        top = shoulderOf(l);
       } else {
-        top = new THREE.Vector3(l.centre.x, l.box.max.y - (l.kind === 'leg' ? 2 : 3), l.centre.z);
+        top = new THREE.Vector3(l.centre.x, l.box.max.y - 2, l.centre.z);
       }
       l.hinge = top;
     });
@@ -424,6 +434,17 @@ export function poseRig(rig, phase, amp, air = 0, speedFrac = 0) {
   rig.model.position.y = rig.baseModelY + Math.abs(Math.cos(phase)) * amp * 3;
 }
 
+/** Gerakan di tempat untuk NPC: 'wave' = satu lengan melambai di atas kepala, 'work' = kedua lengan memalu bergantian. */
+export function poseGesture(rig, kind, t) {
+  if (!rig) return;
+  poseRig(rig, 0, 0.0001);
+  rig.limbs.forEach((l) => {
+    if (l.kind !== 'arm' && l.kind !== 'hand') return;     // tangan ikut lengan di sisi yang sama (sendi yang sama)
+    if (kind === 'wave' && l.side === 1) setAngle(l, 2.5 + Math.sin(t * 10) * 0.3);
+    else if (kind === 'work') setAngle(l, 0.8 + Math.sin(t * 8 + (l.side > 0 ? 0 : Math.PI)) * 0.45);
+  });
+}
+
 export function resetRig(rig) {
   if (!rig) return;
   rig.limbs.forEach((l) => {
@@ -500,11 +521,17 @@ export function stepWalker(actor, d, input, dt, solids, speedMul = 1) {
   actor.root.rotation.y += input.turn * TURN_RATE * dt;
   worldForward(actor, _f);
   const travel = d.speed * dt;
+  const ramps = solids.filter((o) => o.ramp);
+  const before = { x: actor.root.position.x, z: actor.root.position.z };
   actor.root.position.x = THREE.MathUtils.clamp(actor.root.position.x + _f.x * travel, -WORLD_LIMIT, WORLD_LIMIT);
   actor.root.position.z = THREE.MathUtils.clamp(actor.root.position.z + _f.z * travel, -WORLD_LIMIT, WORLD_LIMIT);
 
   // Benda yang puncaknya masih terjangkau kaki (dilangkahi atau dilompati) tidak menghalangi.
   const y = actor.root.position.y;
+  // Ramp: bisa dinaiki dari sisi rendah; sisi tinggi dan samping menghalangi seperti dinding.
+  if (ramps.length && groundHeight(ramps, actor.root.position.x, actor.root.position.z) > Math.max(groundHeight(ramps, before.x, before.z), y) + step) {
+    actor.root.position.x = before.x; actor.root.position.z = before.z; d.speed *= 0.2;
+  }
   const blockers = solids.filter((o) => o !== actor && isSolid(o) && o.size.y * o.root.scale.x > y + step);
   const hit = resolve(actor, blockers, 6 + Math.abs(travel) * 2);
   if (hit && d.speed !== 0) {
@@ -515,7 +542,7 @@ export function stepWalker(actor, d, input, dt, solids, speedMul = 1) {
 
   // Vertikal: lompat, gravitasi, mendarat di tanah atau di atas benda rendah.
   const g = h * GRAVITY_H;
-  const ground = groundAt(actor, solids, step);
+  const ground = Math.max(groundAt(actor, solids, step), ramps.length ? groundHeight(ramps, actor.root.position.x, actor.root.position.z) : 0);
   if (d.grounded && input.jump && !d.jumpHeld) { d.vy = Math.sqrt(2 * g * h * JUMP_H); d.grounded = false; }
   d.jumpHeld = !!input.jump;
   if (!d.grounded || actor.root.position.y > ground + 0.5) {

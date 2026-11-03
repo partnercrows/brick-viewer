@@ -2,7 +2,8 @@
 // mengelilingi pusatnya pada sumbu X, Y, atau Z. Hanya jalan saat Main; posisi dasar disimpan dan dikembalikan.
 import * as THREE from 'three';
 
-export const SPIN_DEFAULT = () => ({ mode: 'off', axis: 'y', speed: 45, parts: [] });
+// swing > 0: mengayun bolak-balik seperti bandul (amplitudo derajat; speed = frekuensi sudut); hinge 'top' = engsel di tepi atas.
+export const SPIN_DEFAULT = () => ({ mode: 'off', axis: 'y', speed: 45, parts: [], swing: 0, hinge: 'center' });
 
 const AXES = { x: [1, 0, 0], y: [0, 1, 0], z: [0, 0, 1] };
 const _r = new THREE.Quaternion();
@@ -29,6 +30,7 @@ export function prepareSpin(actor) {
     nodes.forEach((n) => union.union(new THREE.Box3().setFromObject(n)));
     if (union.isEmpty()) return null;
     const hub = union.getCenter(new THREE.Vector3());
+    if (actor.spin.hinge === 'top') hub.y = union.max.y;
     const axis = new THREE.Vector3(...(AXES[actor.spin.axis] || AXES.y));
     const items = nodes.map((node) => {
       node.parent.updateWorldMatrix(true, false);
@@ -41,7 +43,7 @@ export function prepareSpin(actor) {
         baseQuat: node.quaternion.clone(),
       };
     });
-    return { items, angle: 0, speed: THREE.MathUtils.degToRad(actor.spin.speed || 0) };
+    return { items, angle: 0, theta: 0, swing: THREE.MathUtils.degToRad(Math.abs(actor.spin.swing) || 0), speed: THREE.MathUtils.degToRad(actor.spin.speed || 0) };
   } finally {
     root.position.copy(saved.p); root.quaternion.copy(saved.q); root.scale.copy(saved.s);
     root.updateMatrixWorld(true);
@@ -51,8 +53,9 @@ export function prepareSpin(actor) {
 export function stepSpin(rig, dt) {
   if (!rig) return;
   rig.angle += rig.speed * dt;
+  rig.theta = rig.swing ? rig.swing * Math.sin(rig.angle) : rig.angle;
   rig.items.forEach((it) => {
-    _r.setFromAxisAngle(it.axis, rig.angle);
+    _r.setFromAxisAngle(it.axis, rig.theta);
     _v.copy(it.basePos).sub(it.hingeLocal).applyQuaternion(_r).add(it.hingeLocal);
     it.node.position.copy(_v);
     it.node.quaternion.copy(_r).multiply(it.baseQuat);
@@ -62,7 +65,7 @@ export function stepSpin(rig, dt) {
 export function resetSpin(rig) {
   if (!rig) return;
   rig.items.forEach((it) => { it.node.position.copy(it.basePos); it.node.quaternion.copy(it.baseQuat); });
-  rig.angle = 0;
+  rig.angle = 0; rig.theta = 0;
 }
 
 export const spinNodesOf = (rig) => (rig ? rig.items.map((i) => i.node) : []);

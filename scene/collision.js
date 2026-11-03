@@ -60,10 +60,12 @@ export function ensureHull(actor) {
   const rects = [];
   const box = new THREE.Box3();
   try {
-    actor.parts.forEach((part) => {
+    actor.parts.forEach((part, idx) => {
+      // Bahaya bergerak: hanya keping `hazard.solid` (tiang/dinding) yang menahan; bagian bergerak dan palang atas tidak.
+      if (actor.hazard && actor.hazard.solid && !actor.hazard.solid.includes(idx)) return;
       for (let n = part; n && n !== root; n = n.parent) if (!n.visible) return;
       box.setFromObject(part);
-      if (box.isEmpty() || box.max.y < MIN_PART_TOP) return;
+      if (box.isEmpty() || box.max.y < (actor.hazard && actor.hazard.solid ? 0 : MIN_PART_TOP)) return;
       rects.push([box.min.x - mx, box.min.z - mz, box.max.x - mx, box.max.z - mz]);
     });
   } finally {
