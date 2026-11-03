@@ -6,14 +6,19 @@
 import * as THREE from 'three';
 import { resolve, obbOf, obbsOf, overlap, isSolid } from './collision.js';
 import { worldForward, groundHeight } from './drive.js';
+import { WORLD_HALF } from './world.js';
 import { isCapePartNode, partDescOf } from './vehicle.js';
 
-const WORLD_LIMIT = 1950;
+const WORLD_LIMIT = WORLD_HALF;
 const WALK_H = 1.9;          // kecepatan jalan = tinggi badan x ini per detik
 const RUN_H = 3.6;           // lari (Shift)
 const TURN_RATE = 3.2;       // rad/detik
 const JUMP_H = 1.1;          // tinggi lompatan = tinggi badan x ini
 const GRAVITY_H = 14;        // gravitasi = tinggi badan x ini per detik kuadrat
+const FLY_SPEED_H = 3.4;     // kecepatan terbang = tinggi badan x ini per detik
+const FLY_BOOST = 2;
+const FLY_RISE_H = 3;        // kecepatan naik/turun
+const FLY_CEILING = 5000;
 const STEP_FRACTION = 0.3;   // benda setinggi ini atau lebih rendah dilangkahi/diinjak
 
 const LIMB = [
@@ -514,7 +519,9 @@ export function stepWalker(actor, d, input, dt, solids, speedMul = 1) {
   const walk = h * WALK_H * speedMul;
   const run = h * RUN_H * speedMul;
   const step = Math.max(14, h * STEP_FRACTION);
-  const target = input.fwd > 0 ? (input.boost ? run : walk) : (input.fwd < 0 ? -walk * 0.5 : 0);
+  const fly = !!d.flying;
+  const fwdSpeed = fly ? h * FLY_SPEED_H * speedMul * (input.boost ? FLY_BOOST : 1) : (input.boost ? run : walk);
+  const target = input.fwd > 0 ? fwdSpeed : (input.fwd < 0 ? -fwdSpeed * 0.5 : 0);
   d.speed += (target - d.speed) * (1 - Math.exp(-(target ? 9 : 12) * dt));
   if (!input.fwd && Math.abs(d.speed) < 3) d.speed = 0;
 
@@ -543,6 +550,22 @@ export function stepWalker(actor, d, input, dt, solids, speedMul = 1) {
   // Vertikal: lompat, gravitasi, mendarat di tanah atau di atas benda rendah.
   const g = h * GRAVITY_H;
   const ground = Math.max(groundAt(actor, solids, step), ramps.length ? groundHeight(ramps, actor.root.position.x, actor.root.position.z) : 0);
+  // Terbang (jetpack tak terlihat): tanpa gravitasi; Spasi/E naik, Q turun, W/S maju-mundur, A/D belok. Tetap tidak menembus:
+  // yang lebih tinggi dari ketinggian sekarang menghalangi samping (blockers di atas), dan atap/tanah menjadi lantai.
+  actor.root.rotation.order = 'YXZ';
+  if (fly) {
+    const want = ((input.climb ? 1 : 0) - (input.descend ? 1 : 0)) * h * FLY_RISE_H * (input.boost ? 1.5 : 1);
+    d.vy += (want - d.vy) * (1 - Math.exp(-6 * dt));
+    let ny = actor.root.position.y + d.vy * dt;
+    if (ny >= FLY_CEILING) { ny = FLY_CEILING; d.vy = Math.min(d.vy, 0); }
+    if (ny <= ground) { ny = ground; if (d.vy < 0) d.vy = 0; d.grounded = true; } else d.grounded = false;
+    actor.root.position.y = ny;
+    d.jumpHeld = !!input.jump;
+    const lean = Math.min(1, Math.abs(d.speed) / Math.max(h * FLY_SPEED_H, 1)) * 0.45 * Math.sign(d.speed || 1);
+    actor.root.rotation.x += (lean - actor.root.rotation.x) * (1 - Math.exp(-6 * dt));
+    return travel;
+  }
+  actor.root.rotation.x *= Math.exp(-8 * dt);
   if (d.grounded && input.jump && !d.jumpHeld) { d.vy = Math.sqrt(2 * g * h * JUMP_H); d.grounded = false; }
   d.jumpHeld = !!input.jump;
   if (!d.grounded || actor.root.position.y > ground + 0.5) {

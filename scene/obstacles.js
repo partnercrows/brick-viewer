@@ -161,9 +161,81 @@ function grinder() {
   return { ldr: b.ldr, spin: { mode: 'parts', axis: 'z', speed: -300, parts: moving, swing: 0, hinge: 'center' }, hazard: { kind: 'grinder', kill: true, sound: true, solid } };
 }
 
+// ---------------------------------------------------------------- zona (gerbang warna, lava, cuci mobil, meteor)
+// `zone` dibaca scene.js saat Main: kind 'color' | 'lava' | 'wash' | 'meteor'. `trigger` = setengah ukuran area pemicu di
+// tengah model (LDU, sebelum skala); `solid` = nomor keping yang menahan (tiang, batu); `glow` = keping yang berpendar.
+const GATE_COLORS = {
+  merah: ['Merah', 4, '#d01012'], biru: ['Biru', 1, '#0d5cc8'], hijau: ['Hijau', 2, '#12a14b'], kuning: ['Kuning', 14, '#f7d117'],
+  oranye: ['Oranye', 25, '#f08a18'], ungu: ['Ungu', 22, '#8e3fb5'], pink: ['Pink', 13, '#ff7fbf'], putih: ['Putih', 15, '#f2f3f2'],
+};
+function colorGate(label, ldrColor, hex) {
+  const b = new Build(`Gerbang ${label}`);
+  const half = 180; const H = 8;
+  const solid = [];
+  for (const z of [-half, half]) for (let k = 0; k < H; k += 1) solid.push(b.add(ldrColor, 0, (k + 1) * 24, z, '3003.dat'));
+  for (const z of [-100, 100]) b.add(ldrColor, 0, (H + 1) * 24, z, '3006.dat', ROT_Y90);
+  for (const z of [-60, 0, 60]) b.add(15, 0, (H + 2) * 24, z, '3003.dat');       // papan putih di atas palang
+  return { ldr: b.ldr, zone: { kind: 'color', color: hex, solid, trigger: { hx: 40, hz: half - 20 } } };
+}
+
+// Kolam lava: pelat jingga/merah/kuning yang berpendar, dikelilingi batu hitam simetris.
+function lava() {
+  const b = new Build('Lava gunung berapi');
+  const cols = [25, 4, 14, 25, 25, 4, 25, 14, 4, 25];
+  const glow = [];
+  let i = 0;
+  for (const x of [-100, 100]) for (let iz = -2; iz <= 2; iz += 1) glow.push(b.add(cols[i++ % cols.length], x, 8, iz * 80, '3030.dat'));
+  const solid = [];
+  // Batu hanya di empat sudut (dicerminkan) supaya setiap sisi tengah tetap terbuka untuk masuk dan pusat model di tengah.
+  const rocks = [[230, 230, 3], [230, 170, 2], [170, 230, 2]];
+  for (const [x, z, h] of rocks) {
+    for (const [sx, sz] of [[1, 1], [-1, 1], [1, -1], [-1, -1]]) {
+      for (let k = 0; k < h; k += 1) solid.push(b.add((sx * sz > 0) ? 72 : 0, sx * x, (k + 1) * 24, sz * z, '3003.dat'));
+    }
+  }
+  return { ldr: b.ldr, zone: { kind: 'lava', color: '#161616', solid, glow, trigger: { hx: 175, hz: 195 } } };
+}
+
+// Gerbang cuci mobil: gerbang biru-putih dengan sikat gulung berputar di bawah palang.
+function washGate() {
+  const b = new Build('Gerbang cuci mobil');
+  const half = 180; const H = 8;
+  const solid = [];
+  for (const z of [-half, half]) for (let k = 0; k < H; k += 1) solid.push(b.add(k % 2 ? 15 : 1, 0, (k + 1) * 24, z, '3003.dat'));
+  for (const z of [-100, 100]) b.add(1, 0, (H + 1) * 24, z, '3006.dat', ROT_Y90);
+  const k = 1.5; const pz = 24 * k; const N = 9;
+  const moving = [];
+  for (let n = 0; n < N; n += 1) moving.push(b.add(n % 2 ? 15 : 7, 0, 150, (n - (N - 1) / 2) * pz, '3941.dat', ROT_X90(k)));
+  return {
+    ldr: b.ldr,
+    spin: { mode: 'parts', axis: 'z', speed: 420, parts: moving, swing: 0, hinge: 'center' },
+    zone: { kind: 'wash', solid, trigger: { hx: 40, hz: half - 20 } },
+  };
+}
+
+// Target meteor: cincin ubin bulat gosong; meteor jatuh tepat di tengahnya, berulang, saat Main.
+function craterMark() {
+  const b = new Build('Target meteor');
+  const glow = [];
+  glow.push(b.add(4, 0, 8, 0, '4150.dat'));
+  for (let n = 0; n < 6; n += 1) { const a = (n / 6) * Math.PI * 2; glow.push(b.add(25, Math.round(Math.cos(a) * 46), 8, Math.round(Math.sin(a) * 46), '4150.dat')); }
+  for (let n = 0; n < 12; n += 1) { const a = (n / 12) * Math.PI * 2 + 0.2; b.add(n % 2 ? 72 : 0, Math.round(Math.cos(a) * 92), 8, Math.round(Math.sin(a) * 92), '4150.dat'); }
+  return { ldr: b.ldr, zone: { kind: 'meteor', interval: 6, radius: 320, size: 60, glow, trigger: { hx: 100, hz: 100 } } };
+}
+
 const SAW = sawGear(); const AXE = axeSwing(); const AXE_SPIN = axeSpin(); const GRIND = grinder();
 
+const GATES = Object.fromEntries(Object.entries(GATE_COLORS).map(([k, [label, code, hex]]) => {
+  const g = colorGate(label, code, hex);
+  return [`gate_${k}`, { label: `Gerbang ${label}`, ldr: g.ldr, zone: g.zone, scale: 2 }];
+}));
+const LAVA = lava(); const WASH = washGate(); const CRATER = craterMark();
+
 export const OBSTACLES = {
+  ...GATES,
+  lava: { label: 'Lava gunung berapi', ldr: LAVA.ldr, zone: LAVA.zone, scale: 1.5 },
+  wash: { label: 'Gerbang cuci mobil', ldr: WASH.ldr, zone: WASH.zone, spin: WASH.spin, scale: 2 },
+  meteor: { label: 'Meteor jatuh', ldr: CRATER.ldr, zone: CRATER.zone, scale: 1.5 },
   saw: { label: 'Gerigi raksasa', ldr: SAW.ldr, spin: SAW.spin, hazard: SAW.hazard, scale: 2 },
   axe: { label: 'Kapak ayun', ldr: AXE.ldr, spin: AXE.spin, hazard: AXE.hazard, scale: 2 },
   axespin: { label: 'Kapak berputar', ldr: AXE_SPIN.ldr, spin: AXE_SPIN.spin, hazard: AXE_SPIN.hazard, scale: 2 },

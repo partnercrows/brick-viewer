@@ -61,13 +61,18 @@ export class RainbowSmoke {
   }
 
   /** Memancarkan n partikel dari titik `at` ke arah `back` (satuan, menjauhi kendaraan) dengan kecepatan dasar `speed`. */
-  emit(at, back, n, speed, spread) {
+  emit(at, back, n, speed, spread, mode = 'rainbow', color = null, lift = 60) {
     const c = new THREE.Color();
     for (let k = 0; k < n; k += 1) {
       const i = this.next;
       this.next = (this.next + 1) % MAX;
-      // Warna berputar di sekeliling roda warna; sedikit selisih antar partikel di frame yang sama.
-      c.setHSL((this.time * 1.3 + k * 0.11) % 1, 1, 0.55);
+      if (mode === 'fire') {
+        const r = Math.random();
+        if (r < 0.3) c.setRGB(1, 0.85, 0.25); else if (r < 0.7) c.setRGB(1, 0.45, 0.08); else if (r < 0.85) c.setRGB(0.9, 0.15, 0.05); else c.setRGB(0.2, 0.18, 0.17);
+      } else if (mode === 'smoke') c.setRGB(0.2 + Math.random() * 0.1, 0.19, 0.18);
+      else if (mode === 'foam') c.setRGB(0.8 + Math.random() * 0.2, 0.93, 1);
+      else if (mode === 'color' && color) c.copy(color).offsetHSL(0, 0, (Math.random() - 0.5) * 0.18);
+      else c.setHSL((this.time * 1.3 + k * 0.11) % 1, 1, 0.55);   // pelangi: berputar mengikuti waktu
       const j = i * 3;
       this.pos[j] = at.x + (Math.random() - 0.5) * spread;
       this.pos[j + 1] = at.y + (Math.random() - 0.5) * spread * 0.6;
@@ -75,7 +80,7 @@ export class RainbowSmoke {
       this.tint[j] = c.r; this.tint[j + 1] = c.g; this.tint[j + 2] = c.b;
       const v = speed * (0.5 + Math.random() * 0.6);
       this.vel[j] = back.x * v + (Math.random() - 0.5) * spread * 1.5;
-      this.vel[j + 1] = 20 + Math.random() * 60;
+      this.vel[j + 1] = 20 + Math.random() * lift;
       this.vel[j + 2] = back.z * v + (Math.random() - 0.5) * spread * 1.5;
       this.base[i] = spread * (1.1 + Math.random() * 0.8);
       this.age[i] = 0;

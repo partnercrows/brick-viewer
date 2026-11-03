@@ -64,6 +64,23 @@ export class HazardSound {
     this.burst({ dur: 2.6, f0: 200, f1: 1600, q: 0.6, type: 'lowpass', gain: 0.8 * g, attack: 0.25 });
     this.burst({ dur: 2.6, f0: 900, f1: 3000, q: 0.9, gain: 0.35 * g, attack: 0.4 });
   }
+  splash(g = 1) {
+    this.burst({ dur: 0.7, f0: 1200, f1: 3500, q: 0.7, gain: 0.5 * g, attack: 0.05 });
+    this.burst({ dur: 0.5, f0: 600, f1: 300, q: 0.8, type: 'lowpass', gain: 0.3 * g, attack: 0.02 });
+  }
+  sizzle(g = 1) {
+    for (let i = 0; i < 6; i += 1) this.burst({ dur: 0.12, f0: 4000 + Math.random() * 2000, f1: 2500, q: 3, gain: 0.2 * g, attack: 0.004, delay: i * 0.09 });
+    this.burst({ dur: 0.9, f0: 200, f1: 80, q: 1, type: 'lowpass', gain: 0.5 * g, attack: 0.02 });
+  }
+  ding(g = 1) {
+    this.clang({ base: 880, gain: 0.25 * g, dur: 0.8 });
+    this.clang({ base: 1318, gain: 0.15 * g, dur: 0.6, delay: 0.1 });
+  }
+  whistle(g = 1) { this.burst({ dur: 1.3, f0: 3000, f1: 500, q: 6, gain: 0.35 * g, attack: 0.5 }); }
+  boom(g = 1) {
+    this.burst({ dur: 1.2, f0: 160, f1: 35, q: 0.8, type: 'lowpass', gain: 1.2 * g, attack: 0.01 });
+    this.burst({ dur: 0.8, f0: 1500, f1: 200, q: 0.7, gain: 0.7 * g, attack: 0.01 });
+  }
   crash(g = 1) {
     this.burst({ dur: 0.9, f0: 1800, f1: 200, q: 0.7, gain: 0.9 * g, attack: 0.01 });
     this.burst({ dur: 0.6, f0: 300, f1: 60, q: 0.8, type: 'lowpass', gain: 1 * g, attack: 0.01 });

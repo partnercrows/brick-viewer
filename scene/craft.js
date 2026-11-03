@@ -5,9 +5,10 @@
 import * as THREE from 'three';
 import { resolve, obbOf, isSolid } from './collision.js';
 import { worldForward } from './drive.js';
+import { WORLD_HALF } from './world.js';
 
 export const WATER_TOP = 8;          // tinggi permukaan air (pelat 3811 = 8 LDU)
-const SEA_LIMIT = 1950;
+const SEA_LIMIT = WORLD_HALF;
 const SKY_LIMIT = 9000;
 
 const _f = new THREE.Vector3();

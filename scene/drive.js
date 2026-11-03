@@ -6,6 +6,7 @@
 import * as THREE from 'three';
 import { rollWheels } from './vehicle.js';
 import { resolve, obbOf } from './collision.js';
+import { WORLD_HALF } from './world.js';
 
 const AXIS_Y = new THREE.Vector3(0, 1, 0);
 const CRUISE_FRACTION = 0.7;     // kecepatan jelajah = panjang kendaraan x ini per detik
@@ -20,7 +21,7 @@ let steerMul = 1;                // pengali kepekaan kemudi dari pengaturan
 export function setSteerSensitivity(m) { steerMul = m; }
 const BRAKE = 6;                 // per detik
 const GRAVITY = 600;             // LDU/dtk^2 saat melayang di atas ramp (sengaja ringan supaya lompatan terlihat)
-const WORLD_LIMIT = 1950;        // tepi tanah (setengah GROUND_SIZE dikurangi margin)
+const WORLD_LIMIT = WORLD_HALF;   // tepi tanah (lihat world.js)
 
 export function createDriver(actor) {
   const v = actor.vehicle;

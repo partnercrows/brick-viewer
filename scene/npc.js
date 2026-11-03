@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { stepWalker, animateRig, poseGesture } from './person.js';
 import { worldForward } from './drive.js';
+import { WORLD_HALF } from './world.js';
 
 export const NPC_ACTIVITIES = {
   auto: 'Acak',
@@ -14,7 +15,7 @@ export const NPC_ACTIVITIES = {
   look: 'Menoleh sekeliling',
 };
 
-const WORLD_LIMIT = 1900;
+const WORLD_LIMIT = WORLD_HALF - 50;
 const rnd = (a, b) => a + Math.random() * (b - a);
 
 // Susunan minifig standar LDraw dengan warna dan atribut per peran.
@@ -44,6 +45,9 @@ export const NPC_ROLES = {
   petani: { label: 'Petani', scale: 1, speed: 0.45, weights: { idle: 2, wander: 3, look: 1, wave: 1, work: 5 }, ldr: minifig({ name: 'Petani', torso: 2, legs: 1, gear: ['3629', 19] }) },
   kurir: { label: 'Kurir paket', scale: 1, speed: 0.8, weights: { idle: 1, wander: 7, look: 2, wave: 2, work: 0 }, ldr: minifig({ name: 'Kurir paket', torso: 14, legs: 0, gear: ['4485', 1] }) },
   turis: { label: 'Turis', scale: 1, speed: 0.4, weights: { idle: 2, wander: 4, look: 5, wave: 3, work: 0 }, ldr: minifig({ name: 'Turis', torso: 5, legs: 1, head: '3626bp05', gear: ['3625', 25] }) },
+  badut: { label: 'Badut', scale: 1, speed: 0.7, weights: { idle: 1, wander: 5, look: 2, wave: 5, work: 0 }, ldr: minifig({ name: 'Badut', torso: 14, legs: 4, arms: 25, head: '3626bp05', gear: ['3901', 4] }) },
+  pesulap: { label: 'Pesulap', scale: 1, speed: 0.45, weights: { idle: 3, wander: 2, look: 2, wave: 5, work: 1 }, ldr: minifig({ name: 'Pesulap', torso: 0, legs: 0, head: '3626bp03', gear: ['3878', 0] }) },
+  penjualEs: { label: 'Penjual es krim', scale: 1, speed: 0.5, weights: { idle: 3, wander: 3, look: 1, wave: 3, work: 2 }, ldr: minifig({ name: 'Penjual es krim', torso: 13, legs: 15, head: '3626bp08', gear: ['4485', 15] }) },
   penjaga: { label: 'Penjaga toko', scale: 1, speed: 0.4, weights: { idle: 5, wander: 2, look: 2, wave: 3, work: 1 }, ldr: minifig({ name: 'Penjaga toko', torso: 1, legs: 0, head: '3626bp08', gear: ['3625', 0] }) },
 };
 

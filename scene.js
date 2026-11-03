@@ -9,7 +9,7 @@ import { readModelText } from './io.js';
 import { parseLDraw } from './scene/ldraw.js';
 import { listParts, loadWheelIds, prepareVehicle, setForward, resetPose, rollWheels, isWheelPartNode, looksLikeVehicle, partDescOf } from './scene/vehicle.js';
 import { createDriver, stepDriver, worldForward, setSteerSensitivity } from './scene/drive.js';
-import { isSolid, obbOf, obbsOf, ensureHull, clipSegment } from './scene/collision.js';
+import { isSolid, obbOf, obbsOf, ensureHull, clipSegment, overlap } from './scene/collision.js';
 import { CameraRig } from './scene/cameraRig.js';
 import { Look, THEMES, defaultLook } from './scene/look.js';
 import { mergeActor } from './scene/merge.js';
@@ -22,6 +22,8 @@ import { prepareRig, resetRig, rigParts, animateRig, poseSeated, createWalker, s
 import { OBSTACLES } from './scene/obstacles.js';
 import { HazardSound } from './scene/hazardSound.js';
 import { RainbowSmoke } from './scene/rainbow.js';
+import { GROUND_SIZE } from './scene/world.js';
+import { buildCarnival } from './scene/carnival.js';
 import { NPC_ROLES, NPC_ACTIVITIES, NPC_DEFAULT, createNpcState, stepNpc } from './scene/npc.js';
 import { Recorder, outputSize } from './scene/recorder.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
@@ -32,7 +34,7 @@ const viewportEl = $('viewport');
 const infoEl = $('info');
 
 // ---------------------------------------------------------------- renderer & dunia
-const GROUND_SIZE = 4000;           // LDU; 1 stud = 20 LDU
+// GROUND_SIZE diimpor dari scene/world.js (satu angka untuk tanah dan batas gerak).
 const GRID_STEP = 20;
 const scene = new THREE.Scene();
 
@@ -136,7 +138,7 @@ const FORWARD_CHOICES = ['auto', '+x', '-x', '+z', '-z'];
 
 // Titik mata kamera kokpit: f = maju dari tengah (x setengah panjang), h = tinggi (x tinggi kendaraan).
 const DEFAULT_EYE = { f: 0.25, h: 0.68 };
-function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, spin, trailers, noAuto, audio: audioCfg, lights, ramp, hazard, npc }) {
+function makeActor({ id, name, kind, motion, sourceKey, model, transform, color, vehicle, pivot, edits, partBase, collide, path, spin, trailers, noAuto, audio: audioCfg, lights, ramp, hazard, npc, zone }) {
   const root = new THREE.Group();
   root.add(model);
   const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
@@ -150,6 +152,7 @@ function makeActor({ id, name, kind, motion, sourceKey, model, transform, color,
     ramp: !!ramp,
     hazard: hazard ? { ...hazard } : null,
     npc: npc ? { ...NPC_DEFAULT(), ...npc } : null,
+    zone: zone ? JSON.parse(JSON.stringify(zone)) : null,
     lights: ['on', 'off'].includes(lights) ? lights : 'auto',
     spin: { ...SPIN_DEFAULT(), ...(spin || {}), parts: spin && spin.parts ? [...spin.parts] : [] },
     audio: { ...DEFAULT_AUDIO(), ...(audioCfg || {}), pitch: audioCfg && audioCfg.pitch ? [...audioCfg.pitch] : null },
@@ -213,6 +216,26 @@ function repaint(actor) {
       ownMaterial.add(n);
     }
     (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => m.color && m.color.set(hex));
+  });
+  if (actor.zone && actor.zone.glow) applyGlow(actor);
+}
+// Keping berpendar (lava, target meteor): materialnya dikloning per mesh lalu diberi emissive; berdenyut di frame().
+function applyGlow(actor) {
+  actor.glowMats = [];
+  if (!actor.zone || !actor.zone.glow) return;
+  const want = new Set(actor.zone.glow);
+  actor.parts.forEach((p, i) => {
+    if (!want.has(i)) return;
+    p.traverse((n) => {
+      if (!n.isMesh) return;
+      const clone = (m) => { const c = m.clone(); c.userData = { ...m.userData }; return c; };
+      n.material = Array.isArray(n.material) ? n.material.map(clone) : clone(n.material);
+      (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => {
+        if (!m.emissive) return;
+        m.emissive.copy(m.color); m.emissiveIntensity = 0.8;
+        actor.glowMats.push(m);
+      });
+    });
   });
 }
 function applyColor(actor, hex) {
@@ -390,6 +413,7 @@ function duplicateSelected() {
     color: a.color, edits: a.edits, pivot: a.pivot, partBase: a.partBase, collide: a.collide,
     audio: a.audio,
     spin: a.spin,
+    lights: a.lights, ramp: a.ramp, hazard: a.hazard, npc: a.npc, zone: a.zone,
     trailers: [],
     path: a.path ? { ...a.path, points: a.path.points.map((p) => [p[0] + spot.x - a.root.position.x, p[1] + spot.z - a.root.position.z, ...(p[2] ? [p[2]] : [])]) } : null,
     vehicle: { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye },
@@ -465,6 +489,7 @@ function snapshot() {
       ramp: a.ramp,
       hazard: a.hazard ? { ...a.hazard } : null,
       npc: a.npc ? { ...a.npc } : null,
+      zone: a.zone ? JSON.parse(JSON.stringify(a.zone)) : null,
       audio: { ...a.audio, pitch: a.audio.pitch ? [...a.audio.pitch] : null },
       forward: a.vehicle.forward,
       cfg: a.vehicle.cfg ? a.vehicle.cfg.map((c) => ({ ...c })) : null,
@@ -502,6 +527,7 @@ function restore(snap) {
     a.ramp = !!s.ramp;
     a.hazard = s.hazard ? { ...s.hazard } : null;
     a.npc = s.npc ? { ...s.npc } : null;
+    a.zone = s.zone ? JSON.parse(JSON.stringify(s.zone)) : null;
     a.root.rotation.x = 0; a.root.rotation.z = 0;
     a.audio = { ...DEFAULT_AUDIO(), ...s.audio, pitch: s.audio && s.audio.pitch ? [...s.audio.pitch] : null };
     a.edits = JSON.parse(JSON.stringify(s.edits));
@@ -831,6 +857,14 @@ function renderProps() {
     <div class="row"><label>Radius (LDU)</label><input id="npcRadius" type="number" step="50" min="50" title="Seberapa jauh NPC berjalan dari tempat awalnya" /></div>
     <p class="hint">Peran menentukan kegiatan acak yang paling sering (polisi berpatroli, pekerja memalu, turis menoleh). Pilih satu kegiatan untuk mengunci. NPC tidak bisa menembus bangunan, kendaraan, dan orang lain.</p>
     </details>` : '';
+  const zonePanel = a.zone ? `
+    <details class="sec" data-sec="zone" open><summary>Zona: ${{ color: 'Gerbang warna', lava: 'Lava', wash: 'Cuci mobil', meteor: 'Meteor', deco: 'Dekorasi' }[a.zone.kind]}</summary>
+    ${a.zone.kind === 'color' ? '<div class="row"><label>Warna</label><input id="zoColor" type="color" /></div>' : ''}
+    ${a.zone.kind === 'meteor' ? `<div class="row"><label>Selang (dtk)</label><input id="zoInterval" type="number" step="1" min="1" /></div>
+      <div class="row"><label>Radius ledak</label><input id="zoRadius" type="number" step="20" min="50" title="Kendaraan dalam jarak ini dari pusat ikut rusak" /></div>
+      <div class="row"><label>Ukuran meteor</label><input id="zoSize" type="number" step="10" min="20" /></div>` : ''}
+    <p class="hint">${ZONE_HELP[a.zone.kind]}.</p>
+    </details>` : '';
   const vehiclePanel = isVehicle ? `
     <details class="sec" data-sec="vehicle" ${secOpen('vehicle')}><summary>Kendaraan</summary>
     <div class="wizCard"><div class="hint" id="vSummary"></div><button id="wizStart" class="primary" type="button">Atur kendaraan</button></div>
@@ -921,6 +955,7 @@ function renderProps() {
     <div class="btns"><button id="bToggle" class="${brickMode ? 'on' : ''}">${brickMode ? 'Selesai edit brick' : 'Edit brick'}</button>
       ${Object.keys(a.edits).length ? '<button id="bExport" title="Menulis geseran, sembunyi, dan warna per keping ke berkas MPD yang bisa dibuka di editor atau viewer">Unduh MPD hasil edit</button>' : ''}</div>
     ${hazardPanel}
+    ${zonePanel}
     ${personPanel}
     ${npcPanel}
     ${vehiclePanel}
@@ -980,6 +1015,18 @@ function renderProps() {
       a.npc = { on: $('npcOn').value === '1', role: $('npcRole').value, mode: $('npcMode').value, radius: Math.max(50, Number($('npcRadius').value) || 500) };
     };
     ['npcOn', 'npcRole', 'npcMode', 'npcRadius'].forEach((id) => $(id).addEventListener('change', upd));
+  }
+  if (a.zone) {
+    if (a.zone.kind === 'color') {
+      $('zoColor').value = a.zone.color;
+      $('zoColor').addEventListener('change', () => { pushUndo(); a.zone.color = $('zoColor').value; applyColor(a, $('zoColor').value); });
+    }
+    if (a.zone.kind === 'meteor') {
+      $('zoInterval').value = a.zone.interval; $('zoRadius').value = a.zone.radius; $('zoSize').value = a.zone.size;
+      $('zoInterval').addEventListener('change', () => { pushUndo(); a.zone.interval = Math.max(1, Number($('zoInterval').value) || 6); });
+      $('zoRadius').addEventListener('change', () => { pushUndo(); a.zone.radius = Math.max(50, Number($('zoRadius').value) || 320); });
+      $('zoSize').addEventListener('change', () => { pushUndo(); a.zone.size = Math.max(20, Number($('zoSize').value) || 60); });
+    }
   }
   bindSpinPanel(a);
   if (a.hazard) {
@@ -1219,6 +1266,7 @@ function sceneToJSON() {
       ramp: a.ramp || undefined,
       hazard: a.hazard || undefined,
       npc: a.npc || undefined,
+      zone: a.zone || undefined,
       audio: a.kind === 'vehicle' ? a.audio : undefined,
       edits: Object.keys(a.edits).length ? a.edits : undefined,
       vehicle: a.kind === 'vehicle' ? { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye } : undefined,
@@ -1282,7 +1330,7 @@ async function loadSceneJSON(data) {
       makeActor({
         id: s.id, name: s.name, kind: s.kind, motion: s.motion, sourceKey: s.source,
         model: base.clone(true), transform: s.transform, color: s.color,
-        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, noAuto: s.noAuto, audio: s.audio, lights: s.lights, ramp: s.ramp, hazard: s.hazard, npc: s.npc,
+        pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, noAuto: s.noAuto, audio: s.audio, lights: s.lights, ramp: s.ramp, hazard: s.hazard, npc: s.npc, zone: s.zone,
       });
       idCounter = Math.max(idCounter, (Number(String(s.id).replace(/\D/g, '')) || 0) + 1);
     }
@@ -1484,6 +1532,7 @@ function exitPlay(keep = false) {
   actors.forEach((a) => { if (a.spinRig) { resetSpin(a.spinRig); a.spinRig = null; } });
   unshatterAll();
   resetRocket();
+  resetZones();
   const kept = keep ? snapshot() : null;
   if (kept) { undoStack.push(playSnap); redoStack.length = 0; }
   restore(kept || playSnap);
@@ -1651,6 +1700,9 @@ function stepPlay(dt) {
   actors.forEach((a) => { if (a.spinRig) stepSpin(a.spinRig, dt); });
   updateHazards(dt);
   stepShatter(dt);
+  updateZones();
+  updateMeteors(dt);
+  fx.update(dt, camera, renderer);
   const pr = auto ? runners.get(player.id) : null;
   const view = auto ? { speed: pr ? pr.speed : 0, steer: pr ? pr.steer || 0 : 0, length: d.length } : d;
   updatePlayCamera(dt, view);
@@ -1762,6 +1814,13 @@ function updateHazards(dt) {
   });
 }
 
+const ZONE_HELP = {
+  color: 'kendaraan yang lewat di antara tiangnya berganti warna',
+  lava: 'kendaraan yang masuk ke lava jadi hitam gosong',
+  wash: 'kendaraan yang lewat dibersihkan: warna asli kembali dan kerusakan diperbaiki',
+  deco: 'dekorasi (gerbang, lampu yang berpendar)',
+  meteor: 'meteor jatuh berulang tepat di tengah cincin ini saat Main; kendaraan di dekatnya rusak',
+};
 const wrecked = new Set();         // kendaraan yang hancur total (tidak bisa jalan lagi sampai dipulihkan)
 const HIT_COOLDOWN = 0.35;         // detik antar benturan pada kendaraan yang sama
 const WRECK_FRACTION = 0.5;        // bila segini bagian keping sudah lepas, sisanya ikut runtuh
@@ -1792,7 +1851,7 @@ function breakPart(st, p, from, center) {
  * kendaraan berhenti mendadak dan jadi lebih lambat. Bila `all` (penggiling) atau kerusakan melewati WRECK_FRACTION,
  * seluruh kendaraan runtuh dan harus dipulihkan dengan Backspace.
  */
-function damageVehicle(a, from, all) {
+function damageVehicle(a, from, all, power = 1) {
   if (wrecked.has(a.id)) return;
   let st = shat.get(a.id);
   if (st && st.cd > 0) return;
@@ -1807,7 +1866,7 @@ function damageVehicle(a, from, all) {
   const d = drivers.get(a.id);
   const len = Math.max(a.size.x, a.size.z) * a.root.scale.x;
   const speedFrac = d ? Math.min(1, Math.abs(d.speed) / Math.max(d.length * a.root.scale.x * 0.7, 1)) : 0;
-  let radius = len * (0.16 + 0.3 * speedFrac);
+  let radius = len * (0.16 + 0.3 * speedFrac) * power;
   const box = new THREE.Box3();
   const cands = [];
   a.parts.forEach((p) => {
@@ -1887,6 +1946,175 @@ function respawnAll() {
   $('toast').style.display = 'none';
   renderer.shadowMap.needsUpdate = true;
   setInfo('Kendaraan dipulihkan di titik awal.');
+}
+
+// ---------------------------------------------------------------- zona: gerbang warna, lava, cuci mobil, meteor
+// Gerbang warna / lava / cuci mobil menguji kotak pemicunya terhadap tiap kendaraan; saat kendaraan baru masuk, warnanya
+// diganti (gerbang), dihitamkan (lava), atau dikembalikan dan diperbaiki (cuci). Meteor jatuh berulang di titik target.
+const fx = new RainbowSmoke(scene);
+const zoneInside = new Set();
+const meteors = new Map();         // id penanda -> { phase, wait, t, dur, from, to, mesh }
+
+function recolorVehicle(a, hex) {
+  const m = playMergeOf.get(a.id);
+  if (m) { m.restore(); playMergeOf.delete(a.id); }       // mesh yang digabung tidak bisa diwarnai ulang
+  applyColor(a, hex);
+  renderer.shadowMap.needsUpdate = true;
+}
+
+function zoneObb(z) {
+  const s = z.root.scale.x; const th = z.root.rotation.y;
+  const c = Math.cos(th); const sn = Math.sin(th);
+  return { cx: z.root.position.x, cz: z.root.position.z, ux: c, uz: -sn, vx: sn, vz: c, hx: z.zone.trigger.hx * s, hz: z.zone.trigger.hz * s };
+}
+
+const _fxAt = new THREE.Vector3();
+const _fxDir = new THREE.Vector3();
+function burst(at, n, mode, color, speed = 300, spread = 14, lift = 220) {
+  for (let i = 0; i < n; i += 1) {
+    const a = Math.random() * Math.PI * 2;
+    _fxDir.set(Math.cos(a), 0, Math.sin(a));
+    fx.emit(at, _fxDir, 1, speed * (0.3 + Math.random()), spread, mode, color, lift);
+  }
+}
+
+function zoneEnter(z, v) {
+  const o = obbOf(v);
+  _fxAt.set(o.cx, v.root.position.y + (v.size.y * v.root.scale.x) / 2, o.cz);
+  const g = Math.max(0.5, hazardGain(z));
+  const kind = z.zone.kind;
+  if (kind === 'color') {
+    if (v.color === z.zone.color) return;
+    recolorVehicle(v, z.zone.color);
+    burst(_fxAt, 70, 'color', new THREE.Color(z.zone.color), 260, 16, 260);
+    if (hazSound.ok) hazSound.ding(g);
+    setInfo(`${v.name} berganti warna.`);
+  } else if (kind === 'lava') {
+    if (v.color === z.zone.color) return;
+    recolorVehicle(v, z.zone.color);
+    burst(_fxAt, 60, 'fire', null, 260, 18, 420);
+    burst(_fxAt, 40, 'smoke', null, 140, 22, 300);
+    if (hazSound.ok) hazSound.sizzle(g);
+    setInfo(`${v.name} hangus terkena lava!`);
+  } else if (kind === 'wash') {
+    const dirty = v.color || shat.has(v.id);
+    if (shat.has(v.id) && !wrecked.has(v.id)) unshatter(v);   // kerusakan sebagian diperbaiki; yang hancur total tetap Backspace
+    if (v.color) recolorVehicle(v, null);
+    burst(_fxAt, 80, 'foam', null, 260, 16, 300);
+    if (hazSound.ok) hazSound.splash(g);
+    setInfo(dirty ? `${v.name} dicuci: bersih seperti semula.` : `${v.name} sudah bersih.`);
+  }
+}
+
+function updateZones() {
+  actors.forEach((z) => {
+    if (!z.zone || !['color', 'lava', 'wash'].includes(z.zone.kind)) return;
+    const zo = zoneObb(z);
+    vehicles().forEach((v) => {
+      if ((v.motion && v.motion !== 'person') || v.seat || wrecked.has(v.id) || v === z) return;
+      const key = `${v.id}|${z.id}`;
+      if (overlap(obbOf(v), zo)) {
+        if (!zoneInside.has(key)) { zoneInside.add(key); zoneEnter(z, v); }
+      } else zoneInside.delete(key);
+    });
+  });
+}
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+function meteorMesh(size) {
+  const g = new THREE.Group();
+  const rock = new THREE.Mesh(new THREE.IcosahedronGeometry(1, 1), new THREE.MeshStandardMaterial({ color: 0x2b1e18, emissive: 0xff5a14, emissiveIntensity: 1.3, roughness: 0.9, flatShading: true }));
+  rock.castShadow = true;
+  g.add(rock);
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTex, color: 0xff7a22, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  glow.scale.setScalar(5);
+  g.add(glow);
+  g.scale.setScalar(size);
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+
+function meteorImpact(m, at) {
+  const z = m.zone;
+  at.y = 20;
+  burst(at, 160, 'fire', null, 650, z.size * 0.5, 650);
+  burst(at, 70, 'smoke', null, 260, z.size * 0.6, 500);
+  const gain = Math.max(0.5, hazardGain(m));
+  if (hazSound.ok) { hazSound.boom(gain); hazSound.crash(gain * 0.6); }
+  // Kendaraan atau orang di dekat titik jatuh ikut rusak (jarak dari pusat kotaknya; makin dekat makin parah).
+  vehicles().forEach((v) => {
+    if ((v.motion && v.motion !== 'person') || v.seat || wrecked.has(v.id)) return;
+    const o = obbOf(v);
+    const d = Math.hypot(o.cx - at.x, o.cz - at.z);
+    if (d > z.radius + Math.min(o.hx, o.hz)) return;
+    damageVehicle(v, new THREE.Vector3(at.x, Math.min(at.y, v.size.y * v.root.scale.x), at.z), v.motion === 'person', 2.2 - Math.min(1, d / Math.max(1, z.radius)));
+  });
+  setInfo(`Meteor menghantam ${m.name}!`);
+}
+
+function updateMeteors(dt) {
+  actors.forEach((m) => {
+    if (!m.zone || m.zone.kind !== 'meteor') return;
+    let st = meteors.get(m.id);
+    if (!st) { st = { phase: 'wait', wait: rnd(1, 3), t: 0, dur: 1.4, from: new THREE.Vector3(), to: new THREE.Vector3(), mesh: null, burn: 0 }; meteors.set(m.id, st); }
+    const z = m.zone;
+    const target = new THREE.Vector3(m.root.position.x, 0, m.root.position.z);
+    if (st.burn > 0) {
+      st.burn -= dt;
+      if (Math.random() < dt * 30) {
+        _fxAt.set(target.x + rnd(-1, 1) * z.size * 1.6, 12, target.z + rnd(-1, 1) * z.size * 1.6);
+        fx.emit(_fxAt, _fxDir.set(0, 0, 0), 1, 0, z.size * 0.35, Math.random() < 0.6 ? 'fire' : 'smoke', null, 220);
+      }
+    }
+    if (st.phase === 'wait') {
+      st.wait -= dt;
+      if (st.wait > 0) return;
+      const a = Math.random() * Math.PI * 2;
+      st.from.set(target.x + Math.cos(a) * 750, 1300, target.z + Math.sin(a) * 750);
+      st.to.copy(target); st.to.y = z.size * 0.4;
+      st.t = 0; st.dur = 1.3; st.phase = 'fall';
+      if (!st.mesh) st.mesh = meteorMesh(z.size);
+      st.mesh.scale.setScalar(z.size);
+      st.mesh.visible = true;
+      if (hazSound.ok) hazSound.whistle(hazardGain(m));
+      return;
+    }
+    st.t += dt;
+    const p = Math.min(1, st.t / st.dur);
+    const e = p * p * (0.4 + 0.6 * p);
+    st.mesh.position.lerpVectors(st.from, st.to, e);
+    st.mesh.rotation.x += dt * 4; st.mesh.rotation.z += dt * 3;
+    _fxDir.copy(st.from).sub(st.to).normalize();
+    fx.emit(st.mesh.position, _fxDir, 4, 220, z.size * 0.45, 'fire', null, 80);
+    fx.emit(st.mesh.position, _fxDir, 2, 140, z.size * 0.6, 'smoke', null, 60);
+    if (p >= 1) {
+      st.mesh.visible = false;
+      st.phase = 'wait';
+      st.wait = z.interval * rnd(0.8, 1.2);
+      st.burn = 3;
+      meteorImpact(m, target.clone());
+    }
+  });
+}
+
+function resetZones() {
+  zoneInside.clear();
+  meteors.forEach((st) => { if (st.mesh) st.mesh.visible = false; });
+  meteors.clear();
+  fx.clear();
+}
+
+// ---------------------------------------------------------------- terbang (orang)
+// X menyalakan/mematikan mode terbang untuk orang yang dipegang: seperti jetpack yang tidak terlihat. Saat mati, orang jatuh
+// kembali ke tanah atau atap.
+function toggleFly() {
+  if (!playing || paused || !player || player.motion !== 'person' || wrecked.has(player.id)) return;
+  const d = drivers.get(player.id);
+  if (!d) return;
+  d.flying = !d.flying;
+  if (d.flying) { d.grounded = false; d.vy = Math.max(d.vy || 0, 160); setInfo('Terbang menyala: W/S maju-mundur, A/D belok, Spasi atau E naik, Q turun, Shift ngebut. X untuk berhenti terbang.'); }
+  else setInfo('Terbang dimatikan, orang turun.');
 }
 
 // ---------------------------------------------------------------- roket pelangi
@@ -2034,6 +2262,7 @@ function playKey(e, down) {
     if (k === 'f') { toggleSeat(); return; }
     if (k === 'r') { toggleRecording(); return; }
     if (k === 'g') { fireRocket(); return; }
+    if (k === 'x') { toggleFly(); return; }
     if (k === 'backspace') { e.preventDefault(); respawnAll(); return; }
     if (k === 'l') { if (player && player.kind === 'vehicle' && !player.motion) { const dark = look.light !== undefined && look.light <= 0.5; const on = player.lights === 'on' || (player.lights !== 'off' && dark); player.lights = on ? 'off' : 'on'; setInfo(`Lampu ${player.name} ${on ? 'dimatikan' : 'dinyalakan'}.`); } return; }
     if (k === 'h') { audio.oneShot(player.id, 'horn'); return; }
@@ -2546,6 +2775,7 @@ function renderHud(view, input, auto, driving, modeText) {
   if (showColliders) chips.push(['Kotak tabrakan', '']);
   if (player.motion === 'plane') chips.push([`Tinggi ${Math.round(player.root.position.y)}`, '']);
   if (player.motion === 'boat' && !([...actors.values()].some((x) => x.motion === 'water'))) chips.push(['Belum ada perairan', 'warn']);
+  if (player.motion === 'person' && drivers.get(player.id) && drivers.get(player.id).flying) chips.push([`Terbang · tinggi ${Math.round(player.root.position.y)} (X = turun)`, 'go']);
   if (player.motion === 'person') { const nv = nearestRideable(player); if (nv) chips.push([`F: masuk ${nv.name}`, 'go']); }
   else if (player.rider) chips.push(['F: turun', 'go']);
   $('hudChips').innerHTML = chips.map(([t, c]) => `<span class="chip ${c}">${t}</span>`).join('');
@@ -2606,6 +2836,7 @@ function restartPlay() {
   pathRec = null; pendingPath.clear(); syncPathRecBtn();
   unshatterAll();
   resetRocket();
+  resetZones();
   restore(playSnap);
   select(null);                       // restore memilih ulang actor; di Main tidak boleh ada gizmo
   drivers.clear(); npcStates.clear(); runners.clear(); manual.clear(); everRan.clear(); passState.clear(); playStarts.clear();
@@ -2631,7 +2862,7 @@ $('pAO').addEventListener('click', () => { setLook({ ao: !look.ao }); $('pAO').c
 // ---------------------------------------------------------------- mode (tab) dan petunjuk tombol
 const HINTS = {
   bangun: [['WASD', 'geser kamera'], ['Q E', 'putar kamera'], ['Roda', 'zoom'], ['Klik', 'pilih'], ['1 2 3', 'alat'], ['Ctrl D', 'duplikat'], ['Home', 'lihat semua']],
-  main: [['WASD', 'jalan'], ['G', 'roket pelangi'], ['Spasi', 'rem / lompat / naik'], ['Shift', 'ngebut'], ['H', 'klakson'], ['F', 'naik/turun'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
+  main: [['WASD', 'jalan'], ['X', 'terbang (orang)'], ['G', 'roket pelangi'], ['Spasi', 'rem / lompat / naik'], ['Shift', 'ngebut'], ['H', 'klakson'], ['F', 'naik/turun'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
 };
 function setModeTabs() {
   $('tabBangun').classList.toggle('on', !playing);
@@ -2667,6 +2898,23 @@ function closeWelcome() {
 }
 
 // Kota contoh dari model bawaan: kafe, sebuah mobil yang sudah menjadi kendaraan, dan truk.
+// Peta Karnaval: taman hiburan lengkap (wahana, kios, pohon, lampu, go-kart, keramaian NPC) dari scene/carnival.js.
+async function loadCarnival() {
+  if (actors.size && !window.confirm('Peta Karnaval akan menggantikan isi scene sekarang. Lanjutkan?')) return;
+  try {
+    await loadSceneJSON(buildCarnival());
+    const kart = [...actors.values()].find((a) => /Go-kart/.test(a.name));
+    if (kart) select(kart.id);
+    orbit.target.set(0, 150, -300);
+    camera.position.set(1900, 1500, -3500);
+    orbit.update();
+    setInfo('Peta Karnaval siap: bianglala, komidi putar, kapal ayun, cangkir putar, kios, dan keramaian NPC. Pilih go-kart lalu tekan Main untuk keliling.');
+  } catch (err) {
+    console.error(err);
+    setInfo(`Peta Karnaval gagal dimuat: ${err.message || err}`);
+  }
+}
+
 async function loadSample() {
   const items = [
     ['10182-1 - Cafe Corner.mpd', 'Cafe Corner', { x: -520, z: -60, yaw: 0 }, false],
@@ -2697,6 +2945,7 @@ async function loadSample() {
   }
 }
 $('welcomeSample').addEventListener('click', () => { closeWelcome(); loadSample(); });
+$('welcomeCarnival').addEventListener('click', () => { closeWelcome(); loadCarnival(); });
 $('welcomeEmpty').addEventListener('click', closeWelcome);
 $('welcomeOpen').addEventListener('click', () => { closeWelcome(); $('sceneInput').click(); });
 $('helpWelcome').addEventListener('click', () => { $('help').style.display = 'none'; showWelcome(); });
@@ -3894,9 +4143,19 @@ $('builtin').addEventListener('change', async (e) => {
     await addModelFromText(ob.ldr, ob.label);
     const a = [...actors.values()].pop();
     if (a) { a.collide = ob.ramp ? 'ghost' : 'solid'; a.ramp = !!ob.ramp; a.noAuto = true; if (ob.ramp) a.root.scale.setScalar(1.5);
-      if (ob.hazard) { a.hazard = { ...ob.hazard }; a.spin = { ...SPIN_DEFAULT(), ...ob.spin, parts: [...ob.spin.parts] }; a.collide = 'solid'; a.root.scale.setScalar(ob.scale || 1); } renderProps(); setInfo(`${a.name} ditambahkan sebagai rintangan${ob.hazard ? ' (bahaya bergerak: menghancurkan kendaraan saat Main)' : ob.ramp ? ' (ramp: kendaraan naik dan melompat saat Main)' : ' (Tabrakan: Padat)'}. Geser dan putar di tengah jalan.`); }
+      if (ob.zone) {
+        a.zone = JSON.parse(JSON.stringify(ob.zone));
+        a.collide = a.zone.solid && a.zone.solid.length ? 'solid' : 'ghost';
+        if (ob.spin) a.spin = { ...SPIN_DEFAULT(), ...ob.spin, parts: [...ob.spin.parts] };
+        a.root.scale.setScalar(ob.scale || 1);
+        repaint(a);
+        renderProps();
+        setInfo(`${a.name} ditambahkan (${ZONE_HELP[a.zone.kind]}).`);
+      }
+      if (ob.hazard) { a.hazard = { ...ob.hazard }; a.spin = { ...SPIN_DEFAULT(), ...ob.spin, parts: [...ob.spin.parts] }; a.collide = 'solid'; a.root.scale.setScalar(ob.scale || 1); } renderProps(); setInfo(`${a.name} ditambahkan sebagai rintangan${ob.zone ? ` (${ZONE_HELP[a.zone.kind]})` : ob.hazard ? ' (bahaya bergerak: menghancurkan kendaraan saat Main)' : ob.ramp ? ' (ramp: kendaraan naik dan melompat saat Main)' : ' (Tabrakan: Padat)'}. Geser dan putar di tengah jalan.`); }
     return;
   }
+  if (name === '__map_carnival') { await loadCarnival(); return; }
   if (name.startsWith('__npc_')) {
     const key = name.slice(6);
     const role = NPC_ROLES[key];
@@ -3995,6 +4254,8 @@ function frame() {
   if (sp) partHelper.setFromObject(sp);
   if (!playing) orbit.update();
   updateVehicleLights();
+  const pulse = 0.75 + 0.3 * Math.sin(now / 240);
+  actors.forEach((a) => { if (a.glowMats && a.glowMats.length) a.glowMats.forEach((m) => { m.emissiveIntensity = pulse; }); });
   looks.tick(dt);
   if (playing && audio.ctx) audio.setRain(look.mode !== 'cove' && look.weather === 'rain' ? 1 : 0);
   const tLogic = performance.now();
