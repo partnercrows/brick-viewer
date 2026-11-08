@@ -593,6 +593,14 @@ scene.add(skySphere);
 const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, SKY_RADIUS * 1.2);
 camera.position.set(150, 150, 250);
 
+// Prioritas GPU yang diminta ke browser (disimpan; berlaku setelah muat ulang). Halaman web tidak bisa memilih satu GPU
+// tertentu; yang ada hanya petunjuk powerPreference. 'high' = GPU terkuat (bawaan), 'low' = hemat daya, 'auto' = browser.
+const GPU_PREF_KEY = 'viewerGpuPref';
+const GPU_PREF_MAP = { high: 'high-performance', low: 'low-power', auto: 'default' };
+function readGpuPref() {
+  try { const v = localStorage.getItem(GPU_PREF_KEY); return GPU_PREF_MAP[v] ? v : 'high'; } catch { return 'high'; }
+}
+
 const renderer = new THREE.WebGLRenderer({
   antialias: true,
   // Needed only by the PNG export's transparent-background option, and free the rest of the
@@ -600,7 +608,7 @@ const renderer = new THREE.WebGLRenderer({
   // way. Hiding it is what lets alpha through.
   alpha: true,
   preserveDrawingBuffer: true, // required for smooth canvas.captureStream() recording — avoids extra internal readback copies
-  powerPreference: 'high-performance',
+  powerPreference: GPU_PREF_MAP[readGpuPref()],
   // Tried `logarithmicDepthBuffer: true` here to fix a rare hairline seam on the huge
   // ground plane (see the plane subdivision below, which handles that on its own) —
   // reverted because it introduced a WORSE regression: visible flicker at the touching
@@ -1215,6 +1223,33 @@ function hideLoading() {
   panelEl.classList.remove('is-loading-model');
   panelEl.removeAttribute('inert');
 }
+
+// Memperbarui teks dan bilah overlay pemuatan yang sedang tampil (tahap berat yang bisa melaporkan kemajuan nyata).
+function setLoadingProgress(frac, text) {
+  if (!loadingOverlayEl || loadingOverlayEl.style.display === 'none') return;
+  if (text) loadingTextEl.textContent = text;
+  clearInterval(loadingTicker);
+  loadingTicker = null;
+  loadingBarEl.style.width = `${Math.max(2, Math.min(99, frac * 100)).toFixed(1)}%`;
+}
+
+// Menyerahkan kendali ke browser SAMPAI layar sempat digambar ulang (bilah kemajuan bergerak, kursor tidak membeku).
+// Lamanya satu giliran kerja sebelum layar diberi kesempatan menggambar (lebih kecil = lebih halus tetapi lebih lambat total).
+const SLICE_MS = 80;
+// Tab tersembunyi: rAF berhenti dan timer dibatasi ~1 dtk oleh browser, jadi pekerjaan berat jangan menunggunya;
+// MessageChannel tidak ikut dibatasi. Tab terlihat: tunggu satu frame, tetapi tidak lebih dari 60 ms.
+const yieldChannel = typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+const yieldForPaint = () => new Promise((resolve) => {
+  if (document.hidden && yieldChannel) {
+    yieldChannel.port1.onmessage = () => resolve();
+    yieldChannel.port2.postMessage(0);
+    return;
+  }
+  let done = false;
+  const finish = () => { if (!done) { done = true; resolve(); } };
+  requestAnimationFrame(() => setTimeout(finish, 0));
+  setTimeout(finish, 60);
+});
 
 function frameCameraToBox(box) {
   const size = box.getSize(new THREE.Vector3());
@@ -2771,7 +2806,7 @@ function surfacesTouch(partA, partB, boxA, boxB, tol) {
       || y < contactRegion.min.y || y > contactRegion.max.y
       || z < contactRegion.min.z || z > contactRegion.max.z) continue;
     countB++;
-    const key = `${Math.floor(x / cell)},${Math.floor(y / cell)},${Math.floor(z / cell)}`;
+    const key = ((Math.floor(x / cell) + 32768) * 65536 + (Math.floor(y / cell) + 32768)) * 65536 + (Math.floor(z / cell) + 32768);
     let list = buckets.get(key);
     if (!list) { list = []; buckets.set(key, list); }
     list.push(i);
@@ -2788,7 +2823,7 @@ function surfacesTouch(partA, partB, boxA, boxB, tol) {
     for (let dx = -1; dx <= 1; dx++) {
       for (let dy = -1; dy <= 1; dy++) {
         for (let dz = -1; dz <= 1; dz++) {
-          const list = buckets.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          const list = buckets.get(((cx + dx + 32768) * 65536 + (cy + dy + 32768)) * 65536 + (cz + dz + 32768));
           if (!list) continue;
           for (let k = 0; k < list.length; k++) {
             const j = list[k];
@@ -2804,21 +2839,28 @@ function surfacesTouch(partA, partB, boxA, boxB, tol) {
 
 // Drop the contact edges that no real surface supports. Reports what it removed, so a model
 // whose graph falls apart under verification is visible rather than silently fragmented.
-function verifyContactGraph(parts, contacts, supports) {
+async function verifyContactGraph(parts, contacts, supports, { dropLog = null, onProgress = null } = {}) {
   const t0 = performance.now();
   const boxes = new Map(parts.map((part) => [part, getRestWorldAABB(part)]));
   let checked = 0;
   let dropped = 0;
+  let sliceStart = performance.now();
 
-  parts.forEach((partA) => {
+  for (let pi = 0; pi < parts.length; pi++) {
+    // Dipotong per ~14 ms supaya halaman tidak membeku (pemeriksaan ini bisa memakan beberapa detik di model besar).
+    if (performance.now() - sliceStart > SLICE_MS) {
+      if (onProgress) onProgress(pi / parts.length);
+      await yieldForPaint();
+      sliceStart = performance.now();
+    }
+    const partA = parts[pi];
     const boxA = boxes.get(partA);
-    if (boxA.isEmpty()) return;
+    if (boxA.isEmpty()) continue;
     const neighbours = contacts.get(partA);
-    if (!neighbours || !neighbours.size) return;
+    if (!neighbours || !neighbours.size) continue;
     [...neighbours].forEach((partB) => {
       // Each unordered pair once; the removal below takes care of both directions.
       if (!contacts.get(partB) || !contacts.get(partB).has(partA)) return;
-      if (parts.indexOf === undefined) return;
       const boxB = boxes.get(partB);
       if (!boxB || boxB.isEmpty()) return;
       checked++;
@@ -2829,12 +2871,19 @@ function verifyContactGraph(parts, contacts, supports) {
       // contact cannot be a real support either.
       if (supports.get(partA)) supports.get(partA).delete(partB);
       if (supports.get(partB)) supports.get(partB).delete(partA);
+      if (dropLog) dropLog.push([partA, partB]);
       dropped++;
     });
-  });
+  }
 
   return { checked, dropped, ms: Math.round(performance.now() - t0) };
 }
+
+// Hasil verifyContactGraph tidak berubah selama bagian-bagiannya sama (hanya bergantung pada geometri pose
+// rakitan), sedangkan "Ulangi" memanggil prepareAssembly lagi dari awal. Pasangan yang gugur diingat per
+// model/lingkup supaya pengulangan tidak membayar 7-8 detik pemeriksaan permukaan yang sama.
+let verifyCache = null;   // { sig, drops: [[partA, partB]], checked, dropped }
+const partsSignature = (parts) => `${parts.length}:${parts.map((p) => p.uuid).join(',')}`;
 
 // Deterministic tie-break between parts with no ordering constraint relative to each other
 // (e.g. independent left/right supports on the same base). Priority: the LDraw file's own
@@ -4403,6 +4452,8 @@ let collisionClearanceLdu = 8;
 const COLLISION_PROXY_SHAPES = ['sphere', 'box'];
 let collisionProxyShape = 'sphere';
 const COLLISION_MAX_ITERATIONS = 5;
+// Setelah sekian kandidat tanpa perbaikan dibanding kandidat pertama, pencarian untuk bagian itu berhenti.
+const STAGNATION_CANDIDATES = 6;
 const COLLISION_ARC_BUMP_FACTOR = 0.12;
 
 // Localized lateral nudge for when arc height alone can't clear an obstruction (usually
@@ -4522,8 +4573,8 @@ const exactSampleQuat = new THREE.Quaternion();
 const exactMatrixScratch = new THREE.Matrix4();
 const exactPlaneScratch = new THREE.Plane();
 
-function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc, flightStyle, groundY, presnapScale }) {
-  if (!useArc) return;
+async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration, easeFn, useArc, flightStyle, groundY, presnapScale, onProgress = null, shouldAbort = null }) {
+  if (!useArc) return true;
   const sampleWorldPos = new THREE.Vector3();
   const sampleHalf = new THREE.Vector3();
   const envA = new THREE.Vector3();
@@ -4553,6 +4604,65 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   // One sampled position of the moving part: where the centre of its volume is, and how far
   // that volume reaches on each axis. Shared by the per-sample test and by the sub-sampling
   // that closes the gaps between samples, so both look at the same geometry.
+  // --- Grid ruang untuk kotak penghalang --------------------------------------------------
+  // Dulu setiap sampel jalur menguji SEMUA tetangga (di model padat e.nearby hampir seluruh model: 967 rata-rata
+  // dari 1165 bagian) dan tiap tetangga yang lolos masih memanggil segmentEnvelopeReaches (dua evaluasi jalur).
+  // Hasilnya 160 detik untuk satu prepare. Kotak penghalang tetap selama pencarian, jadi cukup dimasukkan sekali
+  // ke grid; tiap sampel hanya menguji penghalang di sel yang disentuh kotak sampel (atau gabungan dua sampel
+  // berturut-turut, untuk pemeriksaan celah di antaranya). Penghalang di luar kotak itu terbukti tidak mungkin kena,
+  // jadi hasil pencarian identik, hanya jauh lebih cepat.
+  const radiiSorted = entries.map((e) => e.restRadius).filter((r) => Number.isFinite(r) && r > 0).sort((x, y) => x - y);
+  const gridCell = Math.max((radiiSorted[Math.floor(radiiSorted.length / 2)] || 1) * 4, 1);
+  const cellOf = (v) => Math.max(-4095, Math.min(4095, Math.floor(v / gridCell)));
+  const cellKey = (ix, iy, iz) => ((ix + 4096) * 8192 + (iy + 4096)) * 8192 + (iz + 4096);
+  const BIG_BOX_CELLS = 1500;
+  const bigObstacles = [];
+  function buildGrid(boxOf) {
+    const grid = new Map();
+    entries.forEach((c) => {
+      const box = boxOf(c);
+      if (!box) return;
+      const ix0 = cellOf(box.min.x); const ix1 = cellOf(box.max.x);
+      const iy0 = cellOf(box.min.y); const iy1 = cellOf(box.max.y);
+      const iz0 = cellOf(box.min.z); const iz1 = cellOf(box.max.z);
+      if ((ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1) > BIG_BOX_CELLS) { if (!bigObstacles.includes(c)) bigObstacles.push(c); return; }
+      for (let ix = ix0; ix <= ix1; ix++) for (let iy = iy0; iy <= iy1; iy++) for (let iz = iz0; iz <= iz1; iz++) {
+        const key = cellKey(ix, iy, iz);
+        const list = grid.get(key);
+        if (list) list.push(c); else grid.set(key, [c]);
+      }
+    });
+    return grid;
+  }
+  const restGrid = buildGrid((c) => (c.restBoxUsable ? c.restWorldBox : null));
+  const scatterGrid = buildGrid((c) => (c.scatterBoxUsable ? c.scatterWorldBox : null));
+  let stampCounter = 0;
+  const foundObstacles = [];
+  function queryObstacles(x0, y0, z0, x1, y1, z1) {
+    foundObstacles.length = 0;
+    const stamp = ++stampCounter;
+    const ix0 = cellOf(x0); const ix1 = cellOf(x1);
+    const iy0 = cellOf(y0); const iy1 = cellOf(y1);
+    const iz0 = cellOf(z0); const iz1 = cellOf(z1);
+    if ((ix1 - ix0 + 1) * (iy1 - iy0 + 1) * (iz1 - iz0 + 1) > 6000) {
+      // Sapuan sangat lebar: lebih murah menguji semua daripada menjelajah ribuan sel.
+      for (const c of entries) { c.gridStamp = stamp; foundObstacles.push(c); }
+      return foundObstacles;
+    }
+    for (const c of bigObstacles) { c.gridStamp = stamp; foundObstacles.push(c); }
+    for (let ix = ix0; ix <= ix1; ix++) for (let iy = iy0; iy <= iy1; iy++) for (let iz = iz0; iz <= iz1; iz++) {
+      const key = cellKey(ix, iy, iz);
+      const a = restGrid.get(key);
+      if (a) for (let k = 0; k < a.length; k++) { const c = a[k]; if (c.gridStamp !== stamp) { c.gridStamp = stamp; foundObstacles.push(c); } }
+      const b = scatterGrid.get(key);
+      if (b) for (let k = 0; k < b.length; k++) { const c = b[k]; if (c.gridStamp !== stamp) { c.gridStamp = stamp; foundObstacles.push(c); } }
+    }
+    return foundObstacles;
+  }
+  const gateCur = new THREE.Vector3();
+  const gatePrev = new THREE.Vector3();
+  const centrePrev = new THREE.Vector3();
+
   function proxySample(e, eased, outCentre, outHalf) {
     evaluatePath(outCentre, e, arcProgressToParam(e, eased), true);
     proxyAt(e, eased, outHalf, proxyCentreOffset);
@@ -4569,17 +4679,15 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     let hits = 0;
     let firstEasedT = null;
     if (!e.proxyHalf) return { hits: 0, firstEasedT: null };
+    const nearSet = e.nearSet || (e.nearSet = new Set(e.nearby));
+    let havePrev = false;
     for (let s = 0; s < COLLISION_SAMPLE_COUNT; s++) {
       if (hits >= limit) break;
       // Uniform in DISTANCE, not in time: this is a geometric test, and it should look at
       // evenly spaced points along the path whatever pacing is laid over it.
       const eased = s / (COLLISION_SAMPLE_COUNT - 1);
       const t = flightTimeForProgress(e, eased, easeFn);
-      // Through the SAME arc-length mapping the runtime uses. Sampling the curve at the
-      // eased value directly — as this did before pacing was evened out — walks a
-      // different set of points along the very same curve, so the search was checking
-      // positions the piece never actually occupies while missing ones it does. Any
-      // collision result from a path the runtime does not follow is worthless.
+      // Through the SAME arc-length mapping the runtime uses (see the note above buildArcLengthTables).
       proxySample(e, eased, sampleWorldPos, sampleHalf);
       const absTime = e.delay + t * duration;
 
@@ -4590,26 +4698,31 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
         if (firstEasedT === null) firstEasedT = eased;
         if (hits >= limit) break;
       }
-      for (const c of e.nearby) {
+
+      // Hanya penghalang yang kotaknya menyentuh sapuan sampel ini (atau segmen dari sampel sebelumnya sampai
+      // sekarang, untuk pemeriksaan celah) yang mungkin kena; lihat catatan grid di atas.
+      gateHalf(e, sampleHalf, gateCur);
+      let qx0 = sampleWorldPos.x - gateCur.x; let qx1 = sampleWorldPos.x + gateCur.x;
+      let qy0 = sampleWorldPos.y - gateCur.y; let qy1 = sampleWorldPos.y + gateCur.y;
+      let qz0 = sampleWorldPos.z - gateCur.z; let qz1 = sampleWorldPos.z + gateCur.z;
+      if (havePrev) {
+        qx0 = Math.min(qx0, centrePrev.x - gatePrev.x); qx1 = Math.max(qx1, centrePrev.x + gatePrev.x);
+        qy0 = Math.min(qy0, centrePrev.y - gatePrev.y); qy1 = Math.max(qy1, centrePrev.y + gatePrev.y);
+        qz0 = Math.min(qz0, centrePrev.z - gatePrev.z); qz1 = Math.max(qz1, centrePrev.z + gatePrev.z);
+      }
+      const candidates = queryObstacles(qx0, qy0, qz0, qx1, qy1, qz1);
+      for (let ci = 0; ci < candidates.length; ci++) {
+        const c = candidates[ci];
+        if (!nearSet.has(c)) continue;
         // Three states, and two of them are solid obstacles at DIFFERENT places: a
         // neighbour that has already landed occupies its rest box, one that has not
         // launched yet is still lying in the parts pile and occupies its scatter box.
-        // Only checking the landed case meant paths flew straight through pieces waiting
-        // their turn — visible, solid pieces (measured: 12-25 such crossings per model).
         // Pieces mid-flight are still skipped: both are moving, and two things passing in
         // the air doesn't read as clipping through the build.
         const stillPiled = c.delay > absTime;
         // Brushing past its own pile neighbours in the instant a piece is lifted clear is
-        // not the defect being prevented — that is just picking a brick out of a heap, and
-        // it happens with real bricks too. Worse, no amount of extra clearance can fix a
-        // contact that occurs while the piece is still sitting in the heap, so counting it
-        // sent the search through every candidate and left the piece at MAXIMUM lift:
-        // measured 35 of 95 pieces pinned to the ceiling value, with consecutive pieces
-        // differing by up to 1.75 arc-heights, which is what made the sequence look jerky.
+        // not the defect being prevented (picking a brick out of a heap).
         if (stillPiled && eased < PILE_CLEARANCE_IGNORE_UNTIL) continue;
-        // Emptiness is a fixed property of each box, so it is resolved once when the entry
-        // is built rather than re-tested here — Box3.isEmpty is trivial but was being
-        // called once per sample per neighbour, which profiled at 3.4s of a 28s prepare.
         const obstacle = stillPiled
           ? (c.scatterBoxUsable ? c.scatterWorldBox : null)
           : (absTime >= c.landTimeAbs ? (c.restBoxUsable ? c.restWorldBox : null) : null);
@@ -4622,15 +4735,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
           continue;
         }
         // Nothing at this sample, but the piece may still have crossed the obstacle BETWEEN
-        // this sample and the last: 24 positions along a flight hundreds of LDU long leave
-        // gaps a brick fits through. Only entered when the segment's swept envelope — the
-        // union of the two end boxes, which strictly contains the true swept volume — reaches
-        // the obstacle, so the common case costs one extra box test and nothing else.
-        //
-        // The envelope is used to DECIDE WHETHER TO LOOK, not to count a hit: it is loose
-        // when a segment is long, and counting it directly would report collisions for gaps
-        // the piece passes cleanly through. Actual positions inside the segment are what get
-        // tested.
+        // this sample and the last. Only entered when the segment's swept envelope reaches it.
         if (s === 0 || SWEEP_REFINE_DEPTH <= 0) continue;
         const prevEased = (s - 1) / (COLLISION_SAMPLE_COUNT - 1);
         if (!segmentEnvelopeReaches(e, prevEased, eased, obstacle)) continue;
@@ -4639,6 +4744,9 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
           if (firstEasedT === null) firstEasedT = eased;
         }
       }
+      centrePrev.copy(sampleWorldPos);
+      gatePrev.copy(gateCur);
+      havePrev = true;
     }
     return { hits, firstEasedT };
   }
@@ -4810,7 +4918,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
   // kept continuous (see the candidate sort). Starts at the natural arc height.
   let prevLift = arcHeightBase;
 
-  dryRunOrder.forEach((e) => {
+  const processEntry = (e) => {
     if (!e.nearby || !e.nearby.length) return;
 
     const baseStandoff = baseStandoffOf.get(e);
@@ -4877,6 +4985,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     const canVerifyExact = exactVerifyEnabled && flightStyle !== 'spin';
 
     let best = null;
+    let candidatesTried = 0;
     e.firstCandidateCost = Infinity;
     for (const cfg of candidates) {
       apply(cfg);
@@ -4901,6 +5010,11 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
         // fallback below — its proxy cost really is 0 — it just cannot be ACCEPTED outright.
       }
       if (best === null || cost < best.cost) best = { cfg, cost };
+      // Tangga kandidat yang tidak memperbaiki apa pun dari kandidat pertama berarti bagian ini terkurung di tempat
+      // tujuannya (lihat describeConflict: "enclosed"); sisa tangga hanya membuang waktu. Di model padat itu SEMUA
+      // bagian dan satu prepare memakan lebih dari dua menit.
+      candidatesTried++;
+      if (candidatesTried >= STAGNATION_CANDIDATES && best.cost >= e.firstCandidateCost) break;
     }
     apply(best.cfg);
     prevLift = best.cfg.lift;
@@ -4933,7 +5047,19 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
     // Nothing was clear. Keep the least-bad route, as before, but record what beat it —
     // and only when what remains is substantial.
     e.conflict = best.cost >= CONFLICT_MIN_HITS ? describeConflict(e, best) : null;
-  });
+  };
+
+  // Dijalankan berpotong-potong (~80 ms per giliran) supaya halaman tetap bisa digambar dan bilah kemajuan bergerak.
+  let sliceStart = performance.now();
+  for (let k = 0; k < dryRunOrder.length; k++) {
+    processEntry(dryRunOrder[k]);
+    if (performance.now() - sliceStart > SLICE_MS) {
+      if (onProgress) onProgress((k + 1) / dryRunOrder.length);
+      await yieldForPaint();
+      if (shouldAbort && shouldAbort()) return false;
+      sliceStart = performance.now();
+    }
+  }
 
   lastAssemblyConflicts = entries
     .filter((e) => e.conflict)
@@ -4970,6 +5096,7 @@ function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDuration,
       piledBlockers,
     };
   }
+  return true;
 }
 
 // Even out the pace along each finished path. Deliberately a separate pass AFTER the
@@ -4981,7 +5108,34 @@ function buildArcLengthTables(entries, presnapScale) {
   entries.forEach((e) => buildArcLengthTable(e, presnapScale));
 }
 
-async function prepareAssembly(root, parts = null, { reframeCamera = true } = {}) {
+// Prepare yang berat tidak boleh membekukan halaman diam-diam: overlay pemuatan (sama seperti saat impor) tampil
+// selama menyiapkan rakitan, dengan bilah kemajuan nyata. Dipanggil dari "Ulangi", ganti gaya/arah/tata letak, dst.
+// Kalau ada prepare lain mulai sementara yang ini masih berjalan, yang lama berhenti begitu sadar (prepareGeneration).
+const PREPARE_OVERLAY_MIN_PARTS = 120;
+let prepareGeneration = 0;
+let prepareOverlayOwned = false;   // overlay ini dinyalakan oleh prepareAssembly (bukan oleh impor), jadi prepare terakhir yang mematikannya
+async function prepareAssembly(root, parts = null, options = {}) {
+  const gen = ++prepareGeneration;
+  const count = parts ? parts.length : collectParts(root).length;
+  if (count >= PREPARE_OVERLAY_MIN_PARTS && loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') {
+    prepareOverlayOwned = true;
+    showLoading(`Menyiapkan rakitan (${count} keping)...`);
+    await yieldForPaint();
+  }
+  try {
+    return await prepareAssemblyCore(root, parts, options, gen);
+  } finally {
+    // Hanya prepare TERBARU yang mematikan overlay: yang lebih lama berhenti sendiri (stale) dan tidak boleh
+    // meninggalkannya menyala, sebaliknya prepare baru yang menumpang pada overlay itu juga tidak memilikinya.
+    if (gen === prepareGeneration && prepareOverlayOwned) {
+      prepareOverlayOwned = false;
+      hideLoading();
+    }
+  }
+}
+
+async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } = {}, gen = prepareGeneration) {
+  const stale = () => gen !== prepareGeneration;
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
   stopMusic(); // a fresh prepare is a fresh take — don't let a previous run's track keep playing under it
   root.updateMatrixWorld(true);
@@ -5219,14 +5373,37 @@ async function prepareAssembly(root, parts = null, { reframeCamera = true } = {}
   // build style, including Rain (see buildTierComparator for why height alone isn't
   // quite enough even there).
   const preferHeight = !!(activePreset && activePreset.orderBy === 'height');
+  setLoadingProgress(0.08, 'Menganalisis sambungan antar keping...');
   console.time('prepare:computeConnectionGraphs');
   const { supports: supportGraph, contacts: contactGraph } = await computeConnectionGraphs(targetParts, medianDim);
   console.timeEnd('prepare:computeConnectionGraphs');
+  if (stale()) return;
   console.time('prepare:verifyContactGraph');
-  lastContactVerify = contactVerifyEnabled
-    ? verifyContactGraph(targetParts, contactGraph, supportGraph)
-    : { checked: 0, dropped: 0, ms: 0 };
+  if (!contactVerifyEnabled) {
+    lastContactVerify = { checked: 0, dropped: 0, ms: 0 };
+  } else {
+    const sig = partsSignature(targetParts);
+    if (verifyCache && verifyCache.sig === sig) {
+      // Sama persis dengan prepare sebelumnya: terapkan lagi pasangan yang gugur tanpa mengukur ulang.
+      verifyCache.drops.forEach(([a, b]) => {
+        if (contactGraph.get(a)) contactGraph.get(a).delete(b);
+        if (contactGraph.get(b)) contactGraph.get(b).delete(a);
+        if (supportGraph.get(a)) supportGraph.get(a).delete(b);
+        if (supportGraph.get(b)) supportGraph.get(b).delete(a);
+      });
+      lastContactVerify = { checked: verifyCache.checked, dropped: verifyCache.dropped, ms: 0, cached: true };
+    } else {
+      const dropLog = [];
+      lastContactVerify = await verifyContactGraph(targetParts, contactGraph, supportGraph, {
+        dropLog,
+        onProgress: (f) => setLoadingProgress(0.1 + f * 0.1, 'Memeriksa permukaan yang bersentuhan...'),
+      });
+      verifyCache = { sig, drops: dropLog, checked: lastContactVerify.checked, dropped: lastContactVerify.dropped };
+    }
+  }
   console.timeEnd('prepare:verifyContactGraph');
+  if (stale()) return;
+  setLoadingProgress(0.22, 'Menyusun urutan rakit...');
   // Real joins, folded in on top of the box-derived graphs. Union by default, so this can
   // only add constraints — see mergeMatingIntoGraphs for why that matters here.
   console.time('prepare:computeMatingGraph');
@@ -5387,7 +5564,10 @@ async function prepareAssembly(root, parts = null, { reframeCamera = true } = {}
     arcHeightBase: arcHeight,
   });
   buildFlightPaths(explodeParts, { arcHeightBase: arcHeight, useArc });
-  precomputeCollisionAvoidance(explodeParts, {
+  setLoadingProgress(0.3, 'Merencanakan jalur terbang...');
+  const collisionDone = await precomputeCollisionAvoidance(explodeParts, {
+    onProgress: (f) => setLoadingProgress(0.3 + f * 0.65, `Merencanakan jalur terbang ${Math.round(f * 100)}%`),
+    shouldAbort: stale,
     arcHeightBase: arcHeight,
     perPartDuration,
     easeFn: EASING_FNS[(activePreset && activePreset.easing) || 'smoothstep'] || easeAssembly,
@@ -5398,6 +5578,7 @@ async function prepareAssembly(root, parts = null, { reframeCamera = true } = {}
     groundY: ground.position.y,
     presnapScale,
   });
+  if (!collisionDone || stale()) return;   // prepare yang lebih baru sudah mengambil alih
   buildArcLengthTables(explodeParts, presnapScale);
 
   explodeParts.forEach((e) => {
@@ -6287,7 +6468,7 @@ async function commitPendingImport() {
   setEdgesVisible(group, showEdgesEl.checked);
   upgradeMaterialsToClearcoat(group);
   applyPremiumTransparency(group);
-  resetPremiumMotionBudget();
+  resetPremiumMotionBudget(group);
   applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
   if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
   frameModel(group);
@@ -11080,6 +11261,98 @@ function syncPremiumLook() {
 if (premiumRenderEl) premiumRenderEl.addEventListener('change', syncPremiumLook);
 syncPremiumLook();
 
+// --- Performa & GPU ---------------------------------------------------------------------------------------------
+// Menampilkan GPU yang benar-benar dipakai WebGL, daftar GPU yang dilaporkan browser (lewat WebGPU, bila ada), dan
+// peringatan bila yang dipakai render perangkat lunak (itu yang membuat semuanya lag). Browser tidak mengizinkan halaman
+// memilih GPU tertentu; yang bisa dilakukan hanya meminta prioritas (powerPreference) dan menurunkan beban otomatis.
+const gpuStatusEl = document.getElementById('gpuStatus');
+const gpuAvailEl = document.getElementById('gpuAvail');
+const gpuPrefEl = document.getElementById('gpuPref');
+const gpuApplyEl = document.getElementById('gpuApply');
+const gpuRecheckEl = document.getElementById('gpuRecheck');
+const gpuAutoLightEl = document.getElementById('gpuAutoLight');
+const gpuHintEl = document.getElementById('gpuHint');
+const GPU_AUTOLIGHT_KEY = 'viewerGpuAutoLight';
+
+function cleanGpuName(raw) {
+  return String(raw || '').replace(/^ANGLE \((.*)\)$/, '$1').replace(/\(0x[0-9a-f]+\)/gi, '').replace(/Direct3D11.*$/i, '')
+    .replace(/vs_\d_\d.*$/i, '').replace(/,\s*$/, '').replace(/\s{2,}/g, ' ').trim();
+}
+function activeGpuName() {
+  try {
+    const gl = renderer.getContext();
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    return cleanGpuName(ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || 'tidak diketahui';
+  } catch { return 'tidak diketahui'; }
+}
+const gpuKind = (name) => {
+  if (/swiftshader|basic render|llvmpipe|software|microsoft basic/i.test(name)) return 'software';
+  if (/intel\(r\)|uhd|iris|radeon\(tm\) graphics|vega \d+ graphics/i.test(name) && !/arc|nvidia|geforce|rtx|gtx|radeon rx/i.test(name)) return 'integrated';
+  return 'dedicated';
+};
+
+async function listWebGpuAdapters() {
+  if (!navigator.gpu || !navigator.gpu.requestAdapter) return null;
+  const found = new Map();
+  for (const pref of ['high-performance', 'low-power']) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter({ powerPreference: pref });
+      if (!adapter) continue;
+      const info = adapter.info || (adapter.requestAdapterInfo ? await adapter.requestAdapterInfo() : {});
+      const name = cleanGpuName(info.description || [info.vendor, info.architecture, info.device].filter(Boolean).join(' ')) || 'GPU tanpa nama';
+      const entry = found.get(name) || { name, prefs: [] };
+      entry.prefs.push(pref === 'high-performance' ? 'performa tinggi' : 'hemat daya');
+      found.set(name, entry);
+    } catch { /* adapter tidak tersedia untuk preferensi ini */ }
+  }
+  return [...found.values()];
+}
+
+let gpuLightApplied = false;
+async function refreshGpuPanel() {
+  const name = activeGpuName();
+  const kind = gpuKind(name);
+  const pref = readGpuPref();
+  gpuPrefEl.value = pref;
+  gpuApplyEl.style.display = 'none';
+  const label = { software: 'render perangkat lunak (TANPA GPU)', integrated: 'GPU terintegrasi', dedicated: 'GPU khusus' }[kind];
+  gpuStatusEl.textContent = `${name} — ${label}`;
+  gpuStatusEl.style.color = kind === 'software' ? '#e5484d' : (kind === 'integrated' ? '#d99100' : '');
+  if (kind === 'software') {
+    gpuHintEl.textContent = 'Browser tidak memakai GPU, jadi semua digambar oleh CPU dan akan lag. Nyalakan "Gunakan akselerasi perangkat keras" di pengaturan browser (chrome://settings/system), perbarui driver GPU, lalu muat ulang.';
+  } else if (kind === 'integrated') {
+    gpuHintEl.textContent = 'Yang dipakai GPU terintegrasi. Kalau laptop punya GPU lain (mis. NVIDIA), pilih "Performa tinggi" lalu terapkan; bila masih sama, atur di Windows: Pengaturan > Sistem > Layar > Grafik > pilih browser > Performa tinggi.';
+  } else {
+    gpuHintEl.textContent = 'GPU khusus aktif. Tidak perlu pengaturan lain.';
+  }
+  gpuAvailEl.textContent = 'Mencari GPU yang tersedia...';
+  const adapters = await listWebGpuAdapters();
+  if (adapters === null) {
+    gpuAvailEl.textContent = 'Daftar GPU tidak bisa ditampilkan: browser ini hanya mengungkap GPU yang sedang aktif (WebGPU tidak tersedia).';
+  } else if (!adapters.length) {
+    gpuAvailEl.textContent = 'Browser tidak melaporkan GPU lain yang tersedia.';
+  } else {
+    gpuAvailEl.textContent = `GPU yang dilaporkan browser: ${adapters.map((a) => `${a.name} (${a.prefs.join(', ')})`).join('; ')}.`;
+  }
+  // Mode ringan: tanpa GPU, premium dimatikan dan resolusi diturunkan sekali saja supaya tidak lag.
+  if (kind === 'software' && gpuAutoLightEl.checked && !gpuLightApplied) {
+    gpuLightApplied = true;
+    if (premiumRenderEl && premiumRenderEl.checked) { premiumRenderEl.checked = false; premiumRenderEl.dispatchEvent(new Event('change', { bubbles: true })); }
+    renderer.setPixelRatio(1);
+    setStatus('Tanpa GPU terdeteksi: mode ringan dinyalakan (render premium dimatikan).', 'ready');
+  }
+}
+gpuPrefEl.addEventListener('change', () => {
+  try { localStorage.setItem(GPU_PREF_KEY, gpuPrefEl.value); } catch { /* penyimpanan tidak tersedia */ }
+  gpuApplyEl.style.display = gpuPrefEl.value === (renderer.__gpuPrefAtStart || readGpuPref()) ? 'none' : '';
+});
+renderer.__gpuPrefAtStart = readGpuPref();
+gpuApplyEl.addEventListener('click', () => location.reload());
+gpuRecheckEl.addEventListener('click', () => { gpuLightApplied = false; refreshGpuPanel(); });
+try { gpuAutoLightEl.checked = localStorage.getItem(GPU_AUTOLIGHT_KEY) !== '0'; } catch { /* default nyala */ }
+gpuAutoLightEl.addEventListener('change', () => { try { localStorage.setItem(GPU_AUTOLIGHT_KEY, gpuAutoLightEl.checked ? '1' : '0'); } catch { /* abaikan */ } });
+refreshGpuPanel();
+
 // --- Premium ala viewport Blender: berat hanya saat diam ---
 //
 // Terukur (mobil 1198 keping, laptop ini): render biasa 26 fps saat merakit, premium 19 fps;
@@ -11099,7 +11372,7 @@ let premiumFrameShown = false;
 let premiumLastFull = 0;
 const motionCamMatrix = new THREE.Matrix4();
 const motionProjMatrix = new THREE.Matrix4();
-function premiumInvalidate() { premiumFrameShown = false; premiumStillFrames = 0; }
+function premiumInvalidate() { premiumFrameShown = false; premiumStillFrames = 0; premiumStillSince = 0; }
 
 // Premium saat bergerak, OTOMATIS menurut kemampuan perangkat. Terukur di laptop ini: motor
 // 48 keping merakit 38 fps dengan AO (115 tanpa) - masih mulus - sedangkan mobil 1198 keping
@@ -11111,8 +11384,25 @@ const PREMIUM_MOTION_WINDOW = 40;
 let premiumMotionState = 'probe'; // 'probe' | 'on' | 'off'
 let premiumMotionLastTime = 0;
 const premiumMotionSamples = [];
-function resetPremiumMotionBudget() {
-  premiumMotionState = 'probe';
+// Model "berat" = banyak objek yang harus digambar per pass (keping + garis tepi). Premium menggambar ulang seluruh
+// model beberapa kali per frame (RenderPass + G-buffer AO + MSAA), jadi pada model seperti mecha (1165 keping, ±3450
+// objek) satu frame premium bisa ratusan milidetik. Untuk model berat: tidak perlu "mencoba" premium saat bergerak
+// (itu yang membuat 4-5 detik pertama merakit tersendat), frame premium diam baru digambar setelah benar-benar diam
+// sejenak, dan penyegaran berkala diperjarang.
+const PREMIUM_HEAVY_OBJECTS = 1800;
+let premiumHeavy = false;
+const PREMIUM_HEAVY_SETTLE_MS = 450;
+const PREMIUM_HEAVY_REFRESH_MS = 8000;
+let premiumStillSince = 0;
+function countRenderObjects(root) {
+  let n = 0;
+  root.traverse((o) => { if (o.isMesh || o.isLineSegments) n += 1; });
+  return n;
+}
+function resetPremiumMotionBudget(root = null) {
+  premiumHeavy = !!root && countRenderObjects(root) > PREMIUM_HEAVY_OBJECTS;
+  premiumStillSince = 0;
+  premiumMotionState = premiumHeavy ? 'off' : 'probe';
   premiumMotionSamples.length = 0;
   premiumMotionLastTime = 0;
 }
@@ -11122,6 +11412,11 @@ function notePremiumMotionFrame() {
   if (premiumMotionLastTime && now - premiumMotionLastTime < 250) {
     premiumMotionSamples.push(now - premiumMotionLastTime);
     if (premiumMotionSamples.length > PREMIUM_MOTION_WINDOW) premiumMotionSamples.shift();
+    // Jelas berat: jangan menunggu 40 frame lagi untuk menyerah (8 frame pertama rata-rata > 2x batas).
+    if (premiumMotionState === 'probe' && premiumMotionSamples.length >= 8) {
+      const head = premiumMotionSamples.slice(0, 8).reduce((a, b) => a + b, 0) / 8;
+      if (head > PREMIUM_MOTION_MAX_FRAME_MS * 2) premiumMotionState = 'off';
+    }
     if (premiumMotionSamples.length === PREMIUM_MOTION_WINDOW) {
       const avg = premiumMotionSamples.reduce((a, b) => a + b, 0) / premiumMotionSamples.length;
       premiumMotionState = avg > PREMIUM_MOTION_MAX_FRAME_MS ? 'off' : 'on';
@@ -11190,11 +11485,15 @@ function renderScene(force = false) {
     }
     if (!moving) {
       premiumStillFrames += 1;
-      if (premiumFrameShown && performance.now() - premiumLastFull < PREMIUM_REFRESH_MS) return;
-      if (!premiumFrameShown && premiumStillFrames < PREMIUM_SETTLE_FRAMES) {
+      const now = performance.now();
+      if (!premiumStillSince) premiumStillSince = now;
+      if (premiumFrameShown && now - premiumLastFull < (premiumHeavy ? PREMIUM_HEAVY_REFRESH_MS : PREMIUM_REFRESH_MS)) return;
+      if (!premiumFrameShown && (premiumStillFrames < PREMIUM_SETTLE_FRAMES || (premiumHeavy && now - premiumStillSince < PREMIUM_HEAVY_SETTLE_MS))) {
         renderer.render(scene, camera);
         return;
       }
+    } else {
+      premiumStillSince = 0;
     }
   }
   ensureComposer();

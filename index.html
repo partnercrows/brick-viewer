@@ -477,6 +477,27 @@
         <div class="hint explain" id="showEdgesHint">Garis tepi digambar sebagai objek terpisah dari setiap brick: pada model besar ini menaikkan draw call hampir tiga kali lipat (Vespa 1057 part: 1064 → 3150).</div>
           </div>
         </details>
+        <details class="group" id="gpuGroup">
+          <summary>Performa &amp; GPU</summary>
+          <div class="groupBody">
+        <div class="field-row" style="justify-content:space-between;align-items:center;">
+          <b>GPU yang dipakai</b>
+          <button id="gpuRecheck" class="btn-secondary" type="button" title="Periksa ulang GPU yang dipakai browser dan yang tersedia">&#8635; Cek ulang</button>
+        </div>
+        <div id="gpuStatus" class="hint explain" aria-live="polite">Memeriksa GPU...</div>
+        <div id="gpuAvail" class="hint explain"></div>
+        <label class="row" title="Hanya permintaan ke browser: halaman web tidak bisa memilih satu GPU tertentu. 'Performa tinggi' meminta GPU terkuat (mis. NVIDIA di laptop dengan dua GPU), 'Hemat daya' meminta GPU terintegrasi. Berlaku setelah muat ulang.">Prioritas GPU
+          <select id="gpuPref">
+            <option value="high">Performa tinggi (disarankan)</option>
+            <option value="auto">Otomatis (pilihan browser)</option>
+            <option value="low">Hemat daya</option>
+          </select>
+        </label>
+        <button id="gpuApply" class="btn-secondary" type="button" style="display:none">Terapkan dan muat ulang halaman</button>
+        <label class="row" title="Bila browser memakai render perangkat lunak (tanpa GPU), render premium dimatikan dan resolusi diturunkan supaya tidak lag.">Mode ringan otomatis bila tanpa GPU <input id="gpuAutoLight" type="checkbox" checked /></label>
+        <div class="hint explain" id="gpuHint"></div>
+          </div>
+        </details>
         <details class="group">
           <summary>Latar, lantai &amp; kamera</summary>
           <div class="groupBody">
