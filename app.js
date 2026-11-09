@@ -442,6 +442,8 @@ const instantSnapFlipEl = document.getElementById('instantSnapFlip');
 const instantSnapFlipRowEl = document.getElementById('instantSnapFlipRow');
 const instantSnapFlipHintEl = document.getElementById('instantSnapFlipHint');
 const pieceSpeedEl = document.getElementById('pieceSpeed');
+const batchSizeEl = document.getElementById('batchSize');
+const batchHintEl = document.getElementById('batchHint');
 const autoTargetDurationEl = document.getElementById('autoTargetDuration');
 const targetDurationSecondsEl = document.getElementById('targetDurationSeconds');
 const targetDurationReadoutEl = document.getElementById('targetDurationReadout');
@@ -5111,6 +5113,23 @@ function buildArcLengthTables(entries, presnapScale) {
 // Prepare yang berat tidak boleh membekukan halaman diam-diam: overlay pemuatan (sama seperti saat impor) tampil
 // selama menyiapkan rakitan, dengan bilah kemajuan nyata. Dipanggil dari "Ulangi", ganti gaya/arah/tata letak, dst.
 // Kalau ada prepare lain mulai sementara yang ini masih berjalan, yang lama berhenti begitu sadar (prepareGeneration).
+// Beberapa keping sekaligus: urutan rakit tetap sama, tetapi keping berurutan dikelompokkan dan satu kelompok terbang
+// bersamaan. Di dalam kelompok ada selisih kecil antar keping (gelombang, bukan serempak kaku), dan keping yang
+// datang kemudian dalam urutan tetap mendarat sedikit lebih lambat, jadi keping yang bertumpu pada yang lain di
+// kelompok yang sama tidak mendahuluinya.
+const BATCH_STAGGER_RATIO = 0.05;   // x durasi terbang per keping
+const AUTO_BATCH_PARTS_PER_STEP = 120;
+const AUTO_BATCH_MAX = 16;
+function resolveBatchSize(partCount) {
+  const v = batchSizeEl ? batchSizeEl.value : '1';
+  if (v === 'auto') return THREE.MathUtils.clamp(Math.round(partCount / AUTO_BATCH_PARTS_PER_STEP), 1, AUTO_BATCH_MAX);
+  return Math.max(1, parseInt(v, 10) || 1);
+}
+/** Waktu mulai keping ke-i (0, 1, 2, ...) dalam urutan rakit; `base` = waktu mulai kelompok pertama. */
+function batchedDelay(i, batch, base = 0) {
+  return base + Math.floor(i / batch) * (perPartDuration - sequentialOverlap) + (i % batch) * perPartDuration * BATCH_STAGGER_RATIO;
+}
+
 const PREPARE_OVERLAY_MIN_PARTS = 120;
 let prepareGeneration = 0;
 let prepareOverlayOwned = false;   // overlay ini dinyalakan oleh prepareAssembly (bukan oleh impor), jadi prepare terakhir yang mematikannya
@@ -5160,7 +5179,10 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     const targetSeconds = Math.max(1, parseFloat(targetDurationSecondsEl.value) || 30);
     const overlapRatio = perPartDuration > 0 ? THREE.MathUtils.clamp(sequentialOverlap / perPartDuration, 0, 0.9) : 0.2;
     const n = targetParts.length;
-    const denom = n - (n - 1) * overlapRatio;
+    const batch = resolveBatchSize(n);
+    const steps = Math.ceil(n / batch);
+    // Panjang total = ((langkah - 1) x (1 - tumpang tindih) + 1 + selisih dalam kelompok) x durasi per keping.
+    const denom = (steps - 1) * (1 - overlapRatio) + 1 + (Math.min(batch, n) - 1) * BATCH_STAGGER_RATIO;
     perPartDuration = Math.max(0.03, targetSeconds / Math.max(denom, 1));
     sequentialOverlap = perPartDuration * overlapRatio;
     targetDurationReadoutEl.textContent = `≈${perPartDuration.toFixed(3)} detik/keping untuk ${n} bagian dalam ${targetSeconds} detik`;
@@ -5501,8 +5523,12 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   }
   lastUnattachedPlacements = unattachedPlacements;
   lastAssemblyConflicts = [];
+  const batchSize = resolveBatchSize(buildOrder.length);
+  if (batchHintEl) batchHintEl.textContent = batchSize > 1
+    ? `${batchSize} keping terpasang sekaligus: ±${Math.ceil(buildOrder.length / batchSize)} langkah untuk ${buildOrder.length} keping (satu per satu: ${buildOrder.length}).`
+    : 'Satu per satu: tiap keping menunggu giliran. Pilih lebih banyak supaya beberapa keping terpasang bersamaan, atau Otomatis untuk model besar (1000+ keping).';
   buildOrder.forEach((part, i) => {
-    entryByPart.get(part).delay = i * (perPartDuration - sequentialOverlap);
+    entryByPart.get(part).delay = batchedDelay(i, batchSize);
   });
 
   // The axis this piece is actually joined along, taken from its mating with whichever
@@ -7768,6 +7794,12 @@ restartBtn.addEventListener('click', () => {
   setStatus('Disiapkan ulang. Tekan "Mulai rakit".', 'ready');
 });
 
+batchSizeEl.addEventListener('change', () => {
+  if (!model) return;
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  setStatus('Jumlah keping sekaligus diperbarui. Tekan "Mulai rakit".', 'ready');
+});
+
 scatterLayoutEl.addEventListener('change', () => {
   if (!model) return;
   prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
@@ -8084,7 +8116,7 @@ pieceSpeedEl.addEventListener('input', () => {
       .filter((e) => e.delay > elapsed)
       .sort((a, b) => a.delay - b.delay)
       .forEach((e, i) => {
-        e.delay = elapsed + (i + 1) * (perPartDuration - sequentialOverlap);
+        e.delay = batchedDelay(i, resolveBatchSize(explodeParts.length), elapsed + (perPartDuration - sequentialOverlap));
       });
   }
 });

@@ -666,6 +666,20 @@
           </select>
         </div>
         <label class="row">Kecepatan rakit/keping <input id="pieceSpeed" type="range" min="0.2" max="1.5" step="0.05" value="0.6" /></label>
+        <div class="field-row">
+          <span>Keping sekaligus</span>
+          <select id="batchSize" style="width:auto;" title="Berapa keping yang terbang dan terpasang bersamaan. Satu per satu paling jelas diikuti; makin banyak, makin singkat waktu rakitnya (penting untuk model ribuan keping).">
+            <option value="1" selected>1 (satu per satu)</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="5">5</option>
+            <option value="8">8</option>
+            <option value="12">12</option>
+            <option value="20">20</option>
+            <option value="auto">Otomatis (menurut jumlah keping)</option>
+          </select>
+        </div>
+        <div class="hint explain" id="batchHint">Satu per satu: tiap keping menunggu giliran. Pilih lebih banyak supaya beberapa keping terpasang bersamaan, atau Otomatis untuk model besar (1000+ keping).</div>
         <label class="row">Durasi target otomatis <input id="autoTargetDuration" type="checkbox" /></label>
         <div class="field-row">
           <span>Target durasi (detik)</span>
