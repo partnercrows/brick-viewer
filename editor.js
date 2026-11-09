@@ -2542,7 +2542,34 @@ gizmo.setSize(0.85);
 // hijau selalu benar-benar ke atas layar, dan selisihnya dikonversi ke ruang LDraw di bawah.
 const gizmoProxy = new THREE.Object3D();
 scene.add(gizmoProxy);
-let gizmoDragStart = null; // { proxy: Vector3, refs: [{ref, pos}] }
+let gizmoDragStart = null; // { proxy: Vector3, refs: [{ref, pos, node}] }
+const _snappedWorld = new THREE.Vector3();
+const _localDelta = new THREE.Vector3();
+const _parentInv = new THREE.Matrix4();
+
+/** Selisih dunia -> selisih di ruang lokal induk `node` (hanya rotasi/skala, tanpa translasi). */
+function worldDeltaToParentLocal(node, worldDelta, out) {
+  const parent = node.parent;
+  if (!parent) return out.copy(worldDelta);
+  parent.updateWorldMatrix(true, false);
+  _parentInv.copy(parent.matrixWorld).invert();
+  _parentInv.elements[12] = 0; _parentInv.elements[13] = 0; _parentInv.elements[14] = 0;
+  return out.copy(worldDelta).applyMatrix4(_parentInv);
+}
+
+/** Awal tarikan gizmo: tiap ref terpilih beserta SATU node-nya (dipakai menghitung ruang lokal induknya). */
+function beginGizmoDrag() {
+  const nodeOf = new Map();
+  selection.forEach((id) => {
+    const node = instances.get(id);
+    const ref = node && nodeToRef.get(node);
+    if (ref && !nodeOf.has(ref)) nodeOf.set(ref, node);
+  });
+  return {
+    proxy: gizmoProxy.position.clone(),
+    refs: selectedRefsInOrder().map((ref) => ({ ref, pos: { ...ref.pos }, node: nodeOf.get(ref) || null })),
+  };
+}
 let gizmoAttached = false;
 
 // Selisih dunia -> selisih LDraw. `model.rotation.x = Math.PI` memetakan (x,y,z) menjadi
@@ -2595,10 +2622,7 @@ function setMoveMode(on) {
 gizmo.addEventListener('dragging-changed', (e) => {
   controls.enabled = !e.value;
   if (e.value) {
-    gizmoDragStart = {
-      proxy: gizmoProxy.position.clone(),
-      refs: selectedRefsInOrder().map((ref) => ({ ref, pos: { ...ref.pos } })),
-    };
+    gizmoDragStart = beginGizmoDrag();
   } else if (gizmoDragStart) {
     const moved = gizmoDragStart.refs.some(({ ref, pos }) => (
       ref.pos.x !== pos.x || ref.pos.y !== pos.y || ref.pos.z !== pos.z
@@ -2611,8 +2635,12 @@ gizmo.addEventListener('dragging-changed', (e) => {
       gizmoDragStart.refs.forEach(({ ref, pos }) => { ref.pos = { ...pos }; ref.dirty = false; });
       const label = `Geser ${target.length} piece`;
       commit(label, () => {
+        // Cari ref di SEMUA berkas, bukan hanya berkas utama: keping di dalam submodel adalah baris di berkas
+        // submodelnya. Mencari hanya di berkas utama membuat gerakan keping bersarang tidak pernah diterapkan
+        // (posisinya sudah dikembalikan di atas), jadi "Pilih semua" lalu geser tidak menggeser apa pun.
+        const byId = new Map(doc.files.flatMap((f) => refsOf(f)).map((r) => [r.id, r]));
         target.forEach(({ id, pos }) => {
-          const ref = refsOf(findFile(doc, editFileName) || doc.files[0]).find((r) => r.id === id);
+          const ref = byId.get(id);
           if (ref) { ref.pos = { ...pos }; ref.dirty = true; }
         });
       }).then(() => { if (moveModeOn) attachGizmo(); });
@@ -2632,11 +2660,18 @@ gizmo.addEventListener('objectChange', () => {
   };
   // Posisi ditulis ulang dari posisi AWAL setiap kali, bukan ditambahkan bertahap —
   // menambahkan bertahap akan mengakumulasi pembulatan snap sepanjang tarikan.
-  gizmoDragStart.refs.forEach(({ ref, pos }) => {
-    ref.pos = { x: pos.x + snapped.x, y: pos.y + snapped.y, z: pos.z + snapped.z };
+  // Selisih yang sudah di-snap kembali ke ruang dunia, lalu ke ruang LOKAL induk tiap keping: ref.pos adalah koordinat
+  // relatif ke induknya, dan keping di dalam submodel yang diputar punya ruang yang berbeda dari berkas utama. Memakai
+  // angka LDraw yang sama untuk semuanya menggeser keping ke arah yang berlainan dan merobek model.
+  _snappedWorld.set(snapped.x, -snapped.y, -snapped.z);
+  gizmoDragStart.refs.forEach(({ ref, pos, node }) => {
+    const local = node ? worldDeltaToParentLocal(node, _snappedWorld, _localDelta) : { x: snapped.x, y: snapped.y, z: snapped.z };
+    // Dibulatkan 3 desimal: invers matriks meninggalkan derau float (16.000000000000004) yang tidak boleh masuk ke berkas.
+    const r3 = (v) => Math.round(v * 1000) / 1000;
+    ref.pos = { x: r3(pos.x + local.x), y: r3(pos.y + local.y), z: r3(pos.z + local.z) };
     ref.dirty = true;
-    const node = instances.get(ref.id);
-    if (node) applyRefTransform(node, ref);
+    const target = node || instances.get(ref.id);
+    if (target) applyRefTransform(target, ref);
   });
   updateSelectionInfo();
 });
@@ -3202,10 +3237,7 @@ window.__editor = {
   // Untuk uji gizmo tanpa harus menggerakkan mouse di atas pegangan 3D-nya.
   simulateGizmoDrag: (worldDelta) => {
     if (!selection.size) return null;
-    gizmoDragStart = {
-      proxy: gizmoProxy.position.clone(),
-      refs: selectedRefsInOrder().map((ref) => ({ ref, pos: { ...ref.pos } })),
-    };
+    gizmoDragStart = beginGizmoDrag();
     gizmoProxy.position.add(new THREE.Vector3(worldDelta.x || 0, worldDelta.y || 0, worldDelta.z || 0));
     gizmo.dispatchEvent({ type: 'objectChange' });
     gizmo.dispatchEvent({ type: 'dragging-changed', value: false });
