@@ -4460,6 +4460,7 @@ let collisionProxyShape = 'sphere';
 const COLLISION_MAX_ITERATIONS = 5;
 // Setelah sekian kandidat tanpa perbaikan dibanding kandidat pertama, pencarian untuk bagian itu berhenti.
 const STAGNATION_CANDIDATES = 6;
+const FULL_SEARCH_MAX_PARTS = 300;   // model kecil/menengah: tangga kandidat penuh (lebih sedikit tembus)
 const COLLISION_ARC_BUMP_FACTOR = 0.12;
 
 // Localized lateral nudge for when arc height alone can't clear an obstruction (usually
@@ -5020,7 +5021,7 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
       // tujuannya (lihat describeConflict: "enclosed"); sisa tangga hanya membuang waktu. Di model padat itu SEMUA
       // bagian dan satu prepare memakan lebih dari dua menit.
       candidatesTried++;
-      if (candidatesTried >= STAGNATION_CANDIDATES && best.cost >= e.firstCandidateCost) break;
+      if (candidatesTried >= STAGNATION_CANDIDATES && entries.length > FULL_SEARCH_MAX_PARTS && best.cost >= e.firstCandidateCost) break;
     }
     apply(best.cfg);
     prevLift = best.cfg.lift;
@@ -5125,6 +5126,60 @@ const BATCH_STAGGER_RATIO = 0.05;   // x durasi terbang per keping
 const AUTO_BATCH_PARTS_PER_STEP = 120;
 const AUTO_BATCH_MAX = 16;
 const RACK_MAX_BATCH = 8;   // rak punya sel terbatas: satu kelompok tidak boleh memuat lebih banyak jenis daripada sel
+let lastBatchGroups = 0;
+/**
+ * Kelompokkan keping yang terbang bersamaan hanya bila saling bebas, supaya tidak ada keping yang tembus keping lain di
+ * tujuan atau di tengah jalan. Syarat satu keping boleh masuk kelompok: semua tetangganya (sentuh/tumpu/sambungan) yang
+ * lebih dulu dalam urutan sudah terpasang di kelompok sebelumnya, tidak ada tetangga di kelompok yang sama, dan kotak
+ * tujuannya (diperlebar) tidak beririsan dengan anggota kelompok. Urutan tetap valid; hanya sedikit digeser maju.
+ */
+function groupIndependentBatches(order, batchSize, { supportGraph, contactGraph, connectionAxisByPair, medianDim }) {
+  const margin = Math.max(medianDim, 1);
+  const pos = new Map(order.map((p, i) => [p, i]));
+  const boxes = new Map(order.map((p) => [p, getRestWorldAABB(p).clone().expandByScalar(margin * 0.5)]));
+  const neighboursOf = (p) => {
+    const set = new Set();
+    const c = contactGraph.get(p); if (c) c.forEach((x) => set.add(x));
+    const sp = supportGraph.get(p); if (sp) sp.forEach((x) => set.add(x));
+    const ax = connectionAxisByPair.get(p); if (ax) ax.forEach((_e, o) => set.add(o));
+    return set;
+  };
+  const nb = new Map(order.map((p) => [p, neighboursOf(p)]));
+  const remaining = order.slice();
+  const placed = new Set();
+  const out = [];
+  const groupSizes = [];
+  const WINDOW = Math.max(batchSize * 6, 24);
+  while (remaining.length) {
+    const batch = [];
+    const taken = [];
+    for (let i = 0; i < remaining.length && i < WINDOW && batch.length < batchSize; i++) {
+      const part = remaining[i];
+      const myPos = pos.get(part);
+      let ok = true;
+      for (const o of nb.get(part)) {
+        if (batch.includes(o)) { ok = false; break; }
+        if (!placed.has(o) && pos.get(o) < myPos) { ok = false; break; }
+      }
+      if (ok) {
+        const box = boxes.get(part);
+        for (const m of batch) { if (boxes.get(m).intersectsBox(box)) { ok = false; break; } }
+      }
+      if (ok) { batch.push(part); taken.push(i); }
+      else if (i === 0) { batch.push(part); taken.push(i); }   // keping pertama selalu boleh (menjamin kemajuan)
+    }
+    for (let k = taken.length - 1; k >= 0; k--) remaining.splice(taken[k], 1);
+    batch.forEach((p) => { placed.add(p); out.push(p); });
+    groupSizes.push(batch.length);
+  }
+  const startOf = [];
+  groupSizes.forEach((n, g) => { for (let k = 0; k < n; k++) startOf.push([g, k]); });
+  return {
+    order: out,
+    groups: groupSizes.length,
+    slotDelay: (i) => startOf[i][0] * (perPartDuration - sequentialOverlap) + startOf[i][1] * perPartDuration * BATCH_STAGGER_RATIO,
+  };
+}
 function resolveBatchSize(partCount) {
   const v = batchSizeEl ? batchSizeEl.value : '1';
   let n;
@@ -5143,6 +5198,7 @@ function batchedDelay(i, batch, base = 0) {
 // terbang ke tempatnya. Rak berisi jendela bergulir: hanya jenis yang paling dekat dipakai; sel yang habis dikosongkan lalu diisi
 // jenis berikutnya di tempat yang sama. Rak digambar DI DALAM adegan 3D (anak kamera) supaya ikut terekam dari kanvas.
 const rackCableEl = document.getElementById('rackCable');
+const rackSpinEl = document.getElementById('rackSpin');
 const isRackStyle = () => !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).rack;
 const RACK_FADE_IN = 0.28;
 const RACK_LOAD_LEAD = 0.45;        // detik: jenis baru dimuat ke sel sebelum keping pertamanya ditarik
@@ -5261,6 +5317,7 @@ function rackDisposeThumbs() {
 
 function clearRack() {
   rackCenter = null;
+  rackSpin = null;
   if (rack.group && rack.group.parent) rack.group.parent.remove(rack.group);
   rack.cells.forEach((c) => {
     if (c.panel) { c.panel.geometry.dispose(); c.panel.material.dispose(); }
@@ -5396,6 +5453,33 @@ function fitRackCamera(box, frac) {
 
 // Setelah rakitan selesai, model bergeser dari sisa ruang di kanan rak ke TENGAH layar dan sedikit mendekat (kamera meluncur
 // halus), supaya hasil akhirnya jadi pusat perhatian. Reveal (kalau menyala) dimulai setelah ini selesai.
+// Lalu kamera mengitari model SATU putaran penuh (sudut belakang ikut terlihat); mulai dan berhenti perlahan, tengahnya lebih cepat.
+const RACK_SPIN_DURATION = 9;
+let rackSpin = null;     // { t, center, offset, onDone }
+function startRackSpin(onDone) {
+  if (!rack.active) { if (onDone) onDone(); return; }
+  const center = controls.target.clone();
+  rackSpin = { t: 0, center, offset: camera.position.clone().sub(center), onDone };
+}
+const _rackSpinV = new THREE.Vector3();
+function stepRackSpin(dt) {
+  if (!rackSpin) return;
+  const a = rackSpin;
+  a.t += dt;
+  const u = THREE.MathUtils.clamp(a.t / RACK_SPIN_DURATION, 0, 1);
+  const e = -(Math.cos(Math.PI * u) - 1) / 2;                 // easeInOutSine: halus di awal dan akhir
+  _rackSpinV.copy(a.offset).applyAxisAngle(new THREE.Vector3(0, 1, 0), e * Math.PI * 2);
+  camera.position.copy(a.center).add(_rackSpinV);
+  controls.target.copy(a.center);
+  controls.update();
+  if (u >= 1) {
+    rackSpin = null;
+    camera.position.copy(a.center).add(a.offset);              // tepat kembali ke pose awal
+    controls.update();
+    if (a.onDone) a.onDone();
+  }
+}
+
 const RACK_CENTER_DURATION = 1.5;
 let rackCenter = null;   // { t, from:{pos,target}, to:{camPos,target,dist}, onDone }
 function startRackCenter(onDone) {
@@ -5614,7 +5698,7 @@ function updateRackCables(elapsed, duration) {
 // Kamera dikunci selama merakit (dan jeda): posisi awal keping dan rak sama-sama terikat pada pose kamera saat disiapkan.
 function syncRackCameraLock() {
   if (rack.group) rack.group.visible = assemblyPhase !== 'done';   // setelah selesai, rak (yang sudah kosong) disembunyikan
-  const want = rack.active && (assemblyPhase === 'playing' || assemblyPhase === 'paused' || !!rackCenter);
+  const want = rack.active && (assemblyPhase === 'playing' || assemblyPhase === 'paused' || !!rackCenter || !!rackSpin);
   if (want && !rack.locked) { rack.locked = true; rack.prevEnabled = controls.enabled; controls.enabled = false; }
   else if (!want && rack.locked) { rack.locked = false; controls.enabled = rack.prevEnabled; }
 }
@@ -6020,9 +6104,20 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   if (batchHintEl) batchHintEl.textContent = batchSize > 1
     ? `${batchSize} keping terpasang sekaligus: ±${Math.ceil(buildOrder.length / batchSize)} langkah untuk ${buildOrder.length} keping (satu per satu: ${buildOrder.length}).`
     : 'Satu per satu: tiap keping menunggu giliran. Pilih lebih banyak supaya beberapa keping terpasang bersamaan, atau Otomatis untuk model besar (1000+ keping).';
-  buildOrder.forEach((part, i) => {
-    entryByPart.get(part).delay = batchedDelay(i, batchSize);
-  });
+  if (batchSize > 1) {
+    const grouped = groupIndependentBatches(buildOrder, batchSize, { supportGraph, contactGraph, connectionAxisByPair, medianDim });
+    buildOrder = grouped.order;
+    buildOrder.forEach((part, i) => {
+      entryByPart.get(part).delay = grouped.slotDelay(i);
+    });
+    lastBatchGroups = grouped.groups;
+    if (batchHintEl) batchHintEl.textContent = `Hingga ${batchSize} keping sekaligus, hanya yang saling bebas (tidak bersentuhan) supaya tidak tembus: ${grouped.groups} langkah untuk ${buildOrder.length} keping.`;
+  } else {
+    lastBatchGroups = 0;
+    buildOrder.forEach((part, i) => {
+      entryByPart.get(part).delay = batchedDelay(i, batchSize);
+    });
+  }
   // Rak komponen: titik awal keping = sel rak; harus ditetapkan sebelum tetangga/arah pendekatan/jalur dihitung.
   if (rackStyleNow) setupRack(explodeParts, buildOrder, entryByPart);
 
@@ -6258,6 +6353,7 @@ function stopAssembly() {
   stopMusic();
   assemblyPhase = 'ready';
   rackCenter = null;
+  rackSpin = null;
   if (rack.active) { rack.cells.forEach((c) => { c.evIdx = 0; }); updateRack(0); updateRackCables(-1e9); }
   updatePlayPauseButton();
   setStatus('Dihentikan. Tekan "Mulai rakit" untuk merakit lagi.', 'ready');
@@ -8785,6 +8881,8 @@ function syncInstantSnapFlipAvailability() {
   if (rackHintEl) rackHintEl.style.display = isRackStyle() ? '' : 'none';
   const rackCableRowEl = document.getElementById('rackCableRow');
   if (rackCableRowEl) rackCableRowEl.style.display = isRackStyle() ? '' : 'none';
+  const rackSpinRowEl = document.getElementById('rackSpinRow');
+  if (rackSpinRowEl) rackSpinRowEl.style.display = isRackStyle() ? '' : 'none';
   const isInstant = !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).instantSnap;
   instantSnapFlipRowEl.style.display = isInstant ? '' : 'none';
   instantSnapFlipHintEl.style.display = isInstant ? '' : 'none';
@@ -11010,12 +11108,13 @@ function stepSimulation(dt, isRecordingStep) {
       }
 
       // Rak komponen: kamera dulu meluncur ke tengah, baru reveal (kalau menyala) mulai dari pose yang sudah di tengah.
-      if (rack.active) startRackCenter(startRevealSequence);
+      if (rack.active) startRackCenter(() => { if (rackSpinEl && rackSpinEl.checked) startRackSpin(startRevealSequence); else startRevealSequence(); });
       else startRevealSequence(); // "makeover" showcase — sweeps around the finished model
     }
   }
 
   stepRackCenter(dt);
+  stepRackSpin(dt);
   stepReveal(dt);
 
   // The turntable deliberately yields to the two camera motions that would compound with
