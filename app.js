@@ -5152,7 +5152,7 @@ const RACK_CABLE_POINTS = 22;
 const RACK_START_SCALE_DONE = 0.4;  // bagian terbang saat keping sudah berukuran asli
 const rack = {
   active: false, group: null, cells: [], plan: null, thumbs: new Map(), lines: [], badgeTex: null, panelTex: null,
-  locked: false, prevEnabled: true, camSig: '', D: 1, reps: new Map(), groundPrev: null,
+  locked: false, prevEnabled: true, camSig: '', D: 1, reps: new Map(), groundPrev: null, box: null,
 };
 const _rackV = new THREE.Vector3();
 const _rackV2 = new THREE.Vector3();
@@ -5260,6 +5260,7 @@ function rackDisposeThumbs() {
 }
 
 function clearRack() {
+  rackCenter = null;
   if (rack.group && rack.group.parent) rack.group.parent.remove(rack.group);
   rack.cells.forEach((c) => {
     if (c.panel) { c.panel.geometry.dispose(); c.panel.material.dispose(); }
@@ -5348,7 +5349,8 @@ function rackThumb(key, rep, scale) {
   return t;
 }
 
-function fitRackCamera(box, frac) {
+// Pose kamera (tanpa menerapkannya) yang membingkai `box` di sisa ruang kanan rak; frac = 0 berarti model di tengah penuh.
+function computeRackFit(box, frac) {
   // Seperti fitCameraToBoxTight tetapi tanpa putaran meja putar, dan model dibingkai di sisa ruang di kanan rak.
   const dirV = new THREE.Vector3(1, 0.7, 1).normalize();
   const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
@@ -5376,15 +5378,52 @@ function fitRackCamera(box, frac) {
   // geser: model tampil di tengah sisa ruang kanan (frac*hw ke kanan dari tengah layar)
   const hw = dist * tanH;
   const shift = right.clone().multiplyScalar(-frac * hw);
-  camera.position.copy(anchor).addScaledVector(dirV, dist).add(shift);
-  controls.target.copy(anchor).add(shift);
-  camera.near = Math.max(0.01, dist / 100);
-  camera.far = Math.max(dist * 20, SKY_RADIUS * 1.2);
+  return { camPos: anchor.clone().addScaledVector(dirV, dist).add(shift), target: anchor.clone().add(shift), dist };
+}
+
+function fitRackCamera(box, frac) {
+  const f = computeRackFit(box, frac);
+  camera.position.copy(f.camPos);
+  controls.target.copy(f.target);
+  camera.near = Math.max(0.01, f.dist / 100);
+  camera.far = Math.max(f.dist * 20, SKY_RADIUS * 1.2);
   camera.updateProjectionMatrix();
   controls.update();
   camera.updateMatrixWorld(true);
   targetZoomDistance = null;
-  return dist;
+  return f.dist;
+}
+
+// Setelah rakitan selesai, model bergeser dari sisa ruang di kanan rak ke TENGAH layar dan sedikit mendekat (kamera meluncur
+// halus), supaya hasil akhirnya jadi pusat perhatian. Reveal (kalau menyala) dimulai setelah ini selesai.
+const RACK_CENTER_DURATION = 1.5;
+let rackCenter = null;   // { t, from:{pos,target}, to:{camPos,target,dist}, onDone }
+function startRackCenter(onDone) {
+  if (!rack.active || !rack.box) { if (onDone) onDone(); return; }
+  rackCenter = {
+    t: 0, onDone,
+    from: { pos: camera.position.clone(), target: controls.target.clone() },
+    to: computeRackFit(rack.box, 0),
+  };
+}
+function stepRackCenter(dt) {
+  if (!rackCenter) return;
+  const a = rackCenter;
+  a.t += dt;
+  const u = THREE.MathUtils.clamp(a.t / RACK_CENTER_DURATION, 0, 1);
+  const e = u < 0.5 ? 4 * u * u * u : 1 - Math.pow(-2 * u + 2, 3) / 2;   // easeInOutCubic
+  camera.position.lerpVectors(a.from.pos, a.to.camPos, e);
+  controls.target.lerpVectors(a.from.target, a.to.target, e);
+  camera.near = Math.max(0.01, Math.min(camera.near, a.to.dist / 100));
+  camera.updateProjectionMatrix();
+  controls.update();
+  if (u >= 1) {
+    rackCenter = null;
+    camera.far = Math.max(a.to.dist * 20, SKY_RADIUS * 1.2);
+    camera.updateProjectionMatrix();
+    targetZoomDistance = null;
+    if (a.onDone) a.onDone();
+  }
 }
 
 /** Dipanggil dari prepareAssemblyCore setelah urutan rakit dan delay diketahui: membuat rak, jadwalnya, dan titik awal keping. */
@@ -5407,6 +5446,7 @@ function setupRack(entries, buildOrder, entryByPart) {
   fitRackCamera(box, lay.frac);
   const D = camera.position.distanceTo(controls.target);
   rack.D = D;
+  rack.box = box.clone();
   const hh = D * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
   const hw = hh * camera.aspect;
   const margin = 0.02 * 2 * hw;
@@ -5574,7 +5614,7 @@ function updateRackCables(elapsed, duration) {
 // Kamera dikunci selama merakit (dan jeda): posisi awal keping dan rak sama-sama terikat pada pose kamera saat disiapkan.
 function syncRackCameraLock() {
   if (rack.group) rack.group.visible = assemblyPhase !== 'done';   // setelah selesai, rak (yang sudah kosong) disembunyikan
-  const want = rack.active && (assemblyPhase === 'playing' || assemblyPhase === 'paused');
+  const want = rack.active && (assemblyPhase === 'playing' || assemblyPhase === 'paused' || !!rackCenter);
   if (want && !rack.locked) { rack.locked = true; rack.prevEnabled = controls.enabled; controls.enabled = false; }
   else if (!want && rack.locked) { rack.locked = false; controls.enabled = rack.prevEnabled; }
 }
@@ -5605,6 +5645,8 @@ async function prepareAssembly(root, parts = null, options = {}) {
 async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } = {}, gen = prepareGeneration) {
   const stale = () => gen !== prepareGeneration;
   const rackStyleNow = isRackStyle();
+  // Rak lama (dan kabelnya) hilang begitu persiapan baru dimulai; kalau tidak, keping lama yang masih terbang menggambar kabel di rak baru.
+  clearRack();
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
   stopMusic(); // a fresh prepare is a fresh take — don't let a previous run's track keep playing under it
   root.updateMatrixWorld(true);
@@ -6074,6 +6116,8 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
 
   explodeState = { elapsed: 0, useArc, arcHeight };
   assemblyPhase = 'ready';
+  // Rak baru mulai dari keadaan awal: tidak ada kabel tersisa dari keping lama yang sempat bergerak selama persiapan.
+  if (rack.active) { rack.cells.forEach((c) => { c.evIdx = 0; }); updateRack(0); updateRackCables(-1e9); }
   updatePlayPauseButton();
   if (reframeCamera && !rackStyleNow) {
     frameCameraToBoxAroundAnchor(combinedBox, center);
@@ -6213,6 +6257,7 @@ function stopAssembly() {
   renderer.shadowMap.needsUpdate = true; // parts snapped back — refresh, same reason as above
   stopMusic();
   assemblyPhase = 'ready';
+  rackCenter = null;
   if (rack.active) { rack.cells.forEach((c) => { c.evIdx = 0; }); updateRack(0); updateRackCables(-1e9); }
   updatePlayPauseButton();
   setStatus('Dihentikan. Tekan "Mulai rakit" untuk merakit lagi.', 'ready');
@@ -7901,7 +7946,33 @@ let captureLastTime = 0;
 const CAPTURE_TICK_SAMPLE_CAP = 4000;
 const captureTickIntervals = [];
 
-function startRecording() {
+// Rekaman TIDAK boleh dimulai sebelum rakitan siap: dulu MediaRecorder jalan dulu, lalu persiapan (analisis sambungan,
+// jalur terbang; bisa belasan detik di model besar) terjadi DI DALAM rekaman, jadi video diawali kanvas yang diam saat
+// layar menampilkan "memuat". Sekarang persiapan selesai dulu, baru merekam dan langsung merakit.
+let recordStarting = false;
+async function startRecording({ prepared = false } = {}) {
+  if (recordStarting) return;
+  // Audio harus dibuka SEKARANG, selagi masih di dalam klik pengguna: setelah await yang panjang izin gestur sudah habis.
+  ensureAudioUnlocked();
+  const phase = assemblyPhase;
+  const willRebuild = !prepared && ((phase === 'done' && autoAssembleOnRecordEl.checked) || (phase !== 'playing' && phase !== 'paused' && phase !== 'done'));
+  if (willRebuild) {
+    recordStarting = true;
+    recordToggleBtn.disabled = true;
+    recordToggleBtn.textContent = 'Menyiapkan...';
+    setStatus('Menyiapkan rakitan sebelum merekam...', 'loading');
+    try {
+      await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+    } finally {
+      recordStarting = false;
+      recordToggleBtn.disabled = false;
+      recordToggleBtn.textContent = 'Mulai rekam';
+    }
+  }
+  startRecordingNow({ rebuilt: willRebuild || prepared });
+}
+
+function startRecordingNow({ rebuilt = false } = {}) {
   // captureStream(fps) only *hints* at a target rate — the browser can still deliver
   // frames at uneven real-world intervals even when the average comes out fine, and
   // that unevenness is what actually reads as "patah-patah" once encoded and played
@@ -7987,9 +8058,11 @@ function startRecording() {
   if (assemblyPhase === 'paused') {
     playAssembly(); // resume in place, don't discard progress with a fresh rescatter
   } else if (assemblyPhase === 'done') {
-    if (autoAssembleOnRecordEl.checked) triggerConfiguredAssembly();
+    if (autoAssembleOnRecordEl.checked) {
+      if (rebuilt) playAssembly(); else triggerConfiguredAssembly();
+    }
   } else if (assemblyPhase !== 'playing') {
-    triggerConfiguredAssembly();
+    if (rebuilt) playAssembly(); else triggerConfiguredAssembly();
   }
 }
 
@@ -8259,8 +8332,8 @@ async function startReelsRecording() {
   // await ini, startRecording() di bawah mulai merekam SEBELUM keping sungguhan pindah ke
   // posisi sebarnya, jadi video dimulai dari pose lama/salah, bukan cuma "terasa lambat".
   await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
-  if (assembledModelBox) fitCameraToBoxTight(assembledModelBox);
-  startRecording();
+  if (assembledModelBox && !isRackStyle()) fitCameraToBoxTight(assembledModelBox);   // Rak komponen membingkai kameranya sendiri
+  startRecording({ prepared: true });
 }
 reelsBtn.addEventListener('click', startReelsRecording);
 
@@ -10936,10 +11009,13 @@ function stepSimulation(dt, isRecordingStep) {
         setStatus('Model dimuat. Siap direkam.', 'ready');
       }
 
-      startRevealSequence(); // "makeover" showcase — sweeps around the finished model
+      // Rak komponen: kamera dulu meluncur ke tengah, baru reveal (kalau menyala) mulai dari pose yang sudah di tengah.
+      if (rack.active) startRackCenter(startRevealSequence);
+      else startRevealSequence(); // "makeover" showcase — sweeps around the finished model
     }
   }
 
+  stepRackCenter(dt);
   stepReveal(dt);
 
   // The turntable deliberately yields to the two camera motions that would compound with
