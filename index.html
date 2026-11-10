@@ -634,8 +634,11 @@
             <option value="stepbystep">Step by Step</option>
             <option value="rain">Hujan (jatuh dari atas)</option>
             <option value="instant">Instant Snap (muncul di tempat)</option>
+            <option value="rack">Rak komponen (tarik dari rak)</option>
           </select>
         </div>
+        <div class="hint explain" id="rackHint" style="display:none;"><b>Rak komponen:</b> keping menunggu di rak (kisi) di sisi kiri layar, lengkap dengan penanda jumlah, lalu ditarik satu per satu dengan kabel ke tempatnya. Kamera dikunci selama merakit. Jumlah keping sekaligus dibatasi 8. Cocok untuk video 9:16.</div>
+        <label class="row" id="rackCableRow" style="display:none;" title="Benang tipis yang menghubungkan sel rak dengan keping yang sedang ditarik.">Tampilkan benang <input id="rackCable" type="checkbox" checked /></label>
         <label class="row" id="instantSnapFlipRow" style="display:none;">Efek putar sebelum terpasang <input id="instantSnapFlip" type="checkbox" /></label>
         <div class="hint explain" id="instantSnapFlipHint" style="display:none;">Part muncul dalam keadaan terbalik 180&deg; lalu berputar cepat ke posisi akhirnya, dibarengi efek "klik" yang sudah ada &mdash; bukan sekadar muncul diam di tempat.</div>
         <div class="field-row">
@@ -781,6 +784,8 @@
             <option value="1:1">1:1 Persegi</option>
           </select>
         </div>
+        <label class="row" title="Menunda suara pada FILE rekaman supaya jatuh tepat di frame keping terpasang. Suara yang kamu dengar saat merekam tidak ditunda. Naikkan bila di hasil rekaman suara terdengar lebih dulu dari gambar, turunkan bila suara terlambat.">Sinkron suara rekam <input id="recordAudioOffset" type="range" min="0" max="0.6" step="0.01" value="0.08" style="flex:1; margin:0 6px;" /> <span id="recordAudioOffsetLabel" style="min-width:48px;text-align:right;">80 ms</span></label>
+        <div class="hint explain">Kalau di hasil rekaman suara terdengar <b>terlambat</b> dari gambar, geser ke kiri (makin kecil); kalau suara <b>lebih dulu</b>, geser ke kanan. Pengaturannya tersimpan di browser ini.</div>
         <label class="row"><input id="autoAssembleOnRecord" type="checkbox" /> Kaitkan rakit &amp; rekam</label>
         <div class="hint explain">Dicentang: menekan "Mulai rakit" langsung merekam, dan menekan "Mulai rekam" saat model sudah jadi akan merakit ulang dari awal. Tidak dicentang: merekam model yang sudah jadi langsung merekam apa adanya &mdash; berguna untuk memutar kamera, mode gerak, atau sapuan reveal. Model yang masih terurai tetap mulai dirakit, apa pun setelannya.</div>
         <button id="recordToggle" class="btn-primary">Mulai rekam</button>

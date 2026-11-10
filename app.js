@@ -403,6 +403,9 @@ const BUILD_STYLE_PRESETS = {
   // di atas model sejak awal - awan keping di langit yang terpotong tepi bingkai - padahal hujan
   // mestinya muncul lalu jatuh. Jarak jatuhnya juga dipendekkan (lihat computeRainLayout).
   rain: { pieceSpeed: 0.38, overlap: 0.1, cameraFollow: false, scatterLayout: 'rain', orderBy: 'height', easing: 'gravity', hideUntilTurn: true },
+  // Rak komponen: keping menunggu di rak (kisi) di sisi layar, ditarik satu per satu dengan kabel ke tempatnya. Mode baru,
+  // tidak mengubah mode lain. Posisi awal tiap keping diatur oleh setupRack() setelah urutan rakit diketahui.
+  rack: { pieceSpeed: 0.7, overlap: 0.1, cameraFollow: false, scatterLayout: 'rack', hideUntilTurn: true, rack: true },
   // No flight at all: each part is simply absent until its turn, then present at its finished
   // pose with a click. Every defect this project has spent its time on — pieces passing
   // through the build, arriving from an impossible side, tumbling as they land — is a property
@@ -2186,6 +2189,7 @@ const LAYOUT_FNS = {
   rain: computeRainLayout,
   neat: computeNeatRingLayout,
   instant: computeInstantLayout,
+  rack: computeInstantLayout,   // titik awal sementara; setupRack() menggantinya dengan posisi sel rak
 };
 
 function resolveLayoutOverlaps(parts, layout, iterations = 30) {
@@ -5120,14 +5124,459 @@ function buildArcLengthTables(entries, presnapScale) {
 const BATCH_STAGGER_RATIO = 0.05;   // x durasi terbang per keping
 const AUTO_BATCH_PARTS_PER_STEP = 120;
 const AUTO_BATCH_MAX = 16;
+const RACK_MAX_BATCH = 8;   // rak punya sel terbatas: satu kelompok tidak boleh memuat lebih banyak jenis daripada sel
 function resolveBatchSize(partCount) {
   const v = batchSizeEl ? batchSizeEl.value : '1';
-  if (v === 'auto') return THREE.MathUtils.clamp(Math.round(partCount / AUTO_BATCH_PARTS_PER_STEP), 1, AUTO_BATCH_MAX);
-  return Math.max(1, parseInt(v, 10) || 1);
+  let n;
+  if (v === 'auto') n = THREE.MathUtils.clamp(Math.round(partCount / AUTO_BATCH_PARTS_PER_STEP), 1, AUTO_BATCH_MAX);
+  else n = Math.max(1, parseInt(v, 10) || 1);
+  return isRackStyle() ? Math.min(n, RACK_MAX_BATCH) : n;
 }
 /** Waktu mulai keping ke-i (0, 1, 2, ...) dalam urutan rakit; `base` = waktu mulai kelompok pertama. */
 function batchedDelay(i, batch, base = 0) {
   return base + Math.floor(i / batch) * (perPartDuration - sequentialOverlap) + (i % batch) * perPartDuration * BATCH_STAGGER_RATIO;
+}
+
+// ================================================================ Gaya "Rak komponen"
+// Rak berisi sel-sel (kisi) di sisi kiri layar, tiap sel satu JENIS keping (nomor part + warna) dengan penanda jumlah.
+// Keping yang dipasang ditarik keluar dari selnya (membesar ke ukuran aslinya), terhubung ke sel lewat kabel lengkung, lalu
+// terbang ke tempatnya. Rak berisi jendela bergulir: hanya jenis yang paling dekat dipakai; sel yang habis dikosongkan lalu diisi
+// jenis berikutnya di tempat yang sama. Rak digambar DI DALAM adegan 3D (anak kamera) supaya ikut terekam dari kanvas.
+const rackCableEl = document.getElementById('rackCable');
+const isRackStyle = () => !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).rack;
+const RACK_FADE_IN = 0.28;
+const RACK_LOAD_LEAD = 0.45;        // detik: jenis baru dimuat ke sel sebelum keping pertamanya ditarik
+const RACK_REFILL_DELAY = 0.3;      // detik: jeda sel kosong sebelum diisi ulang
+const RACK_CABLE_FADE_START = 0.4;  // bagian terbang (0..1) tempat kabel mulai memudar
+const RACK_CABLE_POINTS = 22;
+const RACK_START_SCALE_DONE = 0.4;  // bagian terbang saat keping sudah berukuran asli
+const rack = {
+  active: false, group: null, cells: [], plan: null, thumbs: new Map(), lines: [], badgeTex: null, panelTex: null,
+  locked: false, prevEnabled: true, camSig: '', D: 1, reps: new Map(), groundPrev: null,
+};
+const _rackV = new THREE.Vector3();
+const _rackV2 = new THREE.Vector3();
+const _rackQ = new THREE.Quaternion();
+const RACK_FLIP = new THREE.Quaternion(1, 0, 0, 0);                      // putaran 180 derajat di X: sumbu Y-bawah LDraw
+const RACK_ISO = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.5, -0.6, 0, 'XYZ'));   // miring seperti katalog
+
+function rackKeyOf(part) {
+  if (part.userData.rackKey) return part.userData.rackKey;
+  let col = '';
+  part.traverse((n) => {
+    if (col || !n.isMesh || !n.material) return;
+    const m = Array.isArray(n.material) ? n.material[0] : n.material;
+    if (m && m.color) col = m.color.getHexString();
+  });
+  const key = `${String((part.userData && part.userData.fileName) || part.name).toLowerCase()}|${col}`;
+  part.userData.rackKey = key;
+  return key;
+}
+
+function rackLayoutFor(aspect, uniqueCount) {
+  let frac; let cols; let maxRows;
+  if (aspect < 0.8) { frac = 0.37; cols = 3; maxRows = 7; }
+  else if (aspect < 1.35) { frac = 0.33; cols = 3; maxRows = 5; }
+  else { frac = 0.25; cols = 2; maxRows = 6; }
+  const n = Math.min(uniqueCount, cols * maxRows);
+  return { frac, cols, maxRows, n, rows: Math.max(1, Math.ceil(n / cols)) };
+}
+
+// Jadwal isi rak: urutan keping (build order) + waktu mulai tiap keping -> untuk tiap sel daftar peristiwa {t, key|null}.
+// Sel yang habis dikosongkan lalu diisi jenis berikutnya yang belum ada di rak; bila jenis yang dibutuhkan tidak ada di rak
+// sementara semua sel penuh, jenis yang paling lama baru dipakai lagi digeser keluar (Belady).
+function planRack(order, delays, cellCount) {
+  const seq = order.map(rackKeyOf);
+  const uses = new Map();
+  seq.forEach((k, i) => { if (!uses.has(k)) uses.set(k, []); uses.get(k).push(i); });
+  const total = new Map([...uses].map(([k, a]) => [k, a.length]));
+  const remaining = new Map(total);
+  const ptr = new Map([...uses.keys()].map((k) => [k, 0]));
+  const nextUse = (k, i) => {
+    const a = uses.get(k);
+    let p = ptr.get(k);
+    while (p < a.length && a[p] <= i) p++;
+    ptr.set(k, p);
+    return p < a.length ? a[p] : Infinity;
+  };
+  const cells = Array.from({ length: cellCount }, () => ({ events: [{ t: -Infinity, key: null }], key: null, lastPull: -Infinity }));
+  const inCell = new Map();
+  const place = (cellIdx, key, t) => {
+    cells[cellIdx].events.push({ t, key });
+    cells[cellIdx].key = key;
+    inCell.set(key, cellIdx);
+  };
+  // isi awal: jenis pertama-dipakai paling awal
+  let filled = 0;
+  for (let i = 0; i < seq.length && filled < cellCount; i++) {
+    if (!inCell.has(seq[i])) { place(filled, seq[i], -Infinity); filled++; }
+  }
+  const pulls = new Map([...uses.keys()].map((k) => [k, []]));
+  const cellOfIndex = new Array(order.length);
+  for (let i = 0; i < seq.length; i++) {
+    const key = seq[i];
+    const delay = delays[i];
+    if (!inCell.has(key)) {
+      // sel kosong lebih dulu, kalau tidak ada: jenis yang paling jauh dipakai lagi
+      let victim = cells.findIndex((c) => c.key === null);
+      if (victim < 0) {
+        let far = -1;
+        cells.forEach((c, idx) => {
+          const nu = nextUse(c.key, i);
+          if (nu > far) { far = nu; victim = idx; }
+        });
+        inCell.delete(cells[victim].key);
+      }
+      place(victim, key, Math.max(delay - RACK_LOAD_LEAD, cells[victim].lastPull + 0.04));
+    }
+    const c = inCell.get(key);
+    cellOfIndex[i] = c;
+    pulls.get(key).push(delay);
+    cells[c].lastPull = Math.max(cells[c].lastPull, delay);
+    remaining.set(key, remaining.get(key) - 1);
+    if (remaining.get(key) === 0) {
+      // keping terakhir jenis ini: selnya kosong seketika, lalu diisi jenis berikutnya yang belum ada di rak
+      cells[c].events.push({ t: delay + 0.02, key: null });
+      cells[c].key = null;
+      inCell.delete(key);
+      for (let j = i + 1; j < seq.length; j++) {
+        if (inCell.has(seq[j]) || remaining.get(seq[j]) === 0) continue;
+        const tLoad = Math.max(delay + 0.02, Math.min(delay + RACK_REFILL_DELAY, delays[j] - RACK_LOAD_LEAD * 0.55));
+        place(c, seq[j], tLoad);
+        break;
+      }
+    }
+  }
+  return { cells, pulls, total, cellOfIndex, seq };
+}
+
+function rackDisposeThumbs() {
+  rack.thumbs.forEach((t) => {
+    t.group.traverse((n) => {
+      if (n.material) (Array.isArray(n.material) ? n.material : [n.material]).forEach((m) => m.dispose());
+    });
+  });
+  rack.thumbs.clear();
+}
+
+function clearRack() {
+  if (rack.group && rack.group.parent) rack.group.parent.remove(rack.group);
+  rack.cells.forEach((c) => {
+    if (c.panel) { c.panel.geometry.dispose(); c.panel.material.dispose(); }
+    if (c.badge) c.badge.material.dispose();
+  });
+  rackDisposeThumbs();
+  if (rack.groundPrev) {
+    groundMat.depthWrite = rack.groundPrev.depthWrite;
+    ground.renderOrder = rack.groundPrev.order;
+    rack.groundPrev = null;
+  }
+  rack.lines.forEach((l) => { if (l.parent) l.parent.remove(l); l.geometry.dispose(); l.material.dispose(); });
+  rack.lines = [];
+  rack.cells.forEach((c) => { if (c.badgeTex) c.badgeTex.dispose(); });
+  rack.cells = [];
+  rack.group = null;
+  rack.plan = null;
+  rack.active = false;
+  syncRackCameraLock();
+}
+
+function makePanelTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const r = 14;
+  g.beginPath();
+  g.roundRect ? g.roundRect(5, 5, 118, 118, r) : g.rect(5, 5, 118, 118);
+  g.fillStyle = 'rgba(255,255,255,0.58)';
+  g.fill();
+  g.lineWidth = 3;
+  g.strokeStyle = 'rgba(40,46,60,0.22)';
+  g.stroke();
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
+function drawBadge(cell, count) {
+  if (cell.badgeCount === count) return;
+  cell.badgeCount = count;
+  const cv = cell.badgeCanvas;
+  const g = cv.getContext('2d');
+  g.clearRect(0, 0, cv.width, cv.height);
+  if (count < 2) { cell.badgeTex.needsUpdate = true; cell.badge.visible = false; return; }
+  g.fillStyle = 'rgba(30,36,50,0.88)';
+  g.beginPath();
+  g.roundRect ? g.roundRect(4, 4, cv.width - 8, cv.height - 8, 20) : g.rect(4, 4, cv.width - 8, cv.height - 8);
+  g.fill();
+  g.fillStyle = '#fff';
+  g.font = 'bold 44px system-ui, sans-serif';
+  g.textAlign = 'center';
+  g.textBaseline = 'middle';
+  g.fillText(`\u00d7${count}`, cv.width / 2, cv.height / 2 + 2);
+  cell.badgeTex.needsUpdate = true;
+  cell.badge.visible = true;
+}
+
+function rackThumb(key, rep, scale) {
+  let t = rack.thumbs.get(key);
+  if (t) return t;
+  const group = new THREE.Group();
+  const clone = rep.clone(true);
+  clone.position.set(0, 0, 0);
+  clone.quaternion.identity();
+  clone.scale.set(1, 1, 1);
+  clone.visible = true;
+  clone.traverse((n) => {
+    n.visible = n.visible !== false;
+    n.castShadow = false;
+    n.receiveShadow = false;
+    n.frustumCulled = false;
+    if (n.material) {
+      const cl = (m) => { const c = m.clone(); c.polygonOffset = true; c.polygonOffsetFactor = 3; c.polygonOffsetUnits = 3; return c; };
+      n.material = Array.isArray(n.material) ? n.material.map(cl) : cl(n.material);
+    }
+  });
+  const lb = getLocalBoundingBox(rep);
+  const centre = lb.isEmpty() ? new THREE.Vector3() : lb.getCenter(new THREE.Vector3());
+  clone.position.copy(centre).negate();
+  group.add(clone);
+  group.quaternion.copy(RACK_ISO).multiply(RACK_FLIP);
+  group.scale.setScalar(scale);
+  t = { group, scale };
+  rack.thumbs.set(key, t);
+  return t;
+}
+
+function fitRackCamera(box, frac) {
+  // Seperti fitCameraToBoxTight tetapi tanpa putaran meja putar, dan model dibingkai di sisa ruang di kanan rak.
+  const dirV = new THREE.Vector3(1, 0.7, 1).normalize();
+  const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const tanH = tanV * camera.aspect;
+  const forward = dirV.clone().negate();
+  const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
+  const up = new THREE.Vector3().crossVectors(right, forward).normalize();
+  const fillW = Math.max(0.3, (1 - frac) * 0.95);
+  const fillH = 0.78;
+  const pts = BOX_CORNER_OFFSETS.map(([fx, fy, fz]) => new THREE.Vector3(fx ? box.max.x : box.min.x, fy ? box.max.y : box.min.y, fz ? box.max.z : box.min.z));
+  const center = box.getCenter(new THREE.Vector3());
+  let minX = Infinity; let maxX = -Infinity; let minY = Infinity; let maxY = -Infinity;
+  pts.forEach((q) => {
+    const rel = q.clone().sub(center);
+    const x = rel.dot(right); const y = rel.dot(up);
+    minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y);
+  });
+  const anchor = center.clone().addScaledVector(right, (minX + maxX) / 2).addScaledVector(up, (minY + maxY) / 2);
+  let dist = 0.001;
+  pts.forEach((q) => {
+    const rel = q.clone().sub(anchor);
+    const sd = -rel.dot(forward);
+    dist = Math.max(dist, sd + Math.abs(rel.dot(right)) / (tanH * fillW), sd + Math.abs(rel.dot(up)) / (tanV * fillH));
+  });
+  // geser: model tampil di tengah sisa ruang kanan (frac*hw ke kanan dari tengah layar)
+  const hw = dist * tanH;
+  const shift = right.clone().multiplyScalar(-frac * hw);
+  camera.position.copy(anchor).addScaledVector(dirV, dist).add(shift);
+  controls.target.copy(anchor).add(shift);
+  camera.near = Math.max(0.01, dist / 100);
+  camera.far = Math.max(dist * 20, SKY_RADIUS * 1.2);
+  camera.updateProjectionMatrix();
+  controls.update();
+  camera.updateMatrixWorld(true);
+  targetZoomDistance = null;
+  return dist;
+}
+
+/** Dipanggil dari prepareAssemblyCore setelah urutan rakit dan delay diketahui: membuat rak, jadwalnya, dan titik awal keping. */
+function setupRack(entries, buildOrder, entryByPart) {
+  clearRack();
+  if (!camera.parent) scene.add(camera);
+  // Sel rak bagian bawah bisa berada di bawah bidang lantai (kamera menunduk). Lantai tidak menulis kedalaman dan digambar lebih
+  // dulu supaya keping dan gambar rak di bawah garis lantai tetap terlihat, bukan tertutup lantai.
+  rack.groundPrev = { depthWrite: groundMat.depthWrite, order: ground.renderOrder };
+  groundMat.depthWrite = false;
+  ground.renderOrder = -5;
+  const delays = buildOrder.map((part) => entryByPart.get(part).delay);
+  const uniqueKeys = new Set(buildOrder.map(rackKeyOf));
+  const lay = rackLayoutFor(camera.aspect, uniqueKeys.size);
+
+  // kotak dunia seluruh model (pose rakitan) -> kamera tetap
+  const box = new THREE.Box3();
+  entries.forEach((e) => { if (e.restBoxUsable !== false && e.restWorldBox && !e.restWorldBox.isEmpty()) box.union(e.restWorldBox); });
+  if (box.isEmpty()) box.setFromObject(model);
+  fitRackCamera(box, lay.frac);
+  const D = camera.position.distanceTo(controls.target);
+  rack.D = D;
+  const hh = D * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const hw = hh * camera.aspect;
+  const margin = 0.02 * 2 * hw;
+  const cell = Math.min((2 * hw * lay.frac - margin) / lay.cols, (2 * hh * 0.92) / lay.rows, (2 * hh) / 5.5);
+  const left = -hw + margin;
+  const topY = (lay.rows * cell) / 2 - cell / 2;
+  const slots = Array.from({ length: lay.n }, (_, i) => ({
+    x: left + cell * ((i % lay.cols) + 0.5),
+    y: topY - cell * Math.floor(i / lay.cols),
+  }));
+
+  const plan = planRack(buildOrder, delays, lay.n);
+  rack.plan = plan;
+
+  // --- adegan rak (anak kamera) ---
+  rack.group = new THREE.Group();
+  rack.group.renderOrder = 900;
+  rack.panelTex = rack.panelTex || makePanelTexture();
+  rack.cells = slots.map((slot, i) => {
+    const holder = new THREE.Group();
+    holder.position.set(slot.x, slot.y, -D);
+    rack.group.add(holder);
+    const panel = new THREE.Mesh(new THREE.PlaneGeometry(cell * 0.96, cell * 0.96), new THREE.MeshBasicMaterial({
+      map: rack.panelTex, transparent: true, depthWrite: false, toneMapped: false,
+    }));
+    panel.position.z = -D * 0.02;
+    panel.renderOrder = 900;
+    holder.add(panel);
+    const badgeCanvas = document.createElement('canvas');
+    badgeCanvas.width = 112; badgeCanvas.height = 64;
+    const badgeTex = new THREE.CanvasTexture(badgeCanvas);
+    badgeTex.colorSpace = THREE.SRGBColorSpace;
+    const badge = new THREE.Sprite(new THREE.SpriteMaterial({ map: badgeTex, transparent: true, depthTest: false, depthWrite: false, toneMapped: false }));
+    badge.scale.set(cell * 0.36, cell * 0.36 * (64 / 112), 1);
+    badge.position.set(cell * 0.3, -cell * 0.34, D * 0.02);
+    badge.renderOrder = 920;
+    badge.visible = false;
+    holder.add(badge);
+    const content = new THREE.Group();   // skala masuk/keluar jenis di sel
+    holder.add(content);
+    return { slot, holder, content, badge, panel, badgeCanvas, badgeTex, badgeCount: -1, shown: null, evIdx: 0 };
+  });
+  camera.add(rack.group);
+
+  // kabel: kolam garis (dunia)
+  const poolSize = Math.max(24, lay.n * 2);
+  for (let i = 0; i < poolSize; i++) {
+    const geo = new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array(RACK_CABLE_POINTS * 3), 3));
+    const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0x5f6778, transparent: true, depthTest: false, depthWrite: false }));
+    line.frustumCulled = false;
+    line.renderOrder = 905;
+    line.visible = false;
+    scene.add(line);
+    rack.lines.push(line);
+  }
+
+  // --- titik awal tiap keping = pusat selnya, dengan arah dan ukuran gambar rak ---
+  const camQ = camera.getWorldQuaternion(new THREE.Quaternion());
+  const wq = camQ.clone().multiply(RACK_ISO).multiply(RACK_FLIP);   // arah dunia yang diinginkan
+  buildOrder.forEach((part, i) => {
+    const e = entryByPart.get(part);
+    const cellIdx = plan.cellOfIndex[i];
+    const slot = slots[cellIdx];
+    const lb = getLocalBoundingBox(part);
+    const size = lb.isEmpty() ? new THREE.Vector3(1, 1, 1) : lb.getSize(new THREE.Vector3());
+    const centre = lb.isEmpty() ? new THREE.Vector3() : lb.getCenter(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z, 1e-3);
+    const s0 = THREE.MathUtils.clamp((0.62 * cell) / maxDim, 0.05, 14);
+    const cellWorld = new THREE.Vector3(slot.x, slot.y, -D).applyMatrix4(camera.matrixWorld);
+    // asal bagian = pusat kotaknya dikurangi offset (diputar ke arah dunia dan diskalakan)
+    const origin = cellWorld.clone().sub(centre.clone().multiplyScalar(s0).applyQuaternion(wq));
+    const parentQ = e.parentWorldQuat;
+    e.fromQuat = parentQ.clone().invert().multiply(wq);
+    e.restWorldFromPos = origin.clone();
+    e.fromPos = origin.clone().applyMatrix4(e.invParent);
+    e.scatterWorldBox = new THREE.Box3();   // kosong: keping yang menunggu tersembunyi, bukan penghalang
+    e.rackCell = cellIdx;
+    e.rackCellWorld = cellWorld;
+    e.rackScale0 = s0;
+    e.rackLocalCenter = centre;
+    // gambar di rak (dibuat saat dibutuhkan)
+    e.rackThumbScale = s0;
+  });
+  // wakil tiap jenis untuk gambar rak
+  rack.reps = new Map();
+  buildOrder.forEach((part, i) => { if (!rack.reps.has(plan.seq[i])) rack.reps.set(plan.seq[i], { part, scale: entryByPart.get(part).rackScale0 }); });
+  rack.active = true;
+  rack.camSig = rackCameraSig();
+  updateRack(0);
+}
+
+const rackCameraSig = () => `${camera.position.toArray().map((v) => v.toFixed(3))}|${controls.target.toArray().map((v) => v.toFixed(3))}|${camera.aspect.toFixed(4)}`;
+const rackCameraMoved = () => rack.active && rack.camSig !== rackCameraSig();
+
+function easeOutBack(x) {
+  const c1 = 1.5; const c3 = c1 + 1;
+  return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+}
+
+function updateRack(elapsed) {
+  if (!rack.active || !rack.group) return;
+  rack.group.visible = assemblyPhase !== 'done';
+  const plan = rack.plan;
+  const pullsDone = (key) => {
+    const a = plan.pulls.get(key);
+    let lo = 0; let hi = a.length;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (a[mid] <= elapsed) lo = mid + 1; else hi = mid; }
+    return lo;
+  };
+  rack.cells.forEach((cell, i) => {
+    const evs = plan.cells[i].events;
+    let idx = cell.evIdx;
+    while (idx + 1 < evs.length && evs[idx + 1].t <= elapsed) idx++;
+    while (idx > 0 && evs[idx].t > elapsed) idx--;
+    cell.evIdx = idx;
+    const ev = evs[idx];
+    const key = ev.key;
+    if (cell.shown !== key) {
+      while (cell.content.children.length) cell.content.remove(cell.content.children[0]);
+      cell.shown = key;
+      if (key) {
+        const rep = rack.reps.get(key);
+        if (rep) cell.content.add(rackThumb(key, rep.part, rep.scale).group);
+      }
+    }
+    if (!key) { cell.content.visible = false; drawBadge(cell, 0); return; }
+    const age = elapsed - ev.t;
+    const sc = ev.t === -Infinity ? 1 : easeOutBack(THREE.MathUtils.clamp(age / RACK_FADE_IN, 0, 1));
+    cell.content.visible = true;
+    cell.content.scale.setScalar(Math.max(0.001, sc));
+    drawBadge(cell, plan.total.get(key) - pullsDone(key));
+  });
+}
+
+function updateRackCables(elapsed, duration) {
+  if (!rack.active) return;
+  if (rackCableEl && !rackCableEl.checked) { rack.lines.forEach((l) => { l.visible = false; }); return; }   // opsi: tanpa benang
+  let used = 0;
+  explodeParts.forEach((e) => {
+    if (!e.rackCellWorld) return;
+    const t = (elapsed - e.delay) / (perPartDuration * (e.durationScale || 1));
+    if (t <= 0 || t >= 0.92 || used >= rack.lines.length) return;
+    const line = rack.lines[used++];
+    e.part.updateWorldMatrix(true, false);
+    _rackV.copy(e.rackLocalCenter).applyMatrix4(e.part.matrixWorld);          // pusat keping sekarang (dunia)
+    const a = e.rackCellWorld;
+    const L = a.distanceTo(_rackV);
+    _rackV2.copy(a).lerp(_rackV, 0.5);
+    _rackV2.y -= L * 0.2;                                                    // kabel menjuntai
+    const pos = line.geometry.attributes.position.array;
+    for (let k = 0; k < RACK_CABLE_POINTS; k++) {
+      const u = k / (RACK_CABLE_POINTS - 1);
+      const w0 = (1 - u) * (1 - u); const w1 = 2 * (1 - u) * u; const w2 = u * u;
+      pos[k * 3] = w0 * a.x + w1 * _rackV2.x + w2 * _rackV.x;
+      pos[k * 3 + 1] = w0 * a.y + w1 * _rackV2.y + w2 * _rackV.y;
+      pos[k * 3 + 2] = w0 * a.z + w1 * _rackV2.z + w2 * _rackV.z;
+    }
+    line.geometry.attributes.position.needsUpdate = true;
+    line.material.opacity = 1 - THREE.MathUtils.smoothstep(t, RACK_CABLE_FADE_START, 0.92);
+    line.visible = true;
+  });
+  for (let k = used; k < rack.lines.length; k++) rack.lines[k].visible = false;
+}
+
+// Kamera dikunci selama merakit (dan jeda): posisi awal keping dan rak sama-sama terikat pada pose kamera saat disiapkan.
+function syncRackCameraLock() {
+  if (rack.group) rack.group.visible = assemblyPhase !== 'done';   // setelah selesai, rak (yang sudah kosong) disembunyikan
+  const want = rack.active && (assemblyPhase === 'playing' || assemblyPhase === 'paused');
+  if (want && !rack.locked) { rack.locked = true; rack.prevEnabled = controls.enabled; controls.enabled = false; }
+  else if (!want && rack.locked) { rack.locked = false; controls.enabled = rack.prevEnabled; }
 }
 
 const PREPARE_OVERLAY_MIN_PARTS = 120;
@@ -5155,6 +5604,7 @@ async function prepareAssembly(root, parts = null, options = {}) {
 
 async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } = {}, gen = prepareGeneration) {
   const stale = () => gen !== prepareGeneration;
+  const rackStyleNow = isRackStyle();
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
   stopMusic(); // a fresh prepare is a fresh take — don't let a previous run's track keep playing under it
   root.updateMatrixWorld(true);
@@ -5219,7 +5669,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // Instant snap joins rain in skipping both: its parts are already at their final poses, and
   // separating them from each other or pushing them clear of the build would move them off the
   // very spots they are supposed to appear at.
-  if (layoutKey !== 'rain' && layoutKey !== 'instant') {
+  if (layoutKey !== 'rain' && layoutKey !== 'instant' && layoutKey !== 'rack') {
     resolveLayoutOverlaps(targetParts, layout);
     // After spacing the pile out, make sure none of it ended up standing in the build
     // zone. Runs last on purpose: resolveLayoutOverlaps only separates pieces from each
@@ -5523,6 +5973,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   }
   lastUnattachedPlacements = unattachedPlacements;
   lastAssemblyConflicts = [];
+  if (!rackStyleNow) clearRack();
   const batchSize = resolveBatchSize(buildOrder.length);
   if (batchHintEl) batchHintEl.textContent = batchSize > 1
     ? `${batchSize} keping terpasang sekaligus: ±${Math.ceil(buildOrder.length / batchSize)} langkah untuk ${buildOrder.length} keping (satu per satu: ${buildOrder.length}).`
@@ -5530,6 +5981,8 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   buildOrder.forEach((part, i) => {
     entryByPart.get(part).delay = batchedDelay(i, batchSize);
   });
+  // Rak komponen: titik awal keping = sel rak; harus ditetapkan sebelum tetangga/arah pendekatan/jalur dihitung.
+  if (rackStyleNow) setupRack(explodeParts, buildOrder, entryByPart);
 
   // The axis this piece is actually joined along, taken from its mating with whichever
   // neighbour is placed EARLIEST. That is the join it has to be seated onto: by the time this
@@ -5622,7 +6075,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   explodeState = { elapsed: 0, useArc, arcHeight };
   assemblyPhase = 'ready';
   updatePlayPauseButton();
-  if (reframeCamera) {
+  if (reframeCamera && !rackStyleNow) {
     frameCameraToBoxAroundAnchor(combinedBox, center);
   }
   // Request an immediate refresh after the batch transform so the next frame cannot
@@ -5709,6 +6162,8 @@ function refreshFollowParams() {
 // --- Playback transport (play / pause / restart / stop) ---
 async function playAssembly() {
   if (!model || !explodeParts.length) return;
+  // Rak komponen terikat pada pose kamera saat disiapkan; kamera yang sudah digeser = siapkan ulang dulu.
+  if (assemblyPhase === 'ready' && rackCameraMoved()) await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   if (assemblyPhase === 'done' || assemblyPhase === 'idle') {
     // DITUNGGU, bukan fire-and-forget: prepareAssembly() sekarang async (lihat alasannya di
     // komentar GRAPH_YIELD_PART_THRESHOLD) - tanpa await ini, baris-baris SETELAH blok if ini
@@ -5758,6 +6213,7 @@ function stopAssembly() {
   renderer.shadowMap.needsUpdate = true; // parts snapped back — refresh, same reason as above
   stopMusic();
   assemblyPhase = 'ready';
+  if (rack.active) { rack.cells.forEach((c) => { c.evIdx = 0; }); updateRack(0); updateRackCables(-1e9); }
   updatePlayPauseButton();
   setStatus('Dihentikan. Tekan "Mulai rakit" untuk merakit lagi.', 'ready');
 }
@@ -5828,7 +6284,20 @@ const recordingAudioQueue = [];
 // Chromium's canvas/video pipeline commonly trails Web Audio. Keep recorded audio
 // behind the visual event by a small, explicit amount. This applies only to the
 // recording track; the sound heard while previewing remains immediate.
-const RECORDING_AUDIO_DELAY_SECONDS = 0.35;
+//
+// Dulu tetap 0,35 detik (Agustus 2026), disetel waktu rekaman masih WebM dan audio dilepas sebelum frame-nya dikirim.
+// Sejak audio dilepas SETELAH frame dikirim (flushRecordingAudioQueue) dan format beralih ke MP4/AAC, angka itu jadi
+// kompensasi ganda dan suara di file terdengar terlambat. Sekarang bawaannya kecil dan bisa disetel pengguna
+// (slider "Sinkron suara rekam"), karena selisih sebenarnya berbeda per komputer.
+const RECORDING_AUDIO_OFFSET_KEY = 'viewerRecAudioOffset';
+const RECORDING_AUDIO_OFFSET_DEFAULT = 0.08;
+let recordingAudioDelaySeconds = (() => {
+  try {
+    const v = parseFloat(localStorage.getItem(RECORDING_AUDIO_OFFSET_KEY));
+    return Number.isFinite(v) ? Math.min(0.6, Math.max(0, v)) : RECORDING_AUDIO_OFFSET_DEFAULT;
+  } catch { return RECORDING_AUDIO_OFFSET_DEFAULT; }
+})();
+let musicRecordingDelay = null;   // DelayNode: musik di file rekaman ikut ditunda sebesar yang sama dengan suara klik
 
 function getAudioContext() {
   if (!audioCtx) {
@@ -5841,9 +6310,27 @@ function getAudioContext() {
     musicGain = audioCtx.createGain();
     musicGain.gain.value = parseFloat(musicVolumeEl.value);
     musicGain.connect(audioCtx.destination);
-    musicGain.connect(audioDestination);
+    // Jalur rekaman musik lewat penundaan yang sama dengan suara klik, supaya keduanya tetap sejajar di file.
+    musicRecordingDelay = audioCtx.createDelay(1);
+    musicRecordingDelay.delayTime.value = recordingAudioDelaySeconds;
+    musicGain.connect(musicRecordingDelay);
+    musicRecordingDelay.connect(audioDestination);
   }
   return audioCtx;
+}
+
+const recordAudioOffsetEl = document.getElementById('recordAudioOffset');
+const recordAudioOffsetLabelEl = document.getElementById('recordAudioOffsetLabel');
+if (recordAudioOffsetEl) {
+  recordAudioOffsetEl.value = String(recordingAudioDelaySeconds);
+  const showOffset = () => { recordAudioOffsetLabelEl.textContent = `${Math.round(recordingAudioDelaySeconds * 1000)} ms`; };
+  showOffset();
+  recordAudioOffsetEl.addEventListener('input', () => {
+    recordingAudioDelaySeconds = Math.min(0.6, Math.max(0, parseFloat(recordAudioOffsetEl.value) || 0));
+    if (musicRecordingDelay) musicRecordingDelay.delayTime.value = recordingAudioDelaySeconds;
+    showOffset();
+    try { localStorage.setItem(RECORDING_AUDIO_OFFSET_KEY, String(recordingAudioDelaySeconds)); } catch { /* penyimpanan tidak tersedia */ }
+  });
 }
 
 function ensureAudioUnlocked() {
@@ -6039,7 +6526,7 @@ function playCompletionSound() {
 
 function flushRecordingAudioQueue() {
   if (!recordingAudioQueue.length || !audioCtx || audioCtx.state === 'suspended') return;
-  const startTime = audioCtx.currentTime + RECORDING_AUDIO_DELAY_SECONDS;
+  const startTime = audioCtx.currentTime + recordingAudioDelaySeconds;
   recordingAudioQueue.splice(0).forEach((event) => {
     if (event.type === 'snap') emitSnapSound(audioCtx, event.choice, startTime, recordingGain);
     else emitCompletionSound(audioCtx, event.choice, startTime, recordingGain);
@@ -7320,6 +7807,8 @@ function applyAspectPreset(key) {
     }
   }
   layoutCanvasFrame();
+  // Rak komponen bergantung pada rasio layar (jumlah kolom dan lebar rak): siapkan ulang bila rasio berubah.
+  if (model && isRackStyle() && assemblyPhase !== 'playing') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
 }
 
 // --- Recording ---
@@ -8219,6 +8708,10 @@ function syncScatterLayoutAvailability() {
 // Only Instant Snap reads this checkbox at all (see stepSimulation) — hidden the rest of the
 // time so it does not sit there looking like it applies to Cinematic Build or Step by Step.
 function syncInstantSnapFlipAvailability() {
+  const rackHintEl = document.getElementById('rackHint');
+  if (rackHintEl) rackHintEl.style.display = isRackStyle() ? '' : 'none';
+  const rackCableRowEl = document.getElementById('rackCableRow');
+  if (rackCableRowEl) rackCableRowEl.style.display = isRackStyle() ? '' : 'none';
   const isInstant = !!(BUILD_STYLE_PRESETS[buildStyleEl.value] || {}).instantSnap;
   instantSnapFlipRowEl.style.display = isInstant ? '' : 'none';
   instantSnapFlipHintEl.style.display = isInstant ? '' : 'none';
@@ -8503,6 +8996,21 @@ if (auditParams.get('audit')) {
 }
 
 // --- TEMP TEST HOOK (read-only introspection for automated verification; no behavior change) ---
+// Untuk pengujian: keadaan rak (jenis tiap sel, penanda jumlah yang tampil) dan hitungan independen dari daftar keping.
+window.__rackInfo = () => {
+  if (!rack.active) return null;
+  const elapsed = explodeState ? explodeState.elapsed : 0;
+  const expected = new Map();   // jenis -> keping yang belum mulai ditarik
+  explodeParts.forEach((e) => { const k = rackKeyOf(e.part); if (e.delay > elapsed) expected.set(k, (expected.get(k) || 0) + 1); });
+  return {
+    elapsed,
+    parts: explodeParts.length,
+    types: rack.plan.total.size,
+    sumTotals: [...rack.plan.total.values()].reduce((a, b) => a + b, 0),
+    cells: rack.cells.map((c) => ({ key: c.shown, badge: c.badgeCount, expected: c.shown ? (expected.get(c.shown) || 0) : 0 })),
+  };
+};
+
 window.__debug = {
   scene, camera, controls, renderer, THREE, ground, groundMat,
   get model() { return model; },
@@ -10253,6 +10761,11 @@ function stepSimulation(dt, isRecordingStep) {
         e.part.position.addScaledVector(e.localUp, flightBobOffset(e, eased, flightStyle, explodeState.arcHeight));
       }
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, rotationProgress(eased));
+      if (e.rackScale0) {
+        // Rak komponen: keping keluar dari sel dengan ukuran gambar rak lalu mencapai ukuran aslinya.
+        const u = THREE.MathUtils.smoothstep(t, 0, RACK_START_SCALE_DONE);
+        e.part.scale.copy(e.restScale).multiplyScalar(THREE.MathUtils.lerp(e.rackScale0, 1, u));
+      }
       if (spinInTransit && t < 1) {
         // Tapers to zero by ROTATION_COMPLETE_AT rather than riding to t=1: the plain
         // (1-eased) falloff left ~80-90 degrees of extra tumble at eased 0.8, right as the
@@ -10264,6 +10777,8 @@ function stepSimulation(dt, isRecordingStep) {
       }
       if (e.landed) applyLandingBounce(e);
     });
+
+    if (rack.active) { updateRack(explodeState.elapsed); updateRackCables(explodeState.elapsed); }
 
     if (cameraFollowEl.checked) {
       // Where the pre-planned POSITION schedule says to look right now — already easing toward
@@ -10432,7 +10947,7 @@ function stepSimulation(dt, isRecordingStep) {
   // both Cinematic Camera and the reveal sweep on, ticking "Putar otomatis" did nothing for
   // almost the whole recordable window and looked simply broken. So the state is now shown
   // rather than only enforced (see syncAutoRotateAvailability).
-  const rotationSuppressed = isFollowing || revealActive;
+  const rotationSuppressed = isFollowing || revealActive || (rack.active && (assemblyPhase === 'playing' || assemblyPhase === 'paused'));
   if (autoRotateEl.checked && !rotationSuppressed) {
     rotationPivot.rotation.y += dt * parseFloat(speedEl.value);
   }
@@ -11554,6 +12069,7 @@ function renderScene(force = false) {
 }
 
 function renderFrame() {
+  syncRackCameraLock();
   applySmoothedZoom();
   controls.update();
   renderScene();
