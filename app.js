@@ -447,6 +447,7 @@ const instantSnapFlipHintEl = document.getElementById('instantSnapFlipHint');
 const pieceSpeedEl = document.getElementById('pieceSpeed');
 const batchSizeEl = document.getElementById('batchSize');
 const batchHintEl = document.getElementById('batchHint');
+const batchAvoidClipEl = document.getElementById('batchAvoidClip');
 const autoTargetDurationEl = document.getElementById('autoTargetDuration');
 const targetDurationSecondsEl = document.getElementById('targetDurationSeconds');
 const targetDurationReadoutEl = document.getElementById('targetDurationReadout');
@@ -5021,7 +5022,7 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
       // tujuannya (lihat describeConflict: "enclosed"); sisa tangga hanya membuang waktu. Di model padat itu SEMUA
       // bagian dan satu prepare memakan lebih dari dua menit.
       candidatesTried++;
-      if (candidatesTried >= STAGNATION_CANDIDATES && entries.length > FULL_SEARCH_MAX_PARTS && best.cost >= e.firstCandidateCost) break;
+      if (candidatesTried >= STAGNATION_CANDIDATES && !(entries.length <= FULL_SEARCH_MAX_PARTS && batchAvoidClipEl && batchAvoidClipEl.checked) && best.cost >= e.firstCandidateCost) break;
     }
     apply(best.cfg);
     prevLift = best.cfg.lift;
@@ -6104,7 +6105,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   if (batchHintEl) batchHintEl.textContent = batchSize > 1
     ? `${batchSize} keping terpasang sekaligus: ±${Math.ceil(buildOrder.length / batchSize)} langkah untuk ${buildOrder.length} keping (satu per satu: ${buildOrder.length}).`
     : 'Satu per satu: tiap keping menunggu giliran. Pilih lebih banyak supaya beberapa keping terpasang bersamaan, atau Otomatis untuk model besar (1000+ keping).';
-  if (batchSize > 1) {
+  if (batchSize > 1 && batchAvoidClipEl && batchAvoidClipEl.checked) {
     const grouped = groupIndependentBatches(buildOrder, batchSize, { supportGraph, contactGraph, connectionAxisByPair, medianDim });
     buildOrder = grouped.order;
     buildOrder.forEach((part, i) => {
@@ -8456,6 +8457,12 @@ batchSizeEl.addEventListener('change', () => {
   if (!model) return;
   prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   setStatus('Jumlah keping sekaligus diperbarui. Tekan "Mulai rakit".', 'ready');
+});
+
+if (batchAvoidClipEl) batchAvoidClipEl.addEventListener('change', () => {
+  if (!model) return;
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  setStatus('Opsi hindari tembus diperbarui. Tekan "Mulai rakit".', 'ready');
 });
 
 scatterLayoutEl.addEventListener('change', () => {
