@@ -3624,6 +3624,16 @@ function shiftedBoxOverlapVolume(a, b, offX, offY, offZ) {
 }
 
 /** Sumbu putar sebuah roda dari ukuran kotaknya: sumbu yang kedua ukuran tegak lurusnya paling mirip (lihat collectDriveWheels). */
+let hingeIds = null;
+function isHingePart(part) {
+  if (!hingeIds || (!hingeIds.size && PARTS_CATALOG.length)) {     // katalog belum termuat saat dipanggil pertama: jangan simpan set kosong
+    hingeIds = new Set();
+    PARTS_CATALOG.forEach((en) => { if (en && en.id && /\bhinge\b/i.test(en.desc || '') && !/click/i.test(en.desc)) hingeIds.add(en.id.toLowerCase()); });
+  }
+  const name = (part.userData && part.userData.fileName) || part.name || '';
+  return hingeIds.has(name.toLowerCase());
+}
+
 function wheelRoundAxisVector(dims) {
   let best = -1;
   let bestRound = Infinity;
@@ -3731,17 +3741,40 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
     // arbitrary direction, so nothing else in the path needs the axis to be cardinal.
     const trueAxis = e.connectionAxis;
     let axesToScore;
-    let wheelPreferred = null;
+    let preferredAxes = null;
     // Ban dan velg (bagian berkategori roda yang bulat) dimasukkan SEARAH POROSNYA, dari samping: ban direnggangkan melewati
     // tepi velg, tidak dijatuhkan dari atas. Ban tidak punya sambungan stud/as sendiri, jadi tanpa ini arahnya hanya
     // ditentukan oleh sisi yang paling lapang, biasanya atas. As yang diketahui dari graf sambungan (velg pada as) tetap
     // dipakai oleh cabang di bawah.
     const wheelDir = wheelAxisByEntry.get(e) || (isWheelPart(e.part) ? wheelRoundAxisVector(dims) : null);
-    if (wheelDir && !(trueAxis && e.connectionAxial && axialInsertionLock)) {
+    // Engsel (hinge plate/brick): jari-jari dua sisinya saling mengait dan didorong searah sumbu engsel, bukan dijatuhkan dari
+    // atas. Datanya tidak ada di graf sambungan, jadi sumbunya dibaca dari letak pasangannya yang sudah terpasang: sumbu engsel
+    // adalah sumbu mendatar yang tegak lurus pada arah dari satu sisi engsel ke sisi lainnya.
+    let hingeDir = null;
+    let hingePartner = null;
+    if (!wheelDir && isHingePart(e.part) && !(trueAxis && e.connectionAxial && axialInsertionLock)) {
+      const here = box.getCenter(new THREE.Vector3());
+      for (const c of (e.nearby || [])) {
+        if (!isHingePart(c.part) || !(c.delay < e.delay) || !c.restWorldBox || c.restWorldBox.isEmpty()) continue;
+        if (!c.restWorldBox.clone().expandByScalar(2).intersectsBox(box)) continue;
+        const d = c.restWorldBox.getCenter(new THREE.Vector3()).sub(here);
+        const horiz = Math.max(Math.abs(d.x), Math.abs(d.z));
+        if (horiz < Math.abs(d.y) * 0.5 || horiz < 1e-3) continue;
+        hingePartner = c;
+        hingeDir = Math.abs(d.x) >= Math.abs(d.z) ? new THREE.Vector3(0, 0, 1) : new THREE.Vector3(1, 0, 0);
+        break;
+      }
+    }
+    if (hingeDir) {
+      // Jari-jari yang mengait memang saling tumpang di posisi akhir: itu sambungan, bukan tembus.
+      if (hingePartner) { if (e.mates) e.mates.add(hingePartner.part); if (e.mateEntries) e.mateEntries.add(hingePartner); }
+      preferredAxes = [[hingeDir.x, hingeDir.y, hingeDir.z], [-hingeDir.x, -hingeDir.y, -hingeDir.z]];
+      axesToScore = [...preferredAxes, ...APPROACH_AXES.filter((a) => !preferredAxes.some((w) => w[0] === a[0] && w[1] === a[1] && w[2] === a[2]))];
+    } else if (wheelDir && !(trueAxis && e.connectionAxial && axialInsertionLock)) {
       // Dua arah sepanjang poros didahulukan; arah lain tetap tersedia di belakangnya sebagai cadangan bila sisi samping
       // terhalang (mis. velg di dalam fender), karena memaksakan jalur samping lewat badan lebih buruk daripada datang dari atas.
-      wheelPreferred = [[wheelDir.x, wheelDir.y, wheelDir.z], [-wheelDir.x, -wheelDir.y, -wheelDir.z]];
-      axesToScore = [...wheelPreferred, ...APPROACH_AXES.filter((a) => !wheelPreferred.some((w) => w[0] === a[0] && w[1] === a[1] && w[2] === a[2]))];
+      preferredAxes = [[wheelDir.x, wheelDir.y, wheelDir.z], [-wheelDir.x, -wheelDir.y, -wheelDir.z]];
+      axesToScore = [...preferredAxes, ...APPROACH_AXES.filter((a) => !preferredAxes.some((w) => w[0] === a[0] && w[1] === a[1] && w[2] === a[2]))];
     } else if (trueAxis) {
       // The true axis is offered as an ADDITIONAL candidate, listed first so it wins ties.
       // Every cardinal axis stays available behind it, ordered by how closely it agrees with
@@ -3844,8 +3877,8 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
     // now has its real direction available as a candidate rather than being approximated by
     // whichever axis happened to score best.
     scored.sort((a, b) => (a.blocked - b.blocked) || (a.rank - b.rank));
-    if (wheelPreferred) {
-      const isPref = (sc) => wheelPreferred.some((w) => w[0] === sc.axis[0] && w[1] === sc.axis[1] && w[2] === sc.axis[2]);
+    if (preferredAxes) {
+      const isPref = (sc) => preferredAxes.some((w) => w[0] === sc.axis[0] && w[1] === sc.axis[1] && w[2] === sc.axis[2]);
       scored.sort((a, b) => (isPref(b) ? 1 : 0) - (isPref(a) ? 1 : 0));   // stabil: urutan di dalam tiap kelompok tetap
     }
     // For a rod the ranking holds ONLY the two end-on directions — no sideways fallback.
@@ -9263,6 +9296,7 @@ window.__rackInfo = () => {
 window.__debug = {
   get preparing() { return preparingNow; },
   get batchGroups() { return lastBatchGroups; },
+  isHingePart, isWheelPart, get catalogSize() { return PARTS_CATALOG.length; },
   scene, camera, controls, renderer, THREE, ground, groundMat,
   get model() { return model; },
   get assemblyPhase() { return assemblyPhase; },
@@ -11549,7 +11583,7 @@ const driveState = { x: 0, z: 0, heading: 0, speed: 0, y: 0, vy: 0, steer: 0, ai
 // square tile is not.
 let driveWheelIds = null;
 function isWheelPart(part) {
-  if (!driveWheelIds) {
+  if (!driveWheelIds || (!driveWheelIds.size && PARTS_CATALOG.length)) {
     driveWheelIds = new Set();
     PARTS_CATALOG.forEach((entry) => {
       if (entry && entry.category === 'wheel' && entry.id) driveWheelIds.add(entry.id.toLowerCase());
