@@ -17,6 +17,8 @@ const JUMP_H = 1.1;          // tinggi lompatan = tinggi badan x ini
 const GRAVITY_H = 14;        // gravitasi = tinggi badan x ini per detik kuadrat
 const FLY_SPEED_H = 3.4;     // kecepatan terbang = tinggi badan x ini per detik
 const FLY_BOOST = 2;
+const FLY_TURN_RATE = 3;     // rad/dtk maksimum belok mengikuti mouse saat terbang
+const FLY_STEER_GAIN = 3;    // rad/dtk per radian selisih arah kamera
 const FLY_RISE_H = 3;        // kecepatan naik/turun
 const FLY_CEILING = 5000;
 const STEP_FRACTION = 0.3;   // benda setinggi ini atau lebih rendah dilangkahi/diinjak
@@ -521,10 +523,17 @@ export function stepWalker(actor, d, input, dt, solids, speedMul = 1) {
   const step = Math.max(14, h * STEP_FRACTION);
   const fly = !!d.flying;
   const fwdSpeed = fly ? h * FLY_SPEED_H * speedMul * (input.boost ? FLY_BOOST : 1) : (input.boost ? run : walk);
+  // Terbang gaya jetpack: mouse mengarahkan (badan berbelok mulus ke arah pandang kamera, makin jauh geser makin tajam),
+  // W maju ke arah itu, S mundur, A/D tetap membelokkan badan. Tanpa arah kamera: kontrol tank lama.
+  if (fly && input.camFwd) {
+    worldForward(actor, _f);
+    const cf = input.camFwd;
+    const diff = -Math.atan2(_f.x * cf.z - _f.z * cf.x, _f.x * cf.x + _f.z * cf.z);
+    if (input.fwd > 0) actor.root.rotation.y += THREE.MathUtils.clamp(diff * FLY_STEER_GAIN, -FLY_TURN_RATE, FLY_TURN_RATE) * dt;
+  }
   const target = input.fwd > 0 ? fwdSpeed : (input.fwd < 0 ? -fwdSpeed * 0.5 : 0);
   d.speed += (target - d.speed) * (1 - Math.exp(-(target ? 9 : 12) * dt));
   if (!input.fwd && Math.abs(d.speed) < 3) d.speed = 0;
-
   actor.root.rotation.y += input.turn * TURN_RATE * dt;
   worldForward(actor, _f);
   const travel = d.speed * dt;
@@ -555,10 +564,13 @@ export function stepWalker(actor, d, input, dt, solids, speedMul = 1) {
   actor.root.rotation.order = 'YXZ';
   if (fly) {
     const want = ((input.climb ? 1 : 0) - (input.descend ? 1 : 0)) * h * FLY_RISE_H * (input.boost ? 1.5 : 1);
-    d.vy += (want - d.vy) * (1 - Math.exp(-6 * dt));
+    d.vy += (want - d.vy) * (1 - Math.exp(-9 * dt));
     let ny = actor.root.position.y + d.vy * dt;
     if (ny >= FLY_CEILING) { ny = FLY_CEILING; d.vy = Math.min(d.vy, 0); }
-    if (ny <= ground) { ny = ground; if (d.vy < 0) d.vy = 0; d.grounded = true; } else d.grounded = false;
+    if (ny <= ground) {
+      ny = ground; if (d.vy < 0) d.vy = 0; d.grounded = true;
+      if (input.descend) d.flying = false;     // Q saat sudah di tanah: jetpack mati sendiri
+    } else d.grounded = false;
     actor.root.position.y = ny;
     d.jumpHeld = !!input.jump;
     const lean = Math.min(1, Math.abs(d.speed) / Math.max(h * FLY_SPEED_H, 1)) * 0.45 * Math.sign(d.speed || 1);

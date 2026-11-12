@@ -26,6 +26,8 @@ import { GROUND_SIZE } from './scene/world.js';
 import { buildCarnival } from './scene/carnival.js';
 import { NPC_ROLES, NPC_ACTIVITIES, NPC_DEFAULT, createNpcState, stepNpc } from './scene/npc.js';
 import { Recorder, outputSize } from './scene/recorder.js';
+import { TAKE_HZ, newTrack, pushSample, trackEnd, sampleTrack, trackFromJSON } from './scene/take.js';
+import { createPalette, categoryOf, myModels } from './scene/palette.js';
 import { VehicleAudio, PRESETS, SLOTS, DEFAULT_AUDIO, BUILTIN, PASSBY, passKind } from './scene/vehicleAudio.js';
 import { PATH_DEFAULTS, buildCurve, createRunner, stepRunner, pathSig, followTrailers } from './scene/path.js';
 
@@ -83,7 +85,9 @@ orbit.target.set(0, 40, 0);
 orbit.enableDamping = true;
 orbit.dampingFactor = 0.12;
 orbit.maxPolarAngle = Math.PI * 0.495;
-orbit.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+// Gaya game strategi: klik kiri dipakai memilih/menggeser objek dan seret kotak, jadi kamera diputar dengan seret kanan
+// (atau Alt + seret kiri) dan digeser dengan seret tengah atau WASD.
+orbit.mouseButtons = { LEFT: -1, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
 orbit.zoomToCursor = true;      // roda mouse memperbesar ke arah kursor, seperti game pembangun kota
 
 const gizmo = new TransformControls(camera, renderer.domElement);
@@ -363,6 +367,7 @@ window.addEventListener('wheel', (e) => {
   if ($('busy').style.display === 'flex') e.preventDefault();
 }, { capture: true, passive: false });
 
+let placeAt = null;          // { x, z, yaw }: tempat yang dipilih pengguna (mode tempel); null = titik kosong terdekat
 async function addModelFromText(text, label) {
   setBusy(`Memuat ${label}...`);
   try {
@@ -372,8 +377,8 @@ async function addModelFromText(text, label) {
     let key = [...sources.keys()].find((k) => sources.get(k) === text);
     if (!key) { key = `s${sourceCounter++}`; sources.set(key, text); }
     const size = new THREE.Box3().setFromObject(model).getSize(new THREE.Vector3());
-    const spot = freeSpotNear(size);
-    const actor = makeActor({ name: uniqueName(label), sourceKey: key, model, transform: { x: spot.x, z: spot.z } });
+    const spot = placeAt || freeSpotNear(size);
+    const actor = makeActor({ name: uniqueName(label), sourceKey: key, model, transform: { x: spot.x, z: spot.z, yaw: placeAt ? placeAt.yaw || 0 : 0 } });
     select(actor.id);
     refreshList();
     if (actors.size === 1) focusSelected();
@@ -391,6 +396,7 @@ async function addFiles(files) {
   for (const file of files) {
     try {
       const text = await readModelText(file);
+      rememberMine(file.name.replace(/\.[^.]+$/, ''), text);
       await addModelFromText(text, file.name.replace(/\.[^.]+$/, ''));
     } catch (err) {
       console.error(err);
@@ -400,11 +406,27 @@ async function addFiles(files) {
 }
 
 function duplicateSelected() {
+  if (multi.size > 1) {
+    // Beberapa objek: salinannya digeser sejauh lebar kelompok supaya tata letak relatifnya tetap.
+    const list = [...multi].map((id) => actors.get(id)).filter(Boolean);
+    const box = new THREE.Box3();
+    list.forEach((a) => box.union(worldBox(a)));
+    const shift = Math.ceil((box.max.x - box.min.x + 40) / 20) * 20;
+    pushUndo();
+    stopTest();
+    const copies = list.map((a) => duplicateActor(a, { x: a.root.position.x + shift, z: a.root.position.z }));
+    selectMany(copies.map((c) => c.id));
+    return;
+  }
   const a = actors.get(selectedId);
   if (!a) return;
   pushUndo();
   stopTest();
-  const spot = freeSpotNear(a.size);
+  const copy = duplicateActor(a, freeSpotNear(a.size));
+  select(copy.id);
+  refreshList();
+}
+function duplicateActor(a, spot) {
   // Posisi kendaraan (pivot) bergeser dari pusat; salinan diletakkan di tempat kosong
   // dengan pivot yang sama, jadi titik yang diberi koordinat adalah pivotnya.
   const copy = makeActor({
@@ -418,8 +440,7 @@ function duplicateSelected() {
     path: a.path ? { ...a.path, points: a.path.points.map((p) => [p[0] + spot.x - a.root.position.x, p[1] + spot.z - a.root.position.z, ...(p[2] ? [p[2]] : [])]) } : null,
     vehicle: { forward: a.vehicle.forward, cfg: a.vehicle.cfg, eye: a.vehicle.eye },
   });
-  select(copy.id);
-  refreshList();
+  return copy;
 }
 
 // Actor yang dihapus disimpan di sini supaya undo bisa mengembalikannya tanpa memuat ulang.
@@ -460,9 +481,12 @@ function reattach(id) {
 }
 
 function deleteSelected() {
-  if (!selectedId) return;
+  const ids = multi.size > 1 ? [...multi] : (selectedId ? [selectedId] : []);
+  if (!ids.length) return;
   pushUndo();
-  detach(selectedId);
+  multi.clear();
+  ids.forEach((id) => detach(id));
+  syncMultiBoxes();
   refreshList();
 }
 
@@ -568,6 +592,7 @@ function lodTick(now) {
   const a = [...actors.values()].find((x) => x.id !== selectedId && !lod.has(x.id));
   if (!a) return;
   try {
+    ensureHull(a);      // jejak denah dihitung sebelum keping disembunyikan (Main memakai ulang gabungan ini)
     const skip = new Set(a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : []);
     lod.set(a.id, mergeActor(a, skip));
     renderer.shadowMap.needsUpdate = true;
@@ -607,7 +632,9 @@ const partHelper = new THREE.BoxHelper(new THREE.Object3D(), 0xffd400);
 partHelper.visible = false;
 scene.add(partHelper);
 
+const multi = new Set();      // id actor yang terpilih bersama (hanya terisi bila lebih dari satu)
 function select(id) {
+  multi.clear();
   const next = id && actors.has(id) ? id : null;
   if (wizard && next !== wizard.actor.id) closeWizard();
   if (next !== selectedId) { stopTest(); brickMode = false; selPart = null; pathMode = false; selPoint = null; }
@@ -617,6 +644,7 @@ function select(id) {
   const a = selectedId ? actors.get(selectedId) : null;
   if (a && !brickMode && !pathMode && !wizard) gizmo.attach(a.root); else gizmo.detach();
   syncHelperVisibility();
+  syncMultiBoxes();
   refreshList();
   renderProps();
 }
@@ -648,6 +676,7 @@ renderer.domElement.addEventListener('pointerup', (e) => {
   ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
   raycaster.setFromCamera(ndc, camera);
   if (wizard) { wizardClick(e); return; }
+  if (placing) { placeNow(e); return; }
 
   const cur = actors.get(selectedId);
   if (pathMode && cur) {
@@ -667,7 +696,8 @@ renderer.domElement.addEventListener('pointerup', (e) => {
     id = o ? o.userData.actorId : null;
   }
   if (brickMode && !id) { selPart = null; renderProps(); return; }
-  if (id !== selectedId) select(id);
+  if (e.shiftKey && id) { toggleMulti(id); return; }
+  if (id !== selectedId || multi.size) select(id);
 });
 
 // Gizmo: pindah hanya di bidang tanah, putar hanya di sumbu Y (kota rata).
@@ -705,17 +735,18 @@ function refreshList() {
   ul.textContent = '';
   actors.forEach((a) => {
     const li = document.createElement('li');
-    li.className = a.id === selectedId ? 'sel' : '';
+    li.className = a.id === selectedId || multi.has(a.id) ? 'sel' : '';
     const n = document.createElement('span');
     n.textContent = a.name;
     const k = document.createElement('span');
     k.textContent = LIST_TAG[a.motion] || (a.kind === 'vehicle' ? 'mobil' : '');
     li.append(n, k);
-    li.addEventListener('click', () => select(a.id));
+    li.addEventListener('click', (e) => { if (e.ctrlKey || e.shiftKey || e.metaKey) toggleMulti(a.id); else select(a.id); });
     ul.appendChild(li);
   });
   $('emptyHint').style.display = actors.size ? 'none' : 'block';
   $('count').textContent = `${actors.size} actor`;
+  const ac = $('actorCount'); if (ac) ac.textContent = actors.size ? `(${actors.size})` : '';
 }
 
 const STEP_CHOICES = [[20, '1 stud (20)'], [10, '1/2 stud (10)'], [24, '1 brick tinggi (24)'], [8, '1 plate tinggi (8)']];
@@ -1259,6 +1290,7 @@ function sceneToJSON() {
       pivot: a.pivot,
       collide: a.collide === 'auto' ? undefined : a.collide,
       path: a.path || undefined,
+      track: a.track && a.track.t.length > 1 ? a.track : undefined,
       spin: a.spin.mode !== 'off' ? a.spin : undefined,
       trailers: a.trailers.length ? a.trailers : undefined,
       noAuto: a.noAuto || undefined,
@@ -1327,11 +1359,12 @@ async function loadSceneJSON(data) {
     for (const s of data.actors) {
       const base = parsed.get(s.source);
       if (!base) { failed.push(`actor "${s.name}" dilewati (model gagal dimuat)`); continue; }
-      makeActor({
+      const loaded = makeActor({
         id: s.id, name: s.name, kind: s.kind, motion: s.motion, sourceKey: s.source,
         model: base.clone(true), transform: s.transform, color: s.color,
         pivot: s.pivot, edits: s.edits, vehicle: s.vehicle, collide: s.collide, path: s.path, spin: s.spin, trailers: s.trailers, noAuto: s.noAuto, audio: s.audio, lights: s.lights, ramp: s.ramp, hazard: s.hazard, npc: s.npc, zone: s.zone,
       });
+      loaded.track = trackFromJSON(s.track);
       idCounter = Math.max(idCounter, (Number(String(s.id).replace(/\D/g, '')) || 0) + 1);
     }
     soundLib.clear();
@@ -1427,9 +1460,16 @@ function applyPixelRatio() {
   renderer.setSize(viewportEl.clientWidth, viewportEl.clientHeight, false);
 }
 
+// Actor yang gabungan geometrinya boleh dipakai bersama oleh Bangun (LOD) dan Main: tanpa orang (rig) dan tanpa bagian berputar,
+// jadi cara menggabungkannya sama persis di kedua mode. Pindah Bangun <-> Main tidak perlu menggabung ulang (±0,7 dtk).
+const playReusable = (a) => a.motion !== 'person' && (!a.spin || a.spin.mode === 'off');
+
 async function enterPlay() {
   if (entering || playing) return;
-  lodUnmergeAll();
+  cancelPlacing(true);
+  take.mode = 'idle';
+  [...lod.keys()].forEach((id) => { const a = actors.get(id); if (!a || !playReusable(a)) lodUnmerge(id); });
+  lodIdleAt = performance.now();
   const auto = autoDetectVehicles();
   if (auto.length) setInfo(`Kendaraan terdeteksi otomatis: ${auto.join(', ')}. Pilih Jenis > Statis pada actor yang hanya hiasan.`);
   const list = drivable();
@@ -1460,8 +1500,17 @@ async function enterPlay() {
     actors.forEach((a) => { a.spinRig = prepareSpin(a); });
     actors.forEach((a) => ensureHull(a));       // jejak denah dihitung sebelum keping digabung/disembunyikan
     actors.forEach((a) => {
-      const skip = new Set([...(a.motion === 'person' ? rigParts(a.rig) : (a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : [])), ...spinNodesOf(a.spinRig)]);
-      const m = mergeActor(a, skip);
+      const reuse = playReusable(a) ? lod.get(a.id) : null;
+      let m;
+      if (reuse) { m = reuse; lod.delete(a.id); }
+      else {
+        const skip = new Set([...(a.motion === 'person' ? rigParts(a.rig) : (a.kind === 'vehicle' ? a.vehicle.wheels.map((w) => w.part) : [])), ...spinNodesOf(a.spinRig)]);
+        m = mergeActor(a, skip);
+      }
+      // Ditandai supaya keluar dari Main bisa menyerahkannya kembali ke LOD Bangun, kecuali sudah dibuka (kendaraan hancur).
+      m.__reuse = playReusable(a);
+      if (!m.__wrapped) { const orig = m.restore; m.restore = () => { m.__gone = true; orig(); }; m.__wrapped = true; }
+      m.__gone = false;
       playMerges.push(m);
       playMergeOf.set(a.id, m);
       stats = { before: stats.before + m.before, after: stats.after + m.after };
@@ -1503,12 +1552,14 @@ async function enterPlay() {
   buildCamPicker();
   lastVehSig = '';
   setModeTabs();
+  syncTakeBtns();
   syncHelperVisibility();
-  setInfo(`Mode Main: WASD jalan, Spasi rem, Shift ngebut, Tab ganti kendaraan, Esc jeda. (${stats.before} mesh jadi ${stats.after} draw call)`);
+  setInfo(`Mode Main: WASD jalan, Spasi rem, Shift ngebut, Tab kembali ke Bangun, 1-9 ganti kendaraan, Esc jeda. (${stats.before} mesh jadi ${stats.after} draw call)`);
 }
 
 function exitPlay(keep = false) {
   if (!playing) return;
+  take.mode = 'idle'; take.rec = new Set();
   $('toast').style.display = 'none';
   if (paused) setPaused(false);
   if (pathRec) stopPathRec();
@@ -1517,7 +1568,8 @@ function exitPlay(keep = false) {
   document.body.classList.remove('playing');
   hudEl.style.display = 'none';
   setModeTabs();
-  playMerges.forEach((m) => m.restore());
+  const keepMerged = [];
+  playMergeOf.forEach((m, id) => { if (m.__reuse && !m.__gone && actors.has(id)) keepMerged.push([id, m]); else m.restore(); });
   playMerges = [];
   renderer.shadowMap.needsUpdate = true;
   applyPixelRatio();
@@ -1547,6 +1599,7 @@ function exitPlay(keep = false) {
   sun.target.position.set(0, 0, 0);
   setShadowExtent(1600);
   colliderLines.forEach((l) => { l.visible = false; });
+  keepMerged.forEach(([aid, m]) => { if (actors.has(aid) && !lod.has(aid) && aid !== id) lod.set(aid, m); else m.restore(); });
   const applied = applyPendingPaths();
   if (id && actors.has(id)) select(id);
   if (applied) { setInfo(`Jalur rekaman dipasang pada ${applied}. Kendaraan dikembalikan ke titik awal rekaman; Main untuk melihatnya berjalan sendiri (Ctrl+Z membatalkan).`); return; }
@@ -1647,7 +1700,13 @@ function stepPlay(dt) {
     jump: driving && down('space'),
     climb: driving && down('space', 'e'),
     descend: driving && down('q'),
+    camFwd: null,
   };
+  if (driving && player.motion === 'person' && d.flying) {
+    // arah pandang kamera TPS (yaw badan + geseran mouse) dipakai sebagai "depan" saat terbang
+    worldForward(player, _flyF);
+    input.camFwd = _flyF.applyAxisAngle(_flyUp, rig.look ? rig.look.yaw : 0);
+  }
   // Pemain yang kendaraannya berjalur mengikuti jalur sampai ia menyentuh kemudi (P = lanjut jalur).
   if (hasPath(player) && !manual.has(player.id) && (input.fwd || input.turn || input.brake)) {
     const r = runners.get(player.id);
@@ -1658,7 +1717,7 @@ function stepPlay(dt) {
   const auto = hasPath(player) && !manual.has(player.id);
   const solids = [...actors.values()].filter((x) => !x.seat);
   const waters = solids.filter((x) => x.motion === 'water');
-  if (!auto && !wrecked.has(player.id)) {
+  if (!auto && !wrecked.has(player.id) && !isPuppet(player)) {
     // Langkah dipecah supaya frame lambat tidak menembus dinding tipis.
     const steps = Math.max(1, Math.ceil(dt / (1 / 60)));
     for (let i = 0; i < steps; i += 1) {
@@ -1671,8 +1730,9 @@ function stepPlay(dt) {
   }
   d.braking = !auto && !player.motion && (input.brake || (input.fwd < 0 && d.speed > 20));
   samplePathRec(dt);
+  stepTake(dt);
   vehicles().forEach((v) => {
-    if (v.seat || wrecked.has(v.id) || isTrailer(v) || !hasPath(v) || (v === player && manual.has(v.id))) return;
+    if (v.seat || wrecked.has(v.id) || isTrailer(v) || isPuppet(v) || !hasPath(v) || (v === player && manual.has(v.id))) return;
     let r = runners.get(v.id);
     if (!r || r.sig !== pathSig(v.path)) {
       const dv = driverOf(v);
@@ -1691,7 +1751,7 @@ function stepPlay(dt) {
   });
   updateRocket(dt, input, d);
   actors.forEach((a) => {
-    if (!isNpc(a) || a === player || a.seat || wrecked.has(a.id) || hasPath(a) || !a.rig) return;
+    if (!isNpc(a) || a === player || a.seat || wrecked.has(a.id) || hasPath(a) || !a.rig || isPuppet(a)) return;
     let st = npcStates.get(a.id);
     if (!st) { st = createNpcState(a); npcStates.set(a.id, st); }
     stepNpc(a, st, driverOf(a), dt, solids);
@@ -1711,7 +1771,7 @@ function stepPlay(dt) {
   audio.update(camera, vehicles().filter((v) => !wrecked.has(v.id)).map((v) => {
     const r = runners.get(v.id);
     const dv = driverOf(v);
-    const speed = r ? r.speed : (v === player ? dv.speed : 0);
+    const speed = r ? r.speed : ((v === player || isPuppet(v)) ? dv.speed : 0);
     const manualDrive = v === player && !auto;
     return {
       id: v.id, cfg: v.audio, x: v.root.position.x, y: 40, z: v.root.position.z,
@@ -1948,6 +2008,150 @@ function respawnAll() {
   setInfo('Kendaraan dipulihkan di titik awal.');
 }
 
+// ---------------------------------------------------------------- rekaman aksi (take)
+// Tombol Rekam aksi (T): gerakan actor yang sedang kamu setir dicatat 30x per detik sebagai trek. Actor lain yang sudah
+// punya trek diputar ulang sambil kamu merekam (rekam berlapis), jadi satu orang bisa menyutradarai banyak kendaraan satu
+// per satu. Putar adegan (Y) memutar semua trek bersamaan dari awal. Trek disimpan di file scene.
+const take = { mode: 'idle', t: 0, last: -1, duration: 0, rec: new Set(), labelSec: -1 };
+const _tp = { x: 0, y: 0, z: 0, r: 0 };
+const _tf = new THREE.Vector3();
+
+function driverOfActor(a) {
+  let d = drivers.get(a.id);
+  if (!d) { d = a.motion === 'person' ? createWalker(a) : ((a.motion === 'boat' || a.motion === 'plane') ? createCraft(a) : createDriver(a)); drivers.set(a.id, d); }
+  return d;
+}
+const tracked = () => [...actors.values()].filter((a) => a.track && a.track.t.length > 1);
+function takeDuration() { return tracked().reduce((m, a) => Math.max(m, trackEnd(a.track)), 0); }
+/** Actor yang gerakannya diputar dari trek (bukan disetir atau dijalankan jalur). */
+function isPuppet(a) {
+  if (!a || !a.track || take.mode === 'idle') return false;
+  return take.mode === 'play' || a !== player;
+}
+
+/** Semua actor kembali ke tata letak saat Main dimulai, supaya tiap pengambilan berawal dari titik yang sama. */
+function resetToStart() {
+  respawnAll();
+  actors.forEach((a) => {
+    wrecked.delete(a.id);
+    const st = playSnap && playSnap.actors.find((x) => x.id === a.id);
+    if (st) { a.root.position.set(st.x, st.y, st.z); a.root.rotation.set(0, st.yaw, 0); }
+    drivers.delete(a.id);
+    runners.delete(a.id);
+    everRan.delete(a.id);
+    manual.delete(a.id);
+    npcStates.delete(a.id);
+    if (hasPath(a)) playStarts.set(a.id, { x: a.root.position.x, z: a.root.position.z });
+  });
+  resetRocket();
+  renderer.shadowMap.needsUpdate = true;
+}
+
+function syncTakeBtns() {
+  const rb = $('takeRecBtn');
+  const pb = $('takePlayBtn');
+  const cb = $('takeClearBtn');
+  if (!rb) return;
+  rb.classList.toggle('on', take.mode === 'rec');
+  pb.classList.toggle('on', take.mode === 'play');
+  const mm = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  rb.lastChild.textContent = take.mode === 'rec' ? `Hentikan aksi ${mm(take.t)}` : 'Rekam aksi';
+  pb.lastChild.textContent = take.mode === 'play' ? `Hentikan ${mm(take.t)} / ${mm(take.duration)}` : 'Putar adegan';
+  const has = tracked().length > 0;
+  pb.style.display = has || take.mode === 'play' ? '' : 'none';
+  cb.style.display = has && take.mode === 'idle' ? '' : 'none';
+}
+
+function startTakeRec() {
+  if (!playing || paused || !player || take.mode === 'rec') return;
+  if (take.mode === 'play') stopTake();
+  resetToStart();
+  Object.assign(take, { mode: 'rec', t: 0, last: -1, rec: new Set(), labelSec: -1 });
+  take.duration = takeDuration();
+  syncTakeBtns();
+  const others = tracked().length;
+  toast(others ? `Merekam aksi ${player.name} sambil memutar ${others} rekaman lain. Tekan T untuk berhenti. 1-9 mengganti actor yang kamu setir.` : `Merekam aksi ${player.name}. Tekan T untuk berhenti. 1-9 mengganti actor yang kamu setir.`);
+}
+
+function startTakePlay() {
+  if (!playing || paused || take.mode === 'play') return;
+  if (take.mode === 'rec') stopTake();
+  if (!tracked().length) { setInfo('Belum ada rekaman aksi. Tekan T untuk merekam.'); return; }
+  resetToStart();
+  Object.assign(take, { mode: 'play', t: 0, last: -1, labelSec: -1 });
+  take.duration = takeDuration();
+  syncTakeBtns();
+  toast('Memutar adegan. Tekan Y untuk berhenti.');
+}
+
+function stopTake(msg = null) {
+  if (take.mode === 'idle') return;
+  const wasRec = take.mode === 'rec';
+  const n = take.rec.size;
+  const secs = take.t;
+  take.mode = 'idle';
+  take.rec = new Set();
+  $('toast').style.display = 'none';
+  syncTakeBtns();
+  if (wasRec) setInfo(`Aksi tersimpan: ${secs.toFixed(1)} detik, ${n} actor direkam. Tekan Y untuk memutar adegan, T untuk merekam actor lain.`);
+  else if (msg) setInfo(msg);
+}
+
+function clearTakes() {
+  const list = tracked();
+  if (!list.length) return;
+  if (!window.confirm(`Hapus rekaman aksi ${list.length} actor?`)) return;
+  list.forEach((a) => { a.track = null; });
+  syncTakeBtns();
+  setInfo('Rekaman aksi dihapus.');
+}
+
+function applyPuppet(a, dt) {
+  if (!sampleTrack(a.track, take.t, _tp)) return;
+  const root = a.root;
+  const px = root.position.x;
+  const pz = root.position.z;
+  const pr = root.rotation.y;
+  root.position.set(_tp.x, _tp.y, _tp.z);
+  root.rotation.y = _tp.r;
+  const dx = _tp.x - px;
+  const dz = _tp.z - pz;
+  const dist = Math.hypot(dx, dz);
+  worldForward(a, _tf);
+  const sign = dx * _tf.x + dz * _tf.z >= 0 ? 1 : -1;
+  const speed = dt > 0 && dist < 400 ? (sign * dist) / dt : 0;
+  driverOfActor(a).speed = speed;
+  if (a.motion === 'person') { if (a.rig) animateRig(a, a.rig, speed, _tp.y > 1, dt); return; }
+  if (!a.motion && a.kind === 'vehicle' && dist < 400) {
+    const dyaw = Math.atan2(Math.sin(_tp.r - pr), Math.cos(_tp.r - pr));
+    const steer = THREE.MathUtils.clamp((dyaw / Math.max(dt, 1e-3)) * 0.12 * sign, -0.5, 0.5);
+    rollWheels(a.vehicle, (sign * dist) / (root.scale.x || 1), steer);
+  }
+}
+
+function stepTake(dt) {
+  if (take.mode === 'idle') return;
+  take.t += dt;
+  if (take.mode === 'rec') {
+    if (player && !wrecked.has(player.id) && take.t - take.last >= 1 / TAKE_HZ) {
+      take.last = take.t;
+      if (!take.rec.has(player.id)) { take.rec.add(player.id); player.track = newTrack(); }
+      const p = player.root.position;
+      pushSample(player.track, take.t, p.x, p.y, p.z, player.root.rotation.y);
+    }
+  } else if (take.t >= take.duration + 0.3) {
+    stopTake('Adegan selesai.');
+    return;
+  }
+  actors.forEach((a) => { if (isPuppet(a) && !wrecked.has(a.id) && !a.seat) applyPuppet(a, dt); });
+  const sec = Math.floor(take.t);
+  if (sec !== take.labelSec) { take.labelSec = sec; syncTakeBtns(); }
+}
+
+$('takeRecBtn').addEventListener('click', () => { if (take.mode === 'rec') stopTake(); else startTakeRec(); $('takeRecBtn').blur(); });
+$('takePlayBtn').addEventListener('click', () => { if (take.mode === 'play') stopTake('Adegan dihentikan.'); else startTakePlay(); $('takePlayBtn').blur(); });
+$('takeClearBtn').addEventListener('click', () => { clearTakes(); $('takeClearBtn').blur(); });
+
 // ---------------------------------------------------------------- zona: gerbang warna, lava, cuci mobil, meteor
 // Gerbang warna / lava / cuci mobil menguji kotak pemicunya terhadap tiap kendaraan; saat kendaraan baru masuk, warnanya
 // diganti (gerbang), dihitamkan (lava), atau dikembalikan dan diperbaiki (cuci). Meteor jatuh berulang di titik target.
@@ -2113,7 +2317,7 @@ function toggleFly() {
   const d = drivers.get(player.id);
   if (!d) return;
   d.flying = !d.flying;
-  if (d.flying) { d.grounded = false; d.vy = Math.max(d.vy || 0, 160); setInfo('Terbang menyala: W/S maju-mundur, A/D belok, Spasi atau E naik, Q turun, Shift ngebut. X untuk berhenti terbang.'); }
+  if (d.flying) { d.grounded = false; d.vy = Math.max(d.vy || 0, 160); setInfo('Jetpack menyala: mouse mengarahkan, W maju, S mundur, A/D belok, Spasi/E naik, Q turun (di tanah = mati), Shift ngebut, X mematikan.'); }
   else setInfo('Terbang dimatikan, orang turun.');
 }
 
@@ -2237,6 +2441,9 @@ function applyPendingPaths() {
   return names.join(', ');
 }
 
+const _flyF = new THREE.Vector3();
+const _flyUp = new THREE.Vector3(0, 1, 0);
+let lastSpaceAt = 0;
 function playKey(e, down) {
   const k = e.key === ' ' ? 'space' : e.key.toLowerCase();
   if (down && !e.repeat) {
@@ -2249,20 +2456,29 @@ function playKey(e, down) {
     }
     if (paused) return;                 // menu jeda terbuka: tombol lain diabaikan (Enter menekan tombol terfokus)
     if (k === 'enter') { exitPlay(true); e.preventDefault(); return; }
-    if (k === 'tab') {
-      e.preventDefault();
+    if (k === 'tab') { e.preventDefault(); exitPlay(true); return; }      // Tab: kembali ke Bangun dengan posisi sekarang
+    if (k === '[' || k === ']') {
       const list = drivable();
-      switchPlayer(list[(list.indexOf(player) + (e.shiftKey ? -1 : 1) + list.length) % list.length]);
+      switchPlayer(list[(list.indexOf(player) + (k === '[' ? -1 : 1) + list.length) % list.length]);
       return;
     }
     if (/^[1-9]$/.test(k)) { switchPlayer(drivable()[Number(k) - 1]); return; }
     if (k === 'b') { showColliders = !showColliders; return; }
     if (k === 'p') { manual.delete(player.id); return; }
     if (k === 'j') { togglePathRec(); return; }
+    if (k === 't') { if (take.mode === 'rec') stopTake(); else startTakeRec(); return; }
+    if (k === 'y') { if (take.mode === 'play') stopTake('Adegan dihentikan.'); else startTakePlay(); return; }
     if (k === 'f') { toggleSeat(); return; }
     if (k === 'r') { toggleRecording(); return; }
     if (k === 'g') { fireRocket(); return; }
     if (k === 'x') { toggleFly(); return; }
+    if (k === 'space' && player && player.motion === 'person') {
+      // Spasi dua kali cepat (lompat lalu Spasi lagi di udara) menyalakan jetpack, seperti di GTA San Andreas.
+      const now = performance.now();
+      const dd = drivers.get(player.id);
+      if (dd && !dd.flying && now - lastSpaceAt < 450) toggleFly();
+      lastSpaceAt = now;
+    }
     if (k === 'backspace') { e.preventDefault(); respawnAll(); return; }
     if (k === 'l') { if (player && player.kind === 'vehicle' && !player.motion) { const dark = look.light !== undefined && look.light <= 0.5; const on = player.lights === 'on' || (player.lights !== 'off' && dark); player.lights = on ? 'off' : 'on'; setInfo(`Lampu ${player.name} ${on ? 'dimatikan' : 'dinyalakan'}.`); } return; }
     if (k === 'h') { audio.oneShot(player.id, 'horn'); return; }
@@ -2861,8 +3077,9 @@ $('pAO').addEventListener('click', () => { setLook({ ao: !look.ao }); $('pAO').c
 
 // ---------------------------------------------------------------- mode (tab) dan petunjuk tombol
 const HINTS = {
-  bangun: [['WASD', 'geser kamera'], ['Q E', 'putar kamera'], ['Roda', 'zoom'], ['Klik', 'pilih'], ['1 2 3', 'alat'], ['Ctrl D', 'duplikat'], ['Home', 'lihat semua']],
-  main: [['WASD', 'jalan'], ['X', 'terbang (orang)'], ['G', 'roket pelangi'], ['Spasi', 'rem / lompat / naik'], ['Shift', 'ngebut'], ['H', 'klakson'], ['F', 'naik/turun'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ganti kendaraan'], ['Esc', 'jeda']],
+  bangun: [['Klik kartu', 'taruh model'], ['Tab', 'Main'], ['Seret', 'geser objek'], ['Seret di kosong', 'pilih banyak'], ['Seret kanan', 'putar kamera'], ['WASD', 'geser kamera'], ['Roda', 'zoom'], ['Del', 'hapus'], ['Ctrl D', 'duplikat']],
+  tempel: [['Klik', 'taruh'], ['R', 'putar'], ['Esc / klik kanan', 'selesai'], ['WASD', 'geser kamera'], ['Roda', 'zoom']],
+  main: [['WASD', 'jalan'], ['X / Spasi 2x', 'jetpack (orang)'], ['G', 'roket pelangi'], ['Spasi', 'rem / lompat / naik'], ['Shift', 'ngebut'], ['H', 'klakson'], ['F', 'naik/turun'], ['C', 'kamera'], ['J', 'rekam jalur'], ['Tab', 'ke Bangun'], ['T', 'rekam aksi'], ['Y', 'putar adegan'], ['1-9 [ ]', 'ganti kendaraan'], ['Esc', 'jeda']],
 };
 function setModeTabs() {
   $('tabBangun').classList.toggle('on', !playing);
@@ -2871,7 +3088,7 @@ function setModeTabs() {
   $('tabMain').setAttribute('aria-pressed', String(playing));
   const box = $('hintItems');
   box.textContent = '';
-  (playing ? HINTS.main : HINTS.bangun).forEach(([key, text]) => {
+  (playing ? HINTS.main : (placing ? HINTS.tempel : HINTS.bangun)).forEach(([key, text]) => {
     const item = document.createElement('div');
     item.className = 'hintItem';
     const cap = document.createElement('span');
@@ -4065,6 +4282,11 @@ window.addEventListener('keydown', (e) => {
     else if (k === 'enter') $('wizNext').click();
     return;
   }
+  if (placing) {
+    if (k === 'escape') { cancelPlacing(); return; }
+    if (k === 'r') { placing.yaw += e.shiftKey ? -90 : 90; updateGhost(); return; }
+  }
+  if (k === 'tab' && !e.ctrlKey && !e.altKey && !e.metaKey) { e.preventDefault(); enterPlay(); return; }     // Tab: langsung Main
   if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo(); return; }
   if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); redo(); return; }
   if ((e.ctrlKey || e.metaKey) && k === 'd') { e.preventDefault(); duplicateSelected(); return; }
@@ -4123,10 +4345,9 @@ fetch('models/manifest.json').then((r) => r.json()).then((names) => {
     o.value = n; o.textContent = n.replace(/\.[^.]+$/, '');
     sel.appendChild(o);
   });
+  palette.refresh();
 }).catch(() => { $('builtin').style.display = 'none'; });
-$('builtin').addEventListener('change', async (e) => {
-  const name = e.target.value;
-  e.target.value = '';
+async function addBuiltinInner(name) {
   if (!name) return;
   if (name === '__water') {
     setBusy('Menyiapkan perairan...');
@@ -4194,6 +4415,336 @@ $('builtin').addEventListener('change', async (e) => {
     setInfo(`Gagal mengambil ${name}: ${err.message || err}`);
     setBusy('');
   }
+}
+/** Menambah item bawaan/berkas manifest; `at` = { x, z, yaw } bila pengguna memilih tempatnya. */
+async function addBuiltin(name, at = null) {
+  placeAt = at;
+  try { await addBuiltinInner(name); } finally { placeAt = null; }
+}
+$('builtin').addEventListener('change', async (e) => {
+  const name = e.target.value;
+  e.target.value = '';
+  await addBuiltin(name);
+});
+
+// ================================================================ Pustaka, mode tempel, geser, dan pilih banyak
+// Gaya game strategi (Age of Empires): klik kartu di pustaka, bayangan model mengikuti kursor di tanah (menempel ke
+// kisi), klik untuk menaruh, R memutar, Esc atau klik kanan selesai. Objek digeser langsung dengan menyeretnya;
+// seret kotak di tempat kosong memilih banyak objek sekaligus.
+const multiBoxes = new Map();   // id actor terpilih bersama -> { helper, box }
+function syncMultiBoxes() {
+  const keep = multi.size >= 2;
+  multiBoxes.forEach((m, id) => {
+    if (keep && multi.has(id)) return;
+    scene.remove(m.helper);
+    m.helper.geometry?.dispose?.();
+    multiBoxes.delete(id);
+  });
+  if (!keep) return;
+  multi.forEach((id) => {
+    if (multiBoxes.has(id)) return;
+    const a = actors.get(id);
+    if (!a) return;
+    const box = worldBox(a).clone();
+    const helper = new THREE.Box3Helper(box, 0xffd400);
+    scene.add(helper);
+    multiBoxes.set(id, { helper, box });
+  });
+}
+function selectMany(ids) {
+  const list = ids.filter((id) => actors.has(id));
+  if (list.length <= 1) { select(list[0] || null); return; }
+  select(list[0]);
+  list.forEach((id) => multi.add(id));
+  gizmo.detach();
+  syncMultiBoxes();
+  refreshList();
+  setInfo(`${list.length} objek terpilih: seret untuk menggeser bersama, Del menghapus, Ctrl+D menggandakan.`);
+}
+function toggleMulti(id) {
+  const cur = new Set(multi.size ? multi : (selectedId ? [selectedId] : []));
+  if (cur.has(id)) cur.delete(id); else cur.add(id);
+  selectMany([...cur]);
+}
+
+// ---- isi pustaka
+const mineItems = [];
+function currentItems() {
+  const out = [];
+  [...$('builtin').options].forEach((o) => {
+    if (!o.value) return;
+    const label = o.textContent.replace(/^(Rintangan|Bahaya|NPC|Zona|Peta):\s*/, '');
+    out.push({ id: o.value, name: o.value, label, cat: categoryOf(o.value, o.textContent), kind: 'builtin' });
+  });
+  return out.concat(mineItems);
+}
+const libTextCache = new Map();
+async function libText(item) {
+  if (libTextCache.has(item.id)) return libTextCache.get(item.id);
+  let text = null;
+  if (item.kind === 'mine') text = item.text;
+  else if (item.name === '__minifig') text = MINIFIG_LDR;
+  else if (item.name === '__minifig_cape') text = MINIFIG_CAPE_LDR;
+  else if (item.name === '__water') text = WATER_LDR;
+  else if (item.name.startsWith('__ob_')) { const ob = OBSTACLES[item.name.slice(5)]; text = ob && ob.ldr; }
+  else if (item.name.startsWith('__npc_')) { const r = NPC_ROLES[item.name.slice(6)]; text = r && r.ldr; }
+  else if (!item.name.startsWith('__')) {
+    const res = await fetch(`models/${encodeURIComponent(item.name)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    text = await res.text();
+  }
+  if (text == null) throw new Error('item ini tidak punya model');
+  libTextCache.set(item.id, text);
+  return text;
+}
+function rememberMine(label, text) {
+  const rid = `${label}|${text.length}`;
+  if (mineItems.some((m) => m.rid === rid)) return;
+  mineItems.push({ id: `mine:${rid}`, rid, name: label, label, cat: 'saya', kind: 'mine', text });
+  myModels.put({ id: rid, label, text, added: Date.now() });
+  palette.refresh();
+}
+const palette = createPalette({
+  root: $('palette'),
+  items: currentItems,
+  loadText: libText,
+  onPick: (item) => pickItem(item),
+  onRemove: (item) => {
+    const i = mineItems.indexOf(item);
+    if (i >= 0) mineItems.splice(i, 1);
+    myModels.remove(item.rid);
+    palette.refresh();
+  },
+});
+myModels.all().then((list) => {
+  list.sort((a, b) => (a.added || 0) - (b.added || 0)).forEach((r) => {
+    mineItems.push({ id: `mine:${r.id}`, rid: r.id, name: r.label, label: r.label, cat: 'saya', kind: 'mine', text: r.text });
+  });
+  palette.refresh();
+});
+function setLeftTab(t) {
+  $('left').dataset.tab = t;
+  $('tabLib').classList.toggle('on', t === 'lib');
+  $('tabActors').classList.toggle('on', t === 'actors');
+}
+$('tabLib').addEventListener('click', () => setLeftTab('lib'));
+$('tabActors').addEventListener('click', () => setLeftTab('actors'));
+
+// ---- mode tempel
+let placing = null;             // { item, yaw, x, z, ghost, token, adding }
+const ghostMats = new Map();
+function ghostMat(m) {
+  let g = ghostMats.get(m);
+  if (!g) { g = m.clone(); g.transparent = true; g.opacity = 0.5; g.depthWrite = false; ghostMats.set(m, g); }
+  return g;
+}
+function itemScale(item) {
+  if (item.name.startsWith('__ob_')) { const ob = OBSTACLES[item.name.slice(5)]; return ob ? (ob.ramp ? 1.5 : (ob.scale || 1)) : 1; }
+  if (item.name.startsWith('__npc_')) { const r = NPC_ROLES[item.name.slice(6)]; return r ? r.scale : 1; }
+  return 1;
+}
+function pickItem(item) {
+  if (item.name.startsWith('__map_')) { addBuiltin(item.name); return; }
+  if (placing && placing.item.id === item.id) { cancelPlacing(); return; }
+  startPlacing(item);
+}
+async function startPlacing(item) {
+  cancelPlacing(true);
+  if (brickMode) setBrickMode(false);
+  if (pathMode) setPathMode(false);
+  if (wizard) closeWizard();
+  select(null);
+  const token = {};
+  placing = { item, yaw: 0, x: orbit.target.x, z: orbit.target.z, ghost: null, token, adding: false };
+  document.body.classList.add('placing');
+  palette.setActive(item.id);
+  setModeTabs();
+  setInfo(`Menaruh ${item.label}: klik di peta untuk menaruh, R memutar, Esc atau klik kanan selesai.`);
+  try {
+    const text = await libText(item);
+    const model = await parseLDraw(text);
+    if (!placing || placing.token !== token) { model.traverse((n) => { if (n.geometry) n.geometry.dispose(); }); return; }
+    const root = new THREE.Group();
+    root.add(model);
+    model.traverse((n) => {
+      if (n.isLineSegments) { n.visible = false; return; }
+      if (!n.isMesh) return;
+      n.castShadow = false;
+      n.receiveShadow = false;
+      n.material = Array.isArray(n.material) ? n.material.map(ghostMat) : ghostMat(n.material);
+    });
+    root.scale.setScalar(itemScale(item));
+    scene.add(root);
+    placing.ghost = root;
+    updateGhost();
+  } catch (err) {
+    console.error(err);
+    setInfo(`Gagal menyiapkan ${item.label}: ${err.message || err}`);
+    if (placing && placing.token === token) cancelPlacing(true);
+  }
+}
+function updateGhost() {
+  if (!placing || !placing.ghost) return;
+  placing.ghost.position.set(placing.x, 0, placing.z);
+  placing.ghost.rotation.y = THREE.MathUtils.degToRad(placing.yaw);
+}
+function cancelPlacing(silent = false) {
+  if (!placing) return;
+  const g = placing.ghost;
+  if (g) { scene.remove(g); g.traverse((n) => { if (n.geometry) n.geometry.dispose(); }); }
+  placing = null;
+  document.body.classList.remove('placing');
+  palette.setActive(null);
+  setModeTabs();
+  if (!silent) setInfo('Selesai menaruh.');
+}
+async function placeNow(e) {
+  if (!placing || !placing.ghost || placing.adding) return;
+  const g = groundPoint(e);
+  if (!g) return;
+  const [x, z] = snapXZ(g);
+  const item = placing.item;
+  const at = { x, z, yaw: placing.yaw };
+  placing.adding = true;
+  try {
+    if (item.kind === 'mine') {
+      placeAt = at;
+      try { await addModelFromText(item.text, item.label); } finally { placeAt = null; }
+    } else {
+      await addBuiltin(item.name, at);
+    }
+  } finally {
+    if (placing) placing.adding = false;
+  }
+  select(null);     // gizmo tidak muncul selagi masih menempel; model yang baru ditaruh bisa langsung diseret
+}
+renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+// ---- seret kartu ke peta, geser objek, seret kotak
+let libDrag = null;
+let dragArm = null;
+let rubber = null;
+let rightDown = null;
+const rubberEl = $('rubber');
+$('palette').addEventListener('palettedrag', (e) => { libDrag = { item: e.detail.item, x: e.detail.x, y: e.detail.y, started: false }; });
+
+function actorIdAt(e) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ndc.set(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+  raycaster.setFromCamera(ndc, camera);
+  const hits = raycaster.intersectObjects([...actors.values()].map((x) => x.root), true).filter((h) => isShown(h.object));
+  if (!hits.length) return null;
+  let o = hits[0].object;
+  while (o && !o.userData.actorId) o = o.parent;
+  return o ? o.userData.actorId : null;
+}
+
+// Capture di kontainer viewport: berjalan sebelum OrbitControls dan gizmo di canvas.
+viewportEl.addEventListener('pointerdown', (e) => {
+  if (playing) return;
+  if (e.button === 2) { rightDown = { x: e.clientX, y: e.clientY }; return; }
+  if (e.button !== 0) return;
+  orbit.mouseButtons.LEFT = e.altKey ? THREE.MOUSE.ROTATE : -1;
+  if (e.altKey || placing || wizard || pathMode || brickMode || gizmo.axis || e.target !== renderer.domElement) return;
+  const id = actorIdAt(e);
+  if (id) {
+    const g = groundPoint(e);
+    if (!g) return;
+    const ids = multi.has(id) ? [...multi] : [id];
+    dragArm = {
+      id, ids, start: g, moved: false, x: e.clientX, y: e.clientY,
+      origins: new Map(ids.map((i) => [i, { x: actors.get(i).root.position.x, z: actors.get(i).root.position.z }])),
+      boxes: new Map(),
+    };
+  } else {
+    rubber = { x: e.clientX, y: e.clientY, moved: false, add: e.shiftKey };
+  }
+}, true);
+
+window.addEventListener('pointermove', (e) => {
+  if (libDrag && !libDrag.started && Math.hypot(e.clientX - libDrag.x, e.clientY - libDrag.y) > 8) {
+    libDrag.started = true;
+    startPlacing(libDrag.item);
+  }
+  if (placing && e.target === renderer.domElement) {
+    const g = groundPoint(e);
+    if (g) { [placing.x, placing.z] = snapXZ(g); updateGhost(); }
+  }
+  if (dragArm) {
+    if (!dragArm.moved) {
+      if (Math.hypot(e.clientX - dragArm.x, e.clientY - dragArm.y) < 5) return;
+      dragArm.moved = true;
+      pushUndo();
+      if (!multi.has(dragArm.id) && selectedId !== dragArm.id) select(dragArm.id);
+      multiBoxes.forEach((m, id) => dragArm.boxes.set(id, m.box.clone()));
+    }
+    const g = groundPoint(e);
+    if (!g) return;
+    const o = dragArm.origins.get(dragArm.id);
+    const [sx, sz] = snapXZ({ x: o.x + (g.x - dragArm.start.x), z: o.z + (g.z - dragArm.start.z) });
+    const dx = sx - o.x;
+    const dz = sz - o.z;
+    dragArm.ids.forEach((i) => {
+      const a = actors.get(i);
+      const oo = dragArm.origins.get(i);
+      if (a) { a.root.position.x = oo.x + dx; a.root.position.z = oo.z + dz; }
+    });
+    dragArm.boxes.forEach((b, id) => { const m = multiBoxes.get(id); if (m) m.box.copy(b).translate(new THREE.Vector3(dx, 0, dz)); });
+    syncProps();
+    return;
+  }
+  if (rubber) {
+    if (!rubber.moved && Math.hypot(e.clientX - rubber.x, e.clientY - rubber.y) < 5) return;
+    rubber.moved = true;
+    const vr = viewportEl.getBoundingClientRect();
+    rubberEl.style.display = 'block';
+    rubberEl.style.left = `${Math.min(rubber.x, e.clientX) - vr.left}px`;
+    rubberEl.style.top = `${Math.min(rubber.y, e.clientY) - vr.top}px`;
+    rubberEl.style.width = `${Math.abs(e.clientX - rubber.x)}px`;
+    rubberEl.style.height = `${Math.abs(e.clientY - rubber.y)}px`;
+  }
+});
+
+window.addEventListener('pointerup', (e) => {
+  if (libDrag) {
+    const d = libDrag;
+    libDrag = null;
+    if (d.started) {
+      if (e.target === renderer.domElement) placeNow(e).then(() => cancelPlacing(true));
+      else cancelPlacing(true);
+    }
+  }
+  if (e.button === 2 && rightDown) {
+    const moved = Math.hypot(e.clientX - rightDown.x, e.clientY - rightDown.y);
+    rightDown = null;
+    if (moved < 5 && placing) cancelPlacing();
+  }
+  if (dragArm) {
+    const was = dragArm;
+    dragArm = null;
+    if (was.moved) { was.boxes.clear(); refreshList(); return; }
+  }
+  if (rubber) {
+    const rb = rubber;
+    rubber = null;
+    rubberEl.style.display = 'none';
+    if (!rb.moved) return;
+    const r = renderer.domElement.getBoundingClientRect();
+    const x0 = Math.min(rb.x, e.clientX); const x1 = Math.max(rb.x, e.clientX);
+    const y0 = Math.min(rb.y, e.clientY); const y1 = Math.max(rb.y, e.clientY);
+    const ids = rb.add ? [...(multi.size ? multi : (selectedId ? [selectedId] : []))] : [];
+    const c = new THREE.Vector3();
+    actors.forEach((a) => {
+      const b = worldBox(a);
+      if (b.isEmpty()) return;
+      b.getCenter(c).project(camera);
+      if (c.z > 1) return;
+      const sx = r.left + ((c.x + 1) / 2) * r.width;
+      const sy = r.top + ((1 - c.y) / 2) * r.height;
+      if (sx >= x0 && sx <= x1 && sy >= y0 && sy <= y1 && !ids.includes(a.id)) ids.push(a.id);
+    });
+    if (ids.length) selectMany(ids); else select(null);
+  }
 });
 
 // ---------------------------------------------------------------- loop
@@ -4235,8 +4786,10 @@ function frame() {
   if (playing && !paused) {
     stepPlay(dt);
     shadowTick += 1;
-    // bayangan 30x per detik cukup; saat merekam atau frame berat (>18 ms) 20x per detik supaya gerak tetap lancar
-    if (shadowTick % (recording || perfStat.frame > 18 ? 3 : 2) === 0) renderer.shadowMap.needsUpdate = true;
+    // Bermain: bayangan 30x per detik cukup, 20x bila frame berat (>18 ms) supaya gerak tetap lancar.
+    // Merekam: SETIAP frame. Bayangan yang diperbarui jarang tertinggal dari benda yang bergerak lalu melompat, dan
+    // di video lompatan itu tampak sebagai bayangan berkedip.
+    if (recording || shadowTick % (perfStat.frame > 18 ? 3 : 2) === 0) renderer.shadowMap.needsUpdate = true;
   }
   if (!playing) {
     // Bangun: bayangan dihitung ulang hanya bila posisi/ukuran actor berubah (atau tiap ~0,5 dtk untuk perubahan lain).
