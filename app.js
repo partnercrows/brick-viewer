@@ -3623,6 +3623,20 @@ function shiftedBoxOverlapVolume(a, b, offX, offY, offZ) {
   return ox * oy * oz;
 }
 
+/** Sumbu putar sebuah roda dari ukuran kotaknya: sumbu yang kedua ukuran tegak lurusnya paling mirip (lihat collectDriveWheels). */
+function wheelRoundAxisVector(dims) {
+  let best = -1;
+  let bestRound = Infinity;
+  for (let i = 0; i < 3; i++) {
+    const a = dims[(i + 1) % 3];
+    const b = dims[(i + 2) % 3];
+    const r = Math.abs(a - b) / Math.max(a, b, 1e-6);
+    if (r < bestRound) { bestRound = r; best = i; }
+  }
+  if (best < 0 || bestRound > 0.15) return null;
+  return new THREE.Vector3(best === 0 ? 1 : 0, best === 1 ? 1 : 0, best === 2 ? 1 : 0);
+}
+
 // Scores all six axes and keeps them RANKED, cheapest-obstruction first, rather than
 // only the winner: if the best axis still turns out to collide once the whole flight is
 // sampled, collision avoidance needs a real alternative to fall back to (see
@@ -3632,6 +3646,27 @@ function shiftedBoxOverlapVolume(a, b, offX, offY, offZ) {
 function computeApproachDirections(entries, { perPartDuration, groundY, medianDim, partMaxDims, arcHeightBase }) {
   const partDurationOf = (e) => perPartDuration * (e.durationScale || 1);
   const size = new THREE.Vector3();
+
+  // Sumbu roda per keping. Ban jelas sumbunya (kotaknya pipih), tetapi velg kecil bisa berkotak hampir kubus sehingga
+  // sumbunya tidak bisa dibaca dari ukuran; velg seperti itu memakai sumbu roda lain yang jelas dan saling bersentuhan
+  // dengannya (ban yang membungkusnya).
+  const wheelAxisByEntry = new Map();
+  const wheelEntries = entries.filter((e) => e.restWorldBox && !e.restWorldBox.isEmpty() && isWheelPart(e.part));
+  wheelEntries.forEach((e) => {
+    const sz = e.restWorldBox.getSize(new THREE.Vector3());
+    const dm = [sz.x, sz.y, sz.z];
+    const v = wheelRoundAxisVector(dm);
+    if (!v) return;
+    const i = v.x ? 0 : (v.y ? 1 : 2);
+    const perp = Math.max(dm[(i + 1) % 3], dm[(i + 2) % 3]);
+    if (Math.abs(dm[i] - perp) / Math.max(perp, 1e-6) > 0.1) wheelAxisByEntry.set(e, v);
+  });
+  const knownWheels = [...wheelAxisByEntry.entries()];
+  wheelEntries.forEach((e) => {
+    if (wheelAxisByEntry.has(e)) return;
+    const hit = knownWheels.find(([o]) => o.restWorldBox.intersectsBox(e.restWorldBox));
+    if (hit) wheelAxisByEntry.set(e, hit[1]);
+  });
 
   entries.forEach((e, i) => {
     e.approachRanking = APPROACH_AXES.slice();
@@ -3696,7 +3731,18 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
     // arbitrary direction, so nothing else in the path needs the axis to be cardinal.
     const trueAxis = e.connectionAxis;
     let axesToScore;
-    if (trueAxis) {
+    let wheelPreferred = null;
+    // Ban dan velg (bagian berkategori roda yang bulat) dimasukkan SEARAH POROSNYA, dari samping: ban direnggangkan melewati
+    // tepi velg, tidak dijatuhkan dari atas. Ban tidak punya sambungan stud/as sendiri, jadi tanpa ini arahnya hanya
+    // ditentukan oleh sisi yang paling lapang, biasanya atas. As yang diketahui dari graf sambungan (velg pada as) tetap
+    // dipakai oleh cabang di bawah.
+    const wheelDir = wheelAxisByEntry.get(e) || (isWheelPart(e.part) ? wheelRoundAxisVector(dims) : null);
+    if (wheelDir && !(trueAxis && e.connectionAxial && axialInsertionLock)) {
+      // Dua arah sepanjang poros didahulukan; arah lain tetap tersedia di belakangnya sebagai cadangan bila sisi samping
+      // terhalang (mis. velg di dalam fender), karena memaksakan jalur samping lewat badan lebih buruk daripada datang dari atas.
+      wheelPreferred = [[wheelDir.x, wheelDir.y, wheelDir.z], [-wheelDir.x, -wheelDir.y, -wheelDir.z]];
+      axesToScore = [...wheelPreferred, ...APPROACH_AXES.filter((a) => !wheelPreferred.some((w) => w[0] === a[0] && w[1] === a[1] && w[2] === a[2]))];
+    } else if (trueAxis) {
       // The true axis is offered as an ADDITIONAL candidate, listed first so it wins ties.
       // Every cardinal axis stays available behind it, ordered by how closely it agrees with
       // the true one.
@@ -3798,6 +3844,10 @@ function computeApproachDirections(entries, { perPartDuration, groundY, medianDi
     // now has its real direction available as a candidate rather than being approximated by
     // whichever axis happened to score best.
     scored.sort((a, b) => (a.blocked - b.blocked) || (a.rank - b.rank));
+    if (wheelPreferred) {
+      const isPref = (sc) => wheelPreferred.some((w) => w[0] === sc.axis[0] && w[1] === sc.axis[1] && w[2] === sc.axis[2]);
+      scored.sort((a, b) => (isPref(b) ? 1 : 0) - (isPref(a) ? 1 : 0));   // stabil: urutan di dalam tiap kelompok tetap
+    }
     // For a rod the ranking holds ONLY the two end-on directions — no sideways fallback.
     // Leaving them on the end as a last resort did not work: collision avoidance tries the
     // top three ranked axes, so it could reach past both end-on options and pick a
@@ -5137,7 +5187,7 @@ let lastBatchGroups = 0;
  * tujuannya (diperlebar) tidak beririsan dengan anggota kelompok. Urutan tetap valid; hanya sedikit digeser maju.
  */
 function groupIndependentBatches(order, batchSize, { supportGraph, contactGraph, connectionAxisByPair, medianDim }) {
-  const margin = Math.max(medianDim, 1);
+  const margin = Math.max(medianDim, 1) * 0.25;   // terukur di mobil 201 keping: 77 -> 52 langkah dengan tembus yang sama
   const pos = new Map(order.map((p, i) => [p, i]));
   const boxes = new Map(order.map((p) => [p, getRestWorldAABB(p).clone().expandByScalar(margin * 0.5)]));
   const neighboursOf = (p) => {
@@ -9212,6 +9262,7 @@ window.__rackInfo = () => {
 
 window.__debug = {
   get preparing() { return preparingNow; },
+  get batchGroups() { return lastBatchGroups; },
   scene, camera, controls, renderer, THREE, ground, groundMat,
   get model() { return model; },
   get assemblyPhase() { return assemblyPhase; },
