@@ -448,6 +448,8 @@ const pieceSpeedEl = document.getElementById('pieceSpeed');
 const batchSizeEl = document.getElementById('batchSize');
 const batchHintEl = document.getElementById('batchHint');
 const batchAvoidClipEl = document.getElementById('batchAvoidClip');
+// Gaya "Rak komponen" meniru orang merakit: selalu bebas tembus (kelompok hanya keping yang saling bebas + pencarian jalur penuh).
+const avoidClipOn = () => !!(batchAvoidClipEl && batchAvoidClipEl.checked) || isRackStyle();
 const autoTargetDurationEl = document.getElementById('autoTargetDuration');
 const targetDurationSecondsEl = document.getElementById('targetDurationSeconds');
 const targetDurationReadoutEl = document.getElementById('targetDurationReadout');
@@ -5022,7 +5024,7 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
       // tujuannya (lihat describeConflict: "enclosed"); sisa tangga hanya membuang waktu. Di model padat itu SEMUA
       // bagian dan satu prepare memakan lebih dari dua menit.
       candidatesTried++;
-      if (candidatesTried >= STAGNATION_CANDIDATES && !(entries.length <= FULL_SEARCH_MAX_PARTS && batchAvoidClipEl && batchAvoidClipEl.checked) && best.cost >= e.firstCandidateCost) break;
+      if (candidatesTried >= STAGNATION_CANDIDATES && !(entries.length <= FULL_SEARCH_MAX_PARTS && avoidClipOn()) && best.cost >= e.firstCandidateCost) break;
     }
     apply(best.cfg);
     prevLift = best.cfg.lift;
@@ -5633,7 +5635,7 @@ function easeOutBack(x) {
 
 function updateRack(elapsed) {
   if (!rack.active || !rack.group) return;
-  rack.group.visible = assemblyPhase !== 'done';
+  rack.group.visible = assemblyPhase !== 'done' && !preparingNow;
   const plan = rack.plan;
   const pullsDone = (key) => {
     const a = plan.pulls.get(key);
@@ -5698,7 +5700,7 @@ function updateRackCables(elapsed, duration) {
 
 // Kamera dikunci selama merakit (dan jeda): posisi awal keping dan rak sama-sama terikat pada pose kamera saat disiapkan.
 function syncRackCameraLock() {
-  if (rack.group) rack.group.visible = assemblyPhase !== 'done';   // setelah selesai, rak (yang sudah kosong) disembunyikan
+  if (rack.group) rack.group.visible = assemblyPhase !== 'done' && !preparingNow;   // setelah selesai, rak (yang sudah kosong) disembunyikan; selama persiapan rak belum berisi
   const want = rack.active && (assemblyPhase === 'playing' || assemblyPhase === 'paused' || !!rackCenter || !!rackSpin);
   if (want && !rack.locked) { rack.locked = true; rack.prevEnabled = controls.enabled; controls.enabled = false; }
   else if (!want && rack.locked) { rack.locked = false; controls.enabled = rack.prevEnabled; }
@@ -5706,9 +5708,12 @@ function syncRackCameraLock() {
 
 const PREPARE_OVERLAY_MIN_PARTS = 120;
 let prepareGeneration = 0;
+let preparingNow = 0;      // >0 selama prepareAssembly masih berjalan: Mulai rakit ditunda, rak belum siap dan keping lama masih tersisa
 let prepareOverlayOwned = false;   // overlay ini dinyalakan oleh prepareAssembly (bukan oleh impor), jadi prepare terakhir yang mematikannya
 async function prepareAssembly(root, parts = null, options = {}) {
   const gen = ++prepareGeneration;
+  preparingNow += 1;
+  setPlayLocked(true);
   const count = parts ? parts.length : collectParts(root).length;
   if (count >= PREPARE_OVERLAY_MIN_PARTS && loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') {
     prepareOverlayOwned = true;
@@ -5718,6 +5723,8 @@ async function prepareAssembly(root, parts = null, options = {}) {
   try {
     return await prepareAssemblyCore(root, parts, options, gen);
   } finally {
+    preparingNow -= 1;
+    if (preparingNow <= 0) { preparingNow = 0; setPlayLocked(false); if (rack.active) syncRackCameraLock(); }
     // Hanya prepare TERBARU yang mematikan overlay: yang lebih lama berhenti sendiri (stale) dan tidak boleh
     // meninggalkannya menyala, sebaliknya prepare baru yang menumpang pada overlay itu juga tidak memilikinya.
     if (gen === prepareGeneration && prepareOverlayOwned) {
@@ -5743,6 +5750,9 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     assemblyPhase = 'idle';
     return;
   }
+  // Simulasi yang masih berjalan tidak boleh menyentuh keping selama dipersiapkan ulang.
+  assemblyPhase = 'idle';
+  updatePlayPauseButton();
 
   // Auto target duration: rescale pacing to fit a requested total runtime instead of
   // the fixed per-piece slider — essential for big official sets, where even the
@@ -6105,7 +6115,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   if (batchHintEl) batchHintEl.textContent = batchSize > 1
     ? `${batchSize} keping terpasang sekaligus: ±${Math.ceil(buildOrder.length / batchSize)} langkah untuk ${buildOrder.length} keping (satu per satu: ${buildOrder.length}).`
     : 'Satu per satu: tiap keping menunggu giliran. Pilih lebih banyak supaya beberapa keping terpasang bersamaan, atau Otomatis untuk model besar (1000+ keping).';
-  if (batchSize > 1 && batchAvoidClipEl && batchAvoidClipEl.checked) {
+  if (batchSize > 1 && avoidClipOn()) {
     const grouped = groupIndependentBatches(buildOrder, batchSize, { supportGraph, contactGraph, connectionAxisByPair, medianDim });
     buildOrder = grouped.order;
     buildOrder.forEach((part, i) => {
@@ -6208,6 +6218,9 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     // resolves a fallback, must not leave a part hidden or mid-pop.
     e.part.visible = !(instantSnap || hideUntilTurn || e.instantFallback);
     e.part.scale.copy(e.restScale);
+    // Selama persiapan (berjalan bertahap) simulasi lama bisa sempat memproses keping baru dan menandainya mendarat;
+    // tanpa ini keping itu tetap "sudah jadi" saat rakitan diulang.
+    e.landed = false;
   });
 
   explodeState = { elapsed: 0, useArc, arcHeight };
@@ -6384,6 +6397,12 @@ function settleAssembled() {
 }
 
 const playPauseIconEl = playPauseBtn.querySelector('.playPauseIcon');
+// Selama persiapan tombol mulai tidak bisa ditekan (keping dan rak lama belum diganti yang baru).
+function setPlayLocked(on) {
+  playPauseBtn.disabled = !!on;
+  playPauseBtn.style.opacity = on ? '0.55' : '';
+}
+
 function updatePlayPauseButton() {
   const playing = assemblyPhase === 'playing';
   const label = playing ? 'Jeda' : 'Mulai rakit';
@@ -8244,6 +8263,7 @@ playPauseBtn.addEventListener('click', async () => {
     setStatus('Muat model dulu.', 'error');
     return;
   }
+  if (preparingNow) { setStatus('Rakitan masih disiapkan, tunggu sebentar...', 'ready'); return; }
   ensureAudioUnlocked();
   if (assemblyPhase === 'playing') {
     pauseAssembly();
@@ -8447,10 +8467,11 @@ if (moreActionsToggleEl) {
 }
 
 
-restartBtn.addEventListener('click', () => {
+restartBtn.addEventListener('click', async () => {
   if (!model) return;
-  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
-  setStatus('Disiapkan ulang. Tekan "Mulai rakit".', 'ready');
+  setStatus('Menyiapkan ulang rakitan...', 'ready');
+  await prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  if (!preparingNow) setStatus('Disiapkan ulang. Tekan "Mulai rakit".', 'ready');
 });
 
 batchSizeEl.addEventListener('change', () => {
@@ -9190,6 +9211,7 @@ window.__rackInfo = () => {
 };
 
 window.__debug = {
+  get preparing() { return preparingNow; },
   scene, camera, controls, renderer, THREE, ground, groundMat,
   get model() { return model; },
   get assemblyPhase() { return assemblyPhase; },
