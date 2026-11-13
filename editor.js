@@ -566,9 +566,37 @@ function docSubfileContext() {
  * resolusi library lokal, DAN geometri inline diselesaikan persis seperti di perakit —
  * tanpa menulis pengurai .dat sendiri.
  */
+// Part yang tidak ada di mana pun (bukan sub-berkas dokumen, bukan di pustaka lokal, 404 di CDN). LDrawLoader tidak pernah
+// memanggil callback untuk part seperti itu: ia mengulang permintaan 404 tanpa henti, sehingga satu part hilang menahan SELURUH
+// parse batch sampai 3 menit ("Menyiapkan geometri part — 0 dari N" yang tidak bergerak). Ketahuilah lebih dulu, lewat
+// pemeriksaan ringan, lalu lewati part itu. Gagal jaringan dianggap "mungkin ada" supaya perilaku lama tidak berubah.
+const partMissingCache = new Map();
+async function partIsMissing(file) {
+  if (isSubfileRef(doc, file)) return false;
+  const norm = String(file).replace(/\\/g, '/').replace(/^(?:parts\/|p\/)+/i, '').toLowerCase();
+  if (partMissingCache.has(norm)) return partMissingCache.get(norm);
+  await localLdrawManifestReady;
+  if (resolveLocalLdrawPath(`parts/${norm}`) || resolveLocalLdrawPath(`p/${norm}`) || resolveLocalLdrawPath(norm)) {
+    partMissingCache.set(norm, false);
+    return false;
+  }
+  const base = norm.split('/').pop();
+  const urls = [`parts/${norm}`, `p/${norm}`, `parts/s/${base}`].map((u) => `${PARTS_LIBRARY_PATH}${u}`);
+  let verdict = true;
+  try {
+    for (const url of urls) {
+      const res = await fetch(url, { method: 'HEAD' });
+      if (res.ok) { verdict = false; break; }
+    }
+  } catch { verdict = false; }
+  partMissingCache.set(norm, verdict);
+  return verdict;
+}
+
 async function getPartTemplate(file, colour) {
   const key = templateKey(file, colour);
   if (templateCache.has(key)) return templateCache.get(key);
+  if (await partIsMissing(file)) { templateCache.set(key, null); return null; }
   const loader = await ensureLoader();
   // TANPA melampirkan seluruh dokumen sebagai konteks. Dulu setiap template membawa salinan
   // teks dokumen supaya submodel bisa diselesaikan; sejak sub-berkas dokumen disajikan
@@ -668,7 +696,13 @@ const hasInlineGeometry = (file) => !!file && file.items.some((item) => item.kin
  * selalu.
  */
 async function preloadTemplatesBatched(needs) {
-  const parts = needs.filter((n) => !n.inline && !templateCache.has(templateKey(n.file, n.colour)));
+  const candidates = needs.filter((n) => !n.inline && !templateCache.has(templateKey(n.file, n.colour)));
+  // Part yang tidak ada dibuang dari batch (dan dicatat sebagai hilang) supaya parse tidak tertahan selamanya.
+  const parts = [];
+  for (const n of candidates) {
+    if (await partIsMissing(n.file)) templateCache.set(templateKey(n.file, n.colour), null);
+    else parts.push(n);
+  }
   if (parts.length < 2) return false;
   const loader = await ensureLoader();
   const body = parts.map((n) => `1 ${n.colour} 0 0 0 1 0 0 0 1 0 0 0 1 ${n.file}`).join('\n');
