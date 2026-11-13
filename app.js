@@ -5845,17 +5845,23 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // the same perPartDuration/sequentialOverlap the slider itself would otherwise
   // drive, preserving whichever overlap RATIO is currently active so the chosen
   // build style's "feel" carries through, just rescaled to hit the target duration.
-  if (autoTargetDurationEl.checked) {
+  // Rasio tumpang tindih diambil SEKALI sebelum durasi diubah, supaya hitungan ulang setelah pengelompokan (di bawah) memakai
+  // rasio yang sama dan bukan rasio hasil hitungan pertama.
+  const autoOverlapRatio = perPartDuration > 0 ? THREE.MathUtils.clamp(sequentialOverlap / perPartDuration, 0, 0.9) : 0.2;
+  // Panjang total = ((langkah - 1) x (1 - tumpang tindih) + 1 + selisih dalam kelompok) x durasi per keping.
+  // `steps` = jumlah langkah SEBENARNYA. Perkiraan awal n / batch hanya benar tanpa "Hindari tembus": pengelompokan
+  // keping yang saling bebas membuat langkah jauh lebih banyak, dan durasi harus dihitung ulang dari angka itu.
+  const fitTargetDuration = (steps, n, batch) => {
     const targetSeconds = Math.max(1, parseFloat(targetDurationSecondsEl.value) || 30);
-    const overlapRatio = perPartDuration > 0 ? THREE.MathUtils.clamp(sequentialOverlap / perPartDuration, 0, 0.9) : 0.2;
+    const denom = (steps - 1) * (1 - autoOverlapRatio) + 1 + (Math.min(batch, n) - 1) * BATCH_STAGGER_RATIO;
+    perPartDuration = Math.max(0.03, targetSeconds / Math.max(denom, 1));
+    sequentialOverlap = perPartDuration * autoOverlapRatio;
+    targetDurationReadoutEl.textContent = `≈${perPartDuration.toFixed(3)} detik/keping untuk ${n} bagian dalam ${targetSeconds} detik (${steps} langkah)`;
+  };
+  if (autoTargetDurationEl.checked) {
     const n = targetParts.length;
     const batch = resolveBatchSize(n);
-    const steps = Math.ceil(n / batch);
-    // Panjang total = ((langkah - 1) x (1 - tumpang tindih) + 1 + selisih dalam kelompok) x durasi per keping.
-    const denom = (steps - 1) * (1 - overlapRatio) + 1 + (Math.min(batch, n) - 1) * BATCH_STAGGER_RATIO;
-    perPartDuration = Math.max(0.03, targetSeconds / Math.max(denom, 1));
-    sequentialOverlap = perPartDuration * overlapRatio;
-    targetDurationReadoutEl.textContent = `≈${perPartDuration.toFixed(3)} detik/keping untuk ${n} bagian dalam ${targetSeconds} detik`;
+    fitTargetDuration(Math.ceil(n / batch), n, batch);
   }
 
   const center = new THREE.Vector3();
@@ -6201,6 +6207,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   if (batchSize > 1 && avoidClipOn()) {
     const grouped = groupIndependentBatches(buildOrder, batchSize, { supportGraph, contactGraph, connectionAxisByPair, medianDim });
     buildOrder = grouped.order;
+    if (autoTargetDurationEl.checked) fitTargetDuration(grouped.groups, buildOrder.length, batchSize);
     buildOrder.forEach((part, i) => {
       entryByPart.get(part).delay = grouped.slotDelay(i);
     });
