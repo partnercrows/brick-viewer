@@ -1048,6 +1048,27 @@ function makeBackgroundPatternTexture(pattern) {
 // ReferenceError alih-alih memakai nilai bawaannya.
 let gradientFalloffScale = 1;
 
+// ACES filmic (tone mapping renderer) tidak pernah mencapai putih penuh: #ffffff hanya tampil
+// sekitar #dddddd (abu-abu putih kotor), dan jalur "premium" (OutputPass) memperlakukan semua
+// piksel sama sehingga toneMapped=false per material tidak menolong. Jadi warna latar yang
+// nyaris putih diberi gain HDR (>1) sampai hasil setelah tone mapping ~#fefefe. Gain hanya
+// naik bertahap untuk warna sangat terang, sehingga abu-abu/warna lain tidak berubah.
+function boostNearWhite(c) {
+  const m = Math.min(c.r, c.g, c.b);
+  const t = THREE.MathUtils.clamp((m - 0.69) / 0.24, 0, 1);
+  if (t > 0) c.multiplyScalar(1 + t * (10 / Math.max(renderer.toneMappingExposure, 0.3) - 1));
+  return c;
+}
+function setBackdropColor(mat, hex) {
+  mat.userData.backdropHex = hex;
+  boostNearWhite(mat.color.set(hex));
+}
+function refreshBackdropWhite() {
+  if (backgroundPatternEl.value === 'gradient') { applyGradientBackground(); return; }
+  [[skyMat, backgroundPatternEl.value], [groundMat, floorPatternEl.value === 'same' ? backgroundPatternEl.value : floorPatternEl.value]]
+    .forEach(([mat, pat]) => { if (pat === 'none' && mat.userData.backdropHex) setBackdropColor(mat, mat.userData.backdropHex); });
+}
+
 function applyRadialGradientColors(geometry, axisComponent, falloffK, nearColorHex, farColorHex) {
   const pos = geometry.attributes.position;
   const count = pos.count;
@@ -1065,6 +1086,7 @@ function applyRadialGradientColors(geometry, axisComponent, falloffK, nearColorH
     const r = Math.sqrt(x * x + other * other);
     const t = r / (r + falloffK);
     mixed.copy(nearColor).lerp(farColor, t);
+    boostNearWhite(mixed);
     colorAttr.setXYZ(i, mixed.r, mixed.g, mixed.b);
   }
   colorAttr.needsUpdate = true;
@@ -1097,7 +1119,7 @@ function applyBackdropPattern(mat, patternValue, colorValue) {
   mat.vertexColors = false;
   if (patternValue === 'none') {
     mat.map = null;
-    mat.color.set(colorValue);
+    setBackdropColor(mat, colorValue);
   } else {
     mat.map = makeBackgroundPatternTexture(patternValue);
     mat.color.set('#ffffff');
@@ -8641,6 +8663,7 @@ materialRoughnessEl.addEventListener('input', () => {
 
 exposureEl.addEventListener('input', () => {
   renderer.toneMappingExposure = parseFloat(exposureEl.value);
+  refreshBackdropWhite();
 });
 
 soundUploadBtn.addEventListener('click', () => soundUploadEl.click());
@@ -8836,12 +8859,12 @@ controls.maxPolarAngle = Math.PI / 2 - 0.02;
 
 backgroundColorPickerEl.addEventListener('input', () => {
   if (backgroundPatternEl.value !== 'none') return;
-  skyMat.color.set(backgroundColorPickerEl.value);
-  if (floorPatternEl.value === 'same') groundMat.color.set(backgroundColorPickerEl.value);
+  setBackdropColor(skyMat, backgroundColorPickerEl.value);
+  if (floorPatternEl.value === 'same') setBackdropColor(groundMat, backgroundColorPickerEl.value);
 });
 floorColorEl.addEventListener('input', () => {
   if (floorPatternEl.value !== 'none') return;
-  groundMat.color.set(floorColorEl.value);
+  setBackdropColor(groundMat, floorColorEl.value);
 });
 backgroundPatternEl.addEventListener('change', updateBackgroundPattern);
 floorPatternEl.addEventListener('change', updateBackgroundPattern);
@@ -11438,7 +11461,7 @@ if (studioPresetBtn) {
     // Warna latar lama (abu-abu medium #96989b) tidak pernah disentuh preset ini, jadi
     // hasilnya selalu lebih gelap dari foto produk referensi (backdrop nyaris putih).
     // Diset dulu, baru backgroundPattern dipicu 'none' - itu yang membaca warna ini.
-    if (backgroundColorPickerEl) backgroundColorPickerEl.value = '#f0f0f0';
+    if (backgroundColorPickerEl) backgroundColorPickerEl.value = '#ffffff';
     setControl(backgroundPatternEl, 'none');
     setControl(materialRoughnessEl, 0.22);
     setControl(exposureEl, 0.9);
