@@ -703,11 +703,12 @@
         <div class="field-row">
           <span>Gerakan kamera follow</span>
           <select id="cameraFollowMode" style="width:auto;">
-            <option value="soft" selected>Lembut (disarankan)</option>
+            <option value="turntable" selected>Kamera diam, model berputar (stop motion)</option>
+            <option value="soft">Lembut</option>
             <option value="orbit">Ikuti penuh (sinematik)</option>
           </select>
         </div>
-        <div class="hint explain">Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing.</div>
+        <div class="hint explain"><b>Kamera diam, model berputar:</b> kamera tidak pernah berpindah. Saat rakitan pindah ke sisi lain model, rakit berhenti, model diputar di tempat (seperti piringan putar stop motion) sampai sisi itu menghadap kamera, lalu rakit lanjut. Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing. Saat rakitan pindah ke bagian lain model (belakang &rarr; depan, bawah &rarr; atas), rakit <b>berhenti sebentar</b>, kamera pindah dan diam steady dulu, baru rakit lanjut di sana. Total durasi jadi sedikit lebih panjang karena jeda ini.</div>
         <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="1.2" /></label>
         <div class="field-row">
           <span>Respons kamera</span>

@@ -2954,6 +2954,10 @@ const partsSignature = (parts) => `${parts.length}:${parts.map((p) => p.uuid).jo
 // user instead. Still wired to ?continuityEpsFactor= for anyone who wants to experiment
 // against the audit harness.
 let CONTINUITY_EPS_FACTOR = 0; // x medianDim
+// "Dalam dulu, luar kemudian": lihat shellOf di buildTierComparator. Lebar satu cincin dalam
+// satuan jarak ternormalisasi (0 = poros, 1 = tepi model): 0.8 = inti lalu cincin luar (diukur pada 2 model; 0.25 lebih banyak cincin tapi tembusnya tidak lebih sedikit).
+let innerFirstEnabled = true;
+let INNER_FIRST_SHELL_WIDTH = 0.8;
 const CONTINUITY_EPS_FLOOR = 0.25;
 // Debug/audit-only A/B switch — off reproduces the pre-continuity comparator exactly, for
 // isolating this change's effect from everything else the ordering does.
@@ -2965,6 +2969,36 @@ function buildTierComparator(parts, {
 }) {
   const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
   const indexByPart = new Map(parts.map((p, i) => [p, i]));
+  // DALAM DULU, LUAR KEMUDIAN (per lapisan tinggi): di antara keping selapis, yang paling dekat
+  // ke poros model dirakit lebih dulu, lalu cincin berikutnya ke luar. Jarak dinormalkan
+  // terhadap setengah lebar model di tiap sumbu, jadi cincinnya mengikuti BENTUK model
+  // (truk panjang: cincin lonjong), bukan lingkaran yang cuma menilai panjang. Dikelompokkan
+  // dalam cincin (bukan jarak mentah) supaya di dalam satu cincin kontinuitas tetap berlaku
+  // dan perakitan tidak melompat-lompat. Keping luar dirakit setelah keping dalam yang
+  // mengapitnya, sehingga tidak ada yang harus menembus cangkang yang sudah jadi.
+  let shellOf = null;
+  if (innerFirstEnabled && parts.length > 2) {
+    let minX = Infinity; let maxX = -Infinity; let minZ = Infinity; let maxZ = -Infinity;
+    posByPart.forEach((p) => {
+      minX = Math.min(minX, p.x); maxX = Math.max(maxX, p.x);
+      minZ = Math.min(minZ, p.z); maxZ = Math.max(maxZ, p.z);
+    });
+    const cx = (minX + maxX) / 2;
+    const cz = (minZ + maxZ) / 2;
+    const hx = Math.max((maxX - minX) / 2, 1e-3);
+    const hz = Math.max((maxZ - minZ) / 2, 1e-3);
+    const cache = new Map();
+    shellOf = (part) => {
+      let s = cache.get(part);
+      if (s === undefined) {
+        const p = posByPart.get(part);
+        const d = Math.hypot((p.x - cx) / hx, (p.z - cz) / hz);
+        s = Math.floor(d / INNER_FIRST_SHELL_WIDTH);
+        cache.set(part, s);
+      }
+      return s;
+    };
+  }
   // Where the piece placed just before this pick landed. Read live inside compare() rather
   // than baked in at construction, since it changes every step — see noteLastPlaced below.
   let lastPos = null;
@@ -2999,6 +3033,11 @@ function buildTierComparator(parts, {
     // at all) fell straight through to Z/X, which has no opinion on "should this be
     // covered yet" and could easily place the cover before the thing beside it.
     if (Math.abs(pa.y - pb.y) > heightTolerance) return pa.y - pb.y;
+    if (shellOf) {
+      const sa = shellOf(a);
+      const sb = shellOf(b);
+      if (sa !== sb) return sa - sb;
+    }
     // CONTINUITY: among pieces tied on height, prefer the one closest to wherever the LAST
     // piece landed, over the raster sweep below.
     //
@@ -5845,6 +5884,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // Rak lama (dan kabelnya) hilang begitu persiapan baru dimulai; kalau tidak, keping lama yang masih terbang menggambar kabel di rak baru.
   clearRack();
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
+  resetTurntable(); // scatter dan urutan dihitung pada pose dasar, bukan pose sisa meja putar
   stopMusic(); // a fresh prepare is a fresh take — don't let a previous run's track keep playing under it
   root.updateMatrixWorld(true);
   const targetParts = parts || collectParts(root);
@@ -6362,6 +6402,10 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
 // direction while its target and position translate toward each active part.
 function refreshFollowParams() {
   if (!explodeParts.length) return;
+  // Semua ukuran di bawah (pusat, AABB, jadwal) dihitung pada pose dasar model; kalau
+  // meja putar sedang memutarnya, kembalikan dulu.
+  resetTurntable();
+  captureTurntableBase();
   const partDims = [];
   const worldPos = new THREE.Vector3();
   followCenterWorld.set(0, 0, 0);
@@ -6377,6 +6421,8 @@ function refreshFollowParams() {
   followCenterWorld.divideScalar(explodeParts.length);
   // Waypoints need followCenterWorld (their view direction is defined relative to it) already
   // settled, so this has to come after the loop above, not before it.
+  if (isTurntableMode()) frameTurntableCamera();
+  turntableCamAz = azimuthOf(worldPos.copy(camera.position).sub(followCenterWorld));
   buildCameraWaypoints();
   // 25th-percentile, not the true smallest — a single tiny outlier part (a 1x1 clip,
   // say) shouldn't drag the whole follow-cam's distance/near-plane calibration down
@@ -6465,6 +6511,7 @@ function pauseAssembly() {
 function stopAssembly() {
   if (!explodeParts.length) return;
   explodeState.elapsed = 0;
+  resetTurntable();
   const preset = BUILD_STYLE_PRESETS[buildStyleEl.value] || {};
   const hideForInstant = !!(preset.instantSnap || preset.hideUntilTurn);
   explodeParts.forEach((e) => {
@@ -8997,6 +9044,9 @@ function syncAutoRotateAvailability(suppressed) {
 let cameraFollowTouchedByUser = false;
 cameraFollowEl.addEventListener('change', (e) => {
   if (e.isTrusted) cameraFollowTouchedByUser = true;
+  // Tanpa kamera follow tidak ada yang perlu ditunggu: buang jeda per-shot supaya rakitan
+  // tidak punya celah kosong.
+  if (!cameraFollowEl.checked && explodeParts && explodeParts.length) { clearCameraGaps(); resetTurntable(); }
 });
 
 // The Rain style supplies its own drop layout and ignores this dropdown entirely, so
@@ -9113,7 +9163,7 @@ function getPersistableControls() {
 }
 
 function saveSettings() {
-  const data = {};
+  const data = { __followModeV2: true };
   getPersistableControls().forEach((el) => {
     if (!el.id) return;
     data[el.id] = el.type === 'checkbox' ? el.checked : el.value;
@@ -9146,6 +9196,11 @@ function loadSettings() {
     // reload, wrongly reporting "model tidak ditemukan" for a value that's simply
     // not in builtinModelNameToFile yet
     if (el.id === 'builtinModelSelect') return;
+    // Mode kamera follow baru (meja putar) jadi default. Pengaturan lama yang tersimpan berisi
+    // "Lembut"/"Ikuti penuh" dari sebelum mode ini ada; memulihkannya membuat default baru
+    // tidak pernah terlihat dan kamera tetap berpindah-pindah. Hanya sekali: begitu disimpan
+    // ulang, pilihan pengguna dihormati lagi.
+    if (el.id === 'cameraFollowMode' && !data.__followModeV2) return;
     // Both of these are populated only after something else happens — the colour list
     // after a model loads, the AI model list after the provider is queried — so at restore
     // time they are still empty and the saved value cannot be represented. Assigning it
@@ -9226,6 +9281,8 @@ async function runAuditMode(params) {
     if (params.get('camPosMaxHold')) CAMERA_POSITION_MAX_HOLD_SECONDS = Number(params.get('camPosMaxHold'));
     if (params.get('camOrbitCluster')) CAMERA_ORBIT_CLUSTER_FACTOR = Number(params.get('camOrbitCluster'));
     if (params.get('camOrbitMaxHold')) CAMERA_ORBIT_MAX_HOLD_SECONDS = Number(params.get('camOrbitMaxHold'));
+    if (params.get('innerFirst')) innerFirstEnabled = params.get('innerFirst') === '1';
+    if (params.get('innerShell')) INNER_FIRST_SHELL_WIDTH = Number(params.get('innerShell'));
     if (params.get('exactVerify')) exactVerifyEnabled = params.get('exactVerify') === '1';
     const axisMode = params.get('axisMode');
     if (axisMode) {
@@ -9576,9 +9633,206 @@ function buildWaypointSchedule(clusterFactor, maxHoldSeconds, sweepMonotonic) {
   return waypoints;
 }
 
+// --- Jeda per "shot": rakitan BERHENTI saat kamera pindah ke bagian lain model.
+//
+// Sebelumnya kamera menggeser pandangannya perlahan sepanjang seluruh bagian sebelumnya sambil
+// keping terus berdatangan, jadi bagian yang dirakit sering sudah berganti sebelum kamera
+// sampai: terlihat "goyang tanpa arah". Sekarang urutannya tegas, seperti operator kamera:
+//   1. keping terakhir di shot lama mendarat (kamera diam),
+//   2. kamera pindah ke shot baru (tidak ada keping bergerak),
+//   3. kamera diam steady sebentar,
+//   4. baru keping pertama di shot baru mulai terbang.
+// Jeda disisipkan sebagai celah pada delay keping (bukan dengan membekukan jam), sehingga
+// rekaman, preview, dan __debugPoseAt tetap deterministik dan sama persis.
+const CAMERA_SHOT_TURN_RAD = 0.35;          // ~20 derajat: di bawah ini bukan pindah shot
+const CAMERA_SHOT_MOVE_DIST_FACTOR = 0.3;   // x modelMaxDim
+const CAMERA_SHOT_BEAT_BEFORE = 0.15;       // detik diam setelah keping terakhir mendarat
+const CAMERA_SHOT_BEAT_AFTER = 0.45;        // detik kamera steady sebelum keping pertama terbang
+let cameraGateWindows = [];
+
+// --- Mode meja putar (stop motion): KAMERA TIDAK PERNAH BERGERAK; modelnya yang diputar pada
+// sumbu tegak lewat titik tengahnya supaya sisi yang sedang dirakit menghadap kamera. Seperti
+// stop motion dengan satu kamera dan piringan putar: penonton tahu sisi mana yang akan
+// dikerjakan dari piringan yang berputar, dan rakitan berhenti selama piringan berputar
+// (jendela jeda yang sama dengan mode kamera). Sudut putar murni fungsi dari waktu rakit, jadi
+// rekaman dan preview tetap identik dan loncat waktu (stop / ulang) tidak menyisakan keadaan.
+let turntableCamAz = 0;        // azimut kamera terhadap titik tengah, diambil saat play
+let turntableMoves = [];       // [{moveStart, moveEnd, az}] urut waktu
+let turntableBase = null;      // transformasi model sebelum diputar: { pos, quat }
+const turntableQuat = new THREE.Quaternion();
+const TURNTABLE_UP = new THREE.Vector3(0, 1, 0);
+
+function isTurntableMode() { return cameraFollowEl.checked && cameraFollowModeEl.value === 'turntable'; }
+function wrapPi(a) {
+  a = (a + Math.PI) % (2 * Math.PI);
+  if (a < 0) a += 2 * Math.PI;
+  return a - Math.PI;
+}
+function azimuthOf(v) { return Math.atan2(v.x, v.z); }
+
+// Kamera dipasang SEKALI, di jarak yang cukup untuk seluruh lingkaran putar model: model
+// diputar pada sumbu tegak lewat titik tengahnya, jadi bagian terpanjangnya menyapu lingkaran
+// berjari-jari R. Kalau kamera lebih dekat dari itu, ujung model mendekati/menembus kamera
+// setiap kali berputar - kesan "terlalu dekat". Arah pandang (sisi dan elevasi) dipertahankan
+// dari kamera sekarang; "Jarak zoom follow" (1.2 = pas) menambah/mengurangi jaraknya.
+function frameTurntableCamera() {
+  const box = new THREE.Box3();
+  explodeParts.forEach((e) => { box.union(getRestWorldAABB(e.part)); });
+  if (box.isEmpty()) return;
+  let radiusH = 0;
+  for (let i = 0; i < 8; i++) {
+    const cx = (i & 1) ? box.max.x : box.min.x;
+    const cz = (i & 4) ? box.max.z : box.min.z;
+    radiusH = Math.max(radiusH, Math.hypot(cx - followCenterWorld.x, cz - followCenterWorld.z));
+  }
+  const halfH = (box.max.y - box.min.y) / 2;
+  const radius = Math.hypot(radiusH, halfH);
+  const vHalf = THREE.MathUtils.degToRad(camera.fov) / 2;
+  const hHalf = Math.atan(Math.tan(vHalf) * camera.aspect);
+  const fit = radius / Math.sin(Math.min(vHalf, hHalf)) * 1.08;
+  const distance = fit * (parseFloat(followZoomEl.value) / 1.2);
+  const dir = camera.position.clone().sub(controls.target);
+  if (dir.lengthSq() < 1e-6) dir.set(1, 0.7, 1);
+  dir.normalize();
+  // Sumbu putar harus tepat di tengah layar; tinggi target di tengah tinggi model.
+  controls.target.set(followCenterWorld.x, (box.max.y + box.min.y) / 2, followCenterWorld.z);
+  camera.position.copy(controls.target).addScaledVector(dir, distance);
+  camera.near = Math.max(0.01, distance * 0.005);
+  camera.updateProjectionMatrix();
+  controls.update();
+}
+
+function resetTurntable() {
+  // Hanya untuk model yang sama: model baru yang dimuat tidak boleh kena pose model lama.
+  if (!turntableBase || !model || turntableBase.obj !== model) return;
+  model.position.copy(turntableBase.pos);
+  model.quaternion.copy(turntableBase.quat);
+  model.updateMatrixWorld(true);
+}
+function captureTurntableBase() {
+  turntableBase = model ? { obj: model, pos: model.position.clone(), quat: model.quaternion.clone() } : null;
+}
+// Sisi (azimut) yang harus menghadap kamera pada waktu `elapsed`.
+function evaluateTurntableAz(elapsed) {
+  let from = turntableCamAz;
+  for (let i = 0; i < turntableMoves.length; i++) {
+    const m = turntableMoves[i];
+    if (elapsed <= m.moveStart) return from;
+    if (elapsed < m.moveEnd) {
+      const f = (elapsed - m.moveStart) / (m.moveEnd - m.moveStart);
+      return from + wrapPi(m.az - from) * (f * f * (3 - 2 * f));
+    }
+    from = m.az;
+  }
+  return from;
+}
+function applyTurntable(az) {
+  if (!model || !turntableBase) return;
+  // Sisi dengan azimut `az` diputar ke azimut kamera. Putaran +Y sebesar d menambah azimut
+  // (atan2(x, z)) sebesar d, jadi d = azimut kamera - az.
+  turntableQuat.setFromAxisAngle(TURNTABLE_UP, turntableCamAz - az);
+  model.quaternion.copy(turntableQuat).multiply(turntableBase.quat);
+  model.position.copy(turntableBase.pos).sub(followCenterWorld).applyQuaternion(turntableQuat).add(followCenterWorld);
+  model.updateMatrixWorld(true);
+}
+
+function partDurationOf(e) { return perPartDuration * (e.durationScale || 1); }
+
+// Mengembalikan delay ke nilai sebelum celah disisipkan. Aman dipanggil berulang: hanya
+// menyentuh keping yang delay-nya memang masih hasil celah (bukan yang sudah dihitung ulang
+// oleh pengatur kecepatan / durasi target).
+function clearCameraGaps() {
+  explodeParts.forEach((e) => {
+    if (e.gateApplied !== undefined && e.delay === e.gateApplied) e.delay -= e.gateShift;
+    e.gateApplied = undefined;
+    e.gateShift = 0;
+  });
+  cameraGateWindows = [];
+}
+
+function isCameraGateActive(elapsed) {
+  for (let i = 0; i < cameraGateWindows.length; i++) {
+    const w = cameraGateWindows[i];
+    if (elapsed >= w.start && elapsed <= w.end) return true;
+  }
+  return false;
+}
+
 function buildCameraWaypoints() {
+  clearCameraGaps();
+  // 1. Shot = kelompok longgar (orbit). Pindah shot besar -> perlu jeda.
+  const shots = buildWaypointSchedule(CAMERA_ORBIT_CLUSTER_FACTOR, CAMERA_ORBIT_MAX_HOLD_SECONDS, false);
+  const boundaries = [];
+  const turntable = isTurntableMode();
+  // Meja putar: yang dibandingkan hanya SISI (azimut) tempat rakitan berada, dan dibandingkan
+  // dengan sisi terakhir yang benar-benar ditampilkan, bukan dengan shot sebelumnya - kalau
+  // tidak, banyak pergeseran kecil menumpuk jadi putaran besar tanpa pernah melewati ambang.
+  // Mulai dari sisi yang sedang menghadap kamera, jadi shot pertama pun berputar lewat jeda
+  // (tidak ada lompatan mendadak saat Mulai).
+  let shownAz = turntable ? turntableCamAz : 0;
+  for (let k = turntable ? 0 : 1; k < shots.length; k++) {
+    const cur = shots[k];
+    let angle;
+    let dist = 0;
+    if (turntable) {
+      angle = Math.abs(wrapPi(azimuthOf(cur.viewDir) - shownAz));
+      if (angle < CAMERA_SHOT_TURN_RAD) continue;
+    } else {
+      const prev = shots[k - 1];
+      angle = prev.viewDir.angleTo(cur.viewDir);
+      dist = prev.focus.distanceTo(cur.focus);
+      if (angle < CAMERA_SHOT_TURN_RAD && dist < modelMaxDim * CAMERA_SHOT_MOVE_DIST_FACTOR) continue;
+    }
+    let landEnd = k === 0 ? 0 : -Infinity;
+    explodeParts.forEach((e) => {
+      if (e.delay < cur.time - 1e-9) landEnd = Math.max(landEnd, e.delay + partDurationOf(e));
+    });
+    const travel = turntable
+      ? THREE.MathUtils.clamp(0.8 + angle * 0.7, 0.8, 3.0)
+      : THREE.MathUtils.clamp(0.9 + angle * 0.8 + (dist / Math.max(modelMaxDim, 1e-3)) * 1.2, 1.0, 3.2);
+    const need = CAMERA_SHOT_BEAT_BEFORE + travel + CAMERA_SHOT_BEAT_AFTER;
+    const gap = Math.max(0, need - (cur.time - landEnd));
+    const az = turntable ? azimuthOf(cur.viewDir) : 0;
+    if (turntable) shownAz = az;
+    boundaries.push({ time: cur.time, gap, travel, az });
+  }
+  turntableMoves = [];
+  // 2. Sisipkan celah: semua keping dari batas shot ke belakang digeser.
+  if (boundaries.length) {
+    explodeParts.forEach((e) => {
+      let shift = 0;
+      for (let i = 0; i < boundaries.length; i++) if (boundaries[i].time <= e.delay + 1e-9) shift += boundaries[i].gap;
+      e.gateShift = shift;
+      e.delay += shift;
+      e.gateApplied = e.delay;
+    });
+    let cumulative = 0;
+    boundaries.forEach((b) => { cumulative += b.gap; b.shifted = b.time + cumulative; });
+  }
+  // 3. Jadwal akhir dari delay yang sudah bergeser. Orbit tanpa ratchet "arah rakit": saat
+  // bagian depan dirakit kamera memang harus pindah ke depan, bukan menahan diri di belakang.
   cameraPositionWaypoints = buildWaypointSchedule(CAMERA_POSITION_CLUSTER_FACTOR, CAMERA_POSITION_MAX_HOLD_SECONDS, false);
-  cameraOrbitWaypoints = buildWaypointSchedule(CAMERA_ORBIT_CLUSTER_FACTOR, CAMERA_ORBIT_MAX_HOLD_SECONDS, true);
+  cameraOrbitWaypoints = buildWaypointSchedule(CAMERA_ORBIT_CLUSTER_FACTOR, CAMERA_ORBIT_MAX_HOLD_SECONDS, false);
+  // 4. Tandai perpindahan: tahan di shot lama sampai keping terakhir mendarat, pindah, lalu diam.
+  boundaries.forEach((b) => {
+    let landEnd = -Infinity;
+    explodeParts.forEach((e) => {
+      if (e.delay < b.shifted - 1e-9) landEnd = Math.max(landEnd, e.delay + partDurationOf(e));
+    });
+    const moveEnd = b.shifted - CAMERA_SHOT_BEAT_AFTER;
+    const moveStart = Math.max(landEnd + CAMERA_SHOT_BEAT_BEFORE, moveEnd - b.travel);
+    if (!(moveStart < moveEnd)) return;
+    if (turntable) turntableMoves.push({ moveStart, moveEnd, az: b.az });
+    [cameraPositionWaypoints, cameraOrbitWaypoints].forEach((list) => {
+      for (let i = 1; i < list.length; i++) {
+        if (list[i].time >= b.shifted - 1e-6) {
+          if (list[i].time - b.shifted < 1.0) { list[i].moveStart = moveStart; list[i].moveEnd = moveEnd; }
+          break;
+        }
+      }
+    });
+    cameraGateWindows.push({ start: moveStart, end: b.shifted });
+  });
   cameraPositionCursor = 0;
   cameraOrbitCursor = 0;
   orbitSweepProgressMax = -Infinity;
@@ -9617,6 +9871,16 @@ function evaluateWaypointSchedule(waypoints, cursor, elapsed, outFocus, outViewD
     if (outViewDir) outViewDir.copy(wp.viewDir);
   };
   if (!next || elapsed <= cur.time) { writeAt(cur); return cursor; }
+  if (next.moveStart !== undefined) {
+    // Perpindahan shot: diam di shot lama, pindah dalam jendela tetap, lalu diam lagi.
+    if (elapsed <= next.moveStart) { writeAt(cur); return cursor; }
+    if (elapsed >= next.moveEnd) { writeAt(next); return cursor; }
+    const f = (elapsed - next.moveStart) / (next.moveEnd - next.moveStart);
+    const e2 = f * f * (3 - 2 * f);
+    if (outFocus) outFocus.copy(cur.focus).lerp(next.focus, e2);
+    if (outViewDir) slerpDirections(outViewDir, cur.viewDir, next.viewDir, e2);
+    return cursor;
+  }
   const span = Math.max(next.time - cur.time, 1e-6);
   const settleEnd = cur.time + span * CAMERA_WAYPOINT_SETTLE_FRACTION;
   if (elapsed >= settleEnd) { writeAt(next); return cursor; }
@@ -9638,7 +9902,8 @@ function evaluateOrbitSchedule(elapsed, outViewDir) {
   const cursor = evaluateWaypointSchedule(cameraOrbitWaypoints, cameraOrbitCursor, elapsed, null, outViewDir);
   if (cursor === null) return false;
   cameraOrbitCursor = cursor;
-  applyOrbitSweepRatchet(outViewDir);
+  // Ratchet "arah rakit" tidak dipakai lagi di sini: ia melarang kamera kembali ke sisi yang
+  // sudah dilewati, padahal kini kamera memang harus pindah ke sisi tempat keping dirakit.
   return true;
 }
 
@@ -11095,7 +11360,10 @@ function stepSimulation(dt, isRecordingStep) {
 
     if (rack.active) { updateRack(explodeState.elapsed); updateRackCables(explodeState.elapsed); }
 
-    if (cameraFollowEl.checked) {
+    if (isTurntableMode()) {
+      // Kamera tidak disentuh sama sekali; hanya piringan (model) yang berputar.
+      applyTurntable(evaluateTurntableAz(explodeState.elapsed));
+    } else if (cameraFollowEl.checked) {
       // Where the pre-planned POSITION schedule says to look right now — already easing toward
       // whichever stop is next well before the piece that needs it actually arrives, see
       // buildCameraWaypoints above. The bounding-box CENTER of the parts folded into that stop,
@@ -11109,6 +11377,7 @@ function stepSimulation(dt, isRecordingStep) {
       // succeeds) because it clusters far more loosely than position does — see the two
       // schedules' comment above — so scheduledViewDir keeps updating even across a stretch
       // where the position schedule is sitting still on one stop.
+      const cameraGated = isCameraGateActive(explodeState.elapsed);
       evaluateOrbitSchedule(explodeState.elapsed, scheduledViewDir);
       if (evaluatePositionSchedule(explodeState.elapsed, followWorldPos)) {
         // This control is intentionally treated as camera responsiveness. A low value
@@ -11142,10 +11411,17 @@ function stepSimulation(dt, isRecordingStep) {
         } else {
           // Cap travel in world units per second. Exponential lerp alone moves faster
           // for a larger jump, which is exactly why distant part switches felt tricky.
-          const maxPanSpeed = modelMaxDim * (isSoftFollow ? 0.16 : 0.32) * responsiveness;
-          followStep.copy(followFocusTarget).sub(followSmoothed);
-          followStep.clampLength(0, maxPanSpeed * dt);
-          followSmoothed.add(followStep);
+          // Selama jendela pindah shot, jadwal sendiri sudah menghaluskan gerakan dalam waktu
+          // tetap (rakitan berhenti, jadi tidak ada yang ditonton) - batas kecepatan di sini
+          // justru membuat kamera tidak pernah sampai sebelum keping berikutnya terbang.
+          if (cameraGated) {
+            followSmoothed.copy(followFocusTarget);
+          } else {
+            const maxPanSpeed = modelMaxDim * (isSoftFollow ? 0.16 : 0.32) * responsiveness;
+            followStep.copy(followFocusTarget).sub(followSmoothed);
+            followStep.clampLength(0, maxPanSpeed * dt);
+            followSmoothed.add(followStep);
+          }
         }
 
         // Orbit round to the side the work is actually on, instead of holding one fixed
@@ -11173,7 +11449,9 @@ function stepSimulation(dt, isRecordingStep) {
           viewDirTarget.normalize();
           const maxTurn = FOLLOW_TURN_RATE * responsiveness * dt;
           const angle = followViewDir.angleTo(viewDirTarget);
-          if (angle > 1e-4) {
+          if (cameraGated) {
+            followViewDir.copy(viewDirTarget);
+          } else if (angle > 1e-4) {
             // Rotating by a capped angle rather than lerping the vector keeps the turn
             // rate honest — a plain lerp swings fastest exactly when the jump is largest,
             // which is the disorienting case.
@@ -11209,7 +11487,11 @@ function stepSimulation(dt, isRecordingStep) {
           controls.target.copy(followSmoothed);
           camera.position.copy(desiredCamPos);
         } else {
-          const followLerp = 1 - Math.exp(-dt * (isSoftFollow ? 2.2 : 3.2) * responsiveness);
+          // Saat rakitan berhenti untuk pindah shot, kamera mengejar jadwal rapat supaya sudah
+          // benar-benar diam di posisi baru sebelum keping pertama di sana terbang.
+          const followLerp = cameraGated
+            ? 1 - Math.exp(-dt * 6)
+            : 1 - Math.exp(-dt * (isSoftFollow ? 2.2 : 3.2) * responsiveness);
           controls.target.lerp(followSmoothed, followLerp);
           camera.position.lerp(desiredCamPos, followLerp);
         }
