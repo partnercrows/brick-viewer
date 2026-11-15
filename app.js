@@ -3262,6 +3262,8 @@ const BUILD_DIRECTIONS = {
 // "belakang ke depan" bagi kendaraan, apa pun orientasi berkasnya); pilihan lain memakai
 // arah yang dipilih pengguna apa adanya.
 const TURNTABLE_SLAB_COUNT = 3;
+let turntableOblique = true; // dicerminkan dari #turntableAngle; ?angle=straight untuk audit
+const TURNTABLE_OBLIQUE_RAD = Math.PI / 4;
 let turntableSlabEnabled = true; // dicerminkan dari kotak centang #turntableSlab; ?slab=0 untuk audit
 function resolveTurntableSweep(parts) {
   const choice = buildDirectionEl.value;
@@ -9161,6 +9163,27 @@ if (turntableSlabEl) {
   });
   turntableSlabEnabled = turntableSlabEl.checked;
 }
+// Teks kotak centang mengikuti "Arah rakit" supaya sesuai urutan yang benar-benar dipakai.
+function syncTurntableSlabLabel() {
+  const el = document.getElementById('turntableSlabLabel');
+  if (!el) return;
+  const names = {
+    back: 'belakang → tengah → depan',
+    left: 'kiri → tengah → kanan',
+    right: 'kanan → tengah → kiri'
+  };
+  el.textContent = 'Urutan per sisi: ' + (names[buildDirectionEl.value] || 'depan → tengah → belakang');
+}
+buildDirectionEl.addEventListener('change', syncTurntableSlabLabel);
+syncTurntableSlabLabel();
+const turntableAngleEl = document.getElementById('turntableAngle');
+if (turntableAngleEl) {
+  turntableAngleEl.addEventListener('change', () => {
+    turntableOblique = turntableAngleEl.value === 'oblique';
+    if (model && assemblyPhase !== 'playing') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  });
+  turntableOblique = turntableAngleEl.value === 'oblique';
+}
 cameraFollowModeEl.addEventListener('change', (e) => {
   // Urutan irisan bergantung pada mode meja putar, jadi ganti mode = susun ulang urutan.
   if (e.isTrusted && model && assemblyPhase !== 'playing') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
@@ -9458,6 +9481,7 @@ async function runAuditMode(params) {
     if (params.get('camOrbitCluster')) CAMERA_ORBIT_CLUSTER_FACTOR = Number(params.get('camOrbitCluster'));
     if (params.get('camOrbitMaxHold')) CAMERA_ORBIT_MAX_HOLD_SECONDS = Number(params.get('camOrbitMaxHold'));
     if (params.get('slab')) turntableSlabEnabled = params.get('slab') === '1';
+    if (params.get('angle')) turntableOblique = params.get('angle') === 'oblique';
     if (params.get('innerFirst')) innerFirstEnabled = params.get('innerFirst') === '1';
     if (params.get('innerShell')) INNER_FIRST_SHELL_WIDTH = Number(params.get('innerShell'));
     if (params.get('exactVerify')) exactVerifyEnabled = params.get('exactVerify') === '1';
@@ -9967,17 +9991,26 @@ function buildCameraWaypoints() {
   }
   const turntableShotAz = (focus) => {
     const c = (sweep.axis === 'x' ? focus.x : focus.z) - sweep.mid;
-    if (Math.abs(c) < sweep.half * 0.2) return shownAz;
     const sgn = c > 0 ? 1 : -1;
-    return sweep.axis === 'x' ? Math.atan2(sgn, 0) : Math.atan2(0, sgn);
+    const aPos = sweep.axis === 'x' ? Math.atan2(1, 0) : Math.atan2(0, 1);
+    if (turntableOblique) {
+      // Serong: ujung dilihat 45 derajat dari samping, bagian tengah dari samping penuh, dan
+      // semuanya di SISI YANG SAMA (depan-kiri, kiri, belakang-kiri), jadi total putaran
+      // hanya 90 derajat dan satu sisi model tampil jelas sepanjang rakitan.
+      if (Math.abs(c) < sweep.half * 0.34) return aPos + Math.PI / 2;
+      return sgn > 0 ? aPos + TURNTABLE_OBLIQUE_RAD : aPos + Math.PI - TURNTABLE_OBLIQUE_RAD;
+    }
+    if (Math.abs(c) < sweep.half * 0.2) return shownAz;
+    return sgn > 0 ? aPos : aPos + Math.PI;
   };
+  const turnThreshold = turntableOblique ? CAMERA_TURNTABLE_TURN_RAD * 0.5 : CAMERA_TURNTABLE_TURN_RAD;
   for (let k = turntable ? 0 : 1; k < shots.length; k++) {
     const cur = shots[k];
     let angle;
     let dist = 0;
     if (turntable) {
       angle = Math.abs(wrapPi(turntableShotAz(cur.focus) - shownAz));
-      if (angle < CAMERA_TURNTABLE_TURN_RAD) continue;
+      if (angle < turnThreshold) continue;
     } else {
       const prev = shots[k - 1];
       angle = prev.viewDir.angleTo(cur.viewDir);
