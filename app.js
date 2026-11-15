@@ -8395,6 +8395,24 @@ async function startRecording({ prepared = false } = {}) {
   if (recordStarting) return;
   // Audio harus dibuka SEKARANG, selagi masih di dalam klik pengguna: setelah await yang panjang izin gestur sudah habis.
   ensureAudioUnlocked();
+  // Persiapan rakitan bisa masih berjalan (misalnya baru memuat model besar, atau pengaturan baru
+  // saja diubah). Tombol play sudah menunggu, tapi rekam dulu tidak: MediaRecorder jalan sementara
+  // layar masih "Merencanakan jalur terbang", dan keping yang tampil masih sisa rakitan lama.
+  if (preparingNow) {
+    recordStarting = true;
+    recordToggleBtn.disabled = true;
+    recordToggleBtn.textContent = 'Menyiapkan...';
+    setStatus('Menunggu rakitan selesai disiapkan sebelum merekam...', 'loading');
+    try {
+      while (preparingNow) await new Promise((resolve) => setTimeout(resolve, 100));
+    } finally {
+      recordStarting = false;
+      recordToggleBtn.disabled = false;
+      recordToggleBtn.textContent = 'Mulai rekam';
+    }
+    // Persiapan yang baru selesai itu sudah siap dimainkan; menyiapkan lagi hanya membuang waktu.
+    if (assemblyPhase === 'ready') prepared = true;
+  }
   const phase = assemblyPhase;
   const willRebuild = !prepared && ((phase === 'done' && autoAssembleOnRecordEl.checked) || (phase !== 'playing' && phase !== 'paused' && phase !== 'done'));
   if (willRebuild) {
