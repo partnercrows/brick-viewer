@@ -527,9 +527,11 @@
             <option value="sand">Pasir</option>
             <option value="checker">Kotak-kotak</option>
             <option value="grid">Grid studio</option>
+            <option value="glass">Kaca mengilap (pantulan)</option>
           </select>
         </div>
         <label class="row" id="floorColorRow" style="display:none;">Warna lantai <input id="floorColor" type="color" value="#96989b" /></label>
+        <label class="row" id="floorReflectRow" style="display:none;" title="Seberapa jelas bayangan cermin model di lantai. Pantulan memudar menjauhi lantai.">Kekuatan pantulan <input id="floorReflect" type="range" min="0" max="1" step="0.05" value="0.4" /></label>
         <div class="hint explain">Tembok (dinding studio melengkung) dan lantai bisa dibuat beda pattern - misalnya lantai grid gelap dengan tembok polos terang. Pilih "Sama seperti tembok" supaya lantai ikut pattern tembok seperti sebelumnya. Gradasi hanya tersedia untuk tembok (lantai ikut gradasinya, tidak bisa beda sendiri). Semuanya ikut masuk ke preview maupun rekaman.</div>
         <div id="gradientColorsRow" style="display:none;">
           <div class="gradientPresetRow" id="gradientPresetRow">
@@ -654,8 +656,9 @@
         <div class="field-row">
           <span>Arah rakit</span>
           <select id="buildDirection" style="width:auto;">
-            <option value="auto" selected>Otomatis (belakang dulu)</option>
+            <option value="auto" selected>Otomatis (belakang dulu; depan dulu di mode meja putar)</option>
             <option value="front">Depan dulu</option>
+            <option value="back">Belakang dulu</option>
             <option value="left">Kiri dulu</option>
             <option value="right">Kanan dulu</option>
           </select>
@@ -709,6 +712,7 @@
           </select>
         </div>
         <div class="hint explain"><b>Kamera diam, model berputar:</b> kamera tidak pernah berpindah. Saat rakitan pindah ke sisi lain model, rakit berhenti, model diputar di tempat (seperti piringan putar stop motion) sampai sisi itu menghadap kamera, lalu rakit lanjut. Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing. Saat rakitan pindah ke bagian lain model (belakang &rarr; depan, bawah &rarr; atas), rakit <b>berhenti sebentar</b>, kamera pindah dan diam steady dulu, baru rakit lanjut di sana. Total durasi jadi sedikit lebih panjang karena jeda ini.</div>
+        <label class="row" title="Mode meja putar: rakit satu sisi sampai selesai (depan, lalu tengah, lalu belakang) sehingga model hanya berputar sekali-dua kali. Konsekuensinya keping belakang kadang harus masuk lewat bagian depan yang sudah jadi, jadi lebih sering tembus. Matikan untuk urutan yang lebih aman dari tembus tetapi model lebih sering berputar.">Urutan per sisi: depan &rarr; tengah &rarr; belakang <input id="turntableSlab" type="checkbox" checked /></label>
         <label class="row">Jarak zoom follow <input id="followZoom" type="range" min="0.5" max="4" step="0.1" value="1.2" /></label>
         <div class="field-row">
           <span>Respons kamera</span>

@@ -359,7 +359,11 @@ async function buildPhotoScene({ model, groundY, modelMaxDim, background, transp
       new THREE.MeshPhysicalMaterial({ color: albedo, roughness: 1, metalness: 0, ior: 1.0, specularIntensity: 0, specularColor: new THREE.Color(0, 0, 0) }),
     );
     floor.rotation.x = -Math.PI / 2;
-    floor.position.y = groundY;
+    // groundY dari viewport sengaja diturunkan 1% dari dimensi model (cegah z-fighting bayangan
+    // raster). Di path tracer tidak ada masalah itu, dan celah tersebut membuat ban tampak
+    // melayang dengan bayangan terpisah. Lantai dipasang tepat di dasar model sebenarnya.
+    const bottom = new THREE.Box3().setFromObject(clone).min.y;
+    floor.position.y = Number.isFinite(bottom) ? bottom - modelMaxDim * 0.0003 : groundY;
     floor.receiveShadow = true;
     scene.add(floor);
     scene.background = target;
@@ -388,7 +392,7 @@ async function buildPhotoScene({ model, groundY, modelMaxDim, background, transp
 export async function startPhotoRender(opts) {
   const {
     model, camera, groundY, modelMaxDim, keyDir, background = 0x96989b, transparent = false,
-    width, height, samples = 256, bounces = 8, exposure = 0.85, bevel = true, watermarkMesh = null, onProgress = () => {},
+    width, height, samples = 256, bounces = 5, exposure = 0.85, bevel = true, watermarkMesh = null, onProgress = () => {},
   } = opts;
 
   onProgress({ samples: 0, total: samples, phase: 'Memuat path tracer...' });
@@ -446,7 +450,7 @@ export async function startPhotoRender(opts) {
 
     tracer = new lib.WebGLPathTracer(renderer);
     tracer.bounces = bounces;
-    tracer.transmissiveBounces = 6;
+    tracer.transmissiveBounces = 4;
     tracer.filterGlossyFactor = 0.5;
     tracer.multipleImportanceSampling = true;
     tracer.tiles.set(2, 2);

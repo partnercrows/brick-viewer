@@ -1065,7 +1065,7 @@ function setBackdropColor(mat, hex) {
 }
 function refreshBackdropWhite() {
   if (backgroundPatternEl.value === 'gradient') { applyGradientBackground(); return; }
-  [[skyMat, backgroundPatternEl.value], [groundMat, floorPatternEl.value === 'same' ? backgroundPatternEl.value : floorPatternEl.value]]
+  [[skyMat, backgroundPatternEl.value], [groundMat, floorPatternEl.value === 'same' ? backgroundPatternEl.value : effectiveFloorPattern()]]
     .forEach(([mat, pat]) => { if (pat === 'none' && mat.userData.backdropHex) setBackdropColor(mat, mat.userData.backdropHex); });
 }
 
@@ -1136,7 +1136,8 @@ function updateBackgroundPattern() {
   // patterns it silently did nothing, which reads as the app being broken rather than the
   // control being inapplicable. Hidden on the same principle as the gradient colours above.
   backgroundColorRowEl.style.display = backgroundPatternEl.value === 'none' ? '' : 'none';
-  floorColorRowEl.style.display = floorPatternEl.value === 'none' ? '' : 'none';
+  floorColorRowEl.style.display = effectiveFloorPattern() === 'none' && floorPatternEl.value !== 'same' ? '' : 'none';
+  if (floorReflectRowEl) floorReflectRowEl.style.display = isGlassFloor() ? '' : 'none';
 
   if (isGradient) {
     // Gradasi tidak didukung terpisah per permukaan (lihat applyRadialGradientColors):
@@ -1163,7 +1164,122 @@ function updateBackgroundPattern() {
   // Lantai mengikuti tembok kecuali pengguna secara eksplisit memilih pola sendiri untuk
   // lantai ("Sama seperti tembok" = bawaan, perilaku lama tetap persis sama).
   if (floorPatternEl.value === 'same') applyBackdropPattern(groundMat, backgroundPatternEl.value, backgroundColorPickerEl.value);
-  else applyBackdropPattern(groundMat, floorPatternEl.value, floorColorEl.value);
+  else applyBackdropPattern(groundMat, effectiveFloorPattern(), floorColorEl.value);
+}
+
+// --- Lantai kaca (pantulan tiruan) ---------------------------------------------------------
+// Pilihan "Kaca mengilap" pada Pattern lantai: lantai polos berwarna, dengan bayangan cermin
+// model di bawahnya yang memudar menjauhi lantai, seperti permukaan kaca/akrilik di foto
+// produk. Dibuat dengan SALINAN mesh yang dicerminkan (skala Y = -1) di bawah bidang lantai,
+// BUKAN dengan merender adegan dua kali (Reflector): geometri dan warna dipakai bersama
+// dengan model asli, jadi biayanya hanya satu kali gambar tambahan per mesh, tanpa render
+// target tambahan. Bahan pantulan tidak berlampu (MeshBasicMaterial): pencahayaan dari atas
+// akan membuat salinan terbalik tampak gelap, sedangkan pantulan memang cukup berupa warna
+// dasar yang diredam. Kekuatannya dikali exp(-kedalaman / jarak-pudar) di shader.
+const floorReflectEl = document.getElementById('floorReflect');
+const floorReflectRowEl = document.getElementById('floorReflectRow');
+function isGlassFloor() { return floorPatternEl.value === 'glass'; }
+// Kaca = lantai polos berwarna (warna dari "Warna lantai") + pantulan.
+function effectiveFloorPattern() { return floorPatternEl.value === 'glass' ? 'none' : floorPatternEl.value; }
+
+const mirrorUniforms = {
+  uMirrorStrength: { value: 0.4 },
+  uMirrorGroundY: { value: 0 },
+  uMirrorFade: { value: 100 },
+  uMirrorGroundColor: { value: new THREE.Color() },
+  // Lantai gradasi berwarna per posisi (lihat applyRadialGradientColors), bukan satu warna: kalau
+  // pantulan dipudarkan ke warna dasar lantai (putih), hasilnya pucat keputihan di atas latar
+  // berwarna. Shader menghitung warna gradasi yang sama di posisi pantulannya.
+  uMirrorGradOn: { value: 0 },
+  uMirrorNear: { value: new THREE.Color() },
+  uMirrorFar: { value: new THREE.Color() },
+  uMirrorK: { value: 100 },
+};
+const mirrorState = { group: new THREE.Group(), source: null, glass: false, pairs: [], dstBySrc: new Map(), mats: new Map() };
+mirrorState.group.visible = false;
+scene.add(mirrorState.group);
+
+function mirrorMaterialFor(orig) {
+  let m = mirrorState.mats.get(orig);
+  if (m) return m;
+  m = new THREE.MeshBasicMaterial({
+    // OPAK dan menulis kedalaman: bagian pantulan yang di depan menutupi yang di belakang.
+    // Versi pertama memakai alpha biasa dan hasilnya tembus pandang berlapis seperti hantu,
+    // karena semua lapisan model ikut terlihat menembus satu sama lain. Pudarnya dibuat dengan
+    // mencampur warna ke warna lantai di shader, bukan dengan transparansi.
+    color: 0xffffff, side: orig.side, vertexColors: !!orig.vertexColors,
+  });
+  // Instance Color yang SAMA dengan bahan asli: mengganti warna keping ikut mengubah pantulannya.
+  if (orig.color) m.color = orig.color;
+  if (orig.map) m.map = orig.map;
+  m.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, mirrorUniforms);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vMirrorY;\nvarying vec2 vMirrorXZ;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvec4 mirrorW = modelMatrix * vec4(transformed, 1.0);\nvMirrorY = mirrorW.y;\nvMirrorXZ = mirrorW.xz;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vMirrorY;\nvarying vec2 vMirrorXZ;\nuniform float uMirrorGradOn;\nuniform vec3 uMirrorNear;\nuniform vec3 uMirrorFar;\nuniform float uMirrorK;\nuniform float uMirrorStrength;\nuniform float uMirrorGroundY;\nuniform float uMirrorFade;\nuniform vec3 uMirrorGroundColor;')
+      .replace('#include <opaque_fragment>', '#include <opaque_fragment>\nfloat mirrorR = length(vMirrorXZ);\nvec3 mirrorFloor = uMirrorGradOn > 0.5 ? mix(uMirrorNear, uMirrorFar, mirrorR / (mirrorR + uMirrorK)) : uMirrorGroundColor;\ngl_FragColor.rgb = mix(mirrorFloor, gl_FragColor.rgb, uMirrorStrength * exp(-max(0.0, uMirrorGroundY - vMirrorY) / uMirrorFade));\ngl_FragColor.a = 1.0;');
+  };
+  mirrorState.mats.set(orig, m);
+  return m;
+}
+
+function rebuildMirror() {
+  mirrorState.group.clear();
+  mirrorState.mats.forEach((m) => m.dispose());
+  mirrorState.mats.clear();
+  mirrorState.pairs.length = 0;
+  mirrorState.dstBySrc.clear();
+  mirrorState.source = model;
+  mirrorState.glass = isGlassFloor();
+  if (!model || !mirrorState.glass) return;
+  model.traverse((o) => {
+    if (!o.isMesh) return;   // garis tepi (LineSegments) tidak ikut dipantulkan
+    const mat = Array.isArray(o.material) ? o.material.map(mirrorMaterialFor) : mirrorMaterialFor(o.material);
+    const d = new THREE.Mesh(o.geometry, mat);
+    d.matrixAutoUpdate = false;
+    d.castShadow = false;
+    d.receiveShadow = false;
+    d.visible = false;
+    mirrorState.group.add(d);
+    mirrorState.pairs.push(d);
+    mirrorState.dstBySrc.set(o, d);
+  });
+}
+
+// Dipanggil di awal setiap render. Juga mengatur urutan gambar: lantai tidak boleh menulis
+// kedalaman (kalau tidak, pantulan di bawahnya tertutup), jadi langit digambar paling dulu,
+// lalu lantai, lalu model dan pantulannya, terakhir bayangan.
+function syncMirror() {
+  if (mirrorState.source !== model || mirrorState.glass !== isGlassFloor()) rebuildMirror();
+  const on = mirrorState.glass && !!model && ground.visible && skySphere.visible;
+  mirrorState.group.visible = on;
+  groundMat.depthWrite = !on;
+  ground.renderOrder = on ? -1 : 0;
+  skySphere.renderOrder = on ? -2 : 0;
+  shadowCatcher.renderOrder = on ? 2 : 0;
+  if (!on) return;
+  model.updateMatrixWorld(true);
+  const pairs = mirrorState.pairs;
+  for (let i = 0; i < pairs.length; i++) pairs[i].visible = false;
+  model.traverseVisible((o) => {
+    const d = mirrorState.dstBySrc.get(o);
+    if (d) { d.visible = true; d.matrix.copy(o.matrixWorld); }
+  });
+  mirrorState.group.position.set(0, 2 * ground.position.y, 0);
+  mirrorState.group.scale.set(1, -1, 1);
+  mirrorUniforms.uMirrorStrength.value = floorReflectEl ? parseFloat(floorReflectEl.value) : 0.4;
+  mirrorUniforms.uMirrorGroundY.value = ground.position.y;
+  mirrorUniforms.uMirrorGroundColor.value.copy(groundMat.color);
+  const gradient = backgroundPatternEl.value === 'gradient';
+  mirrorUniforms.uMirrorGradOn.value = gradient ? 1 : 0;
+  if (gradient) {
+    boostNearWhite(mirrorUniforms.uMirrorNear.value.set(gradientColorCenterEl.value));
+    boostNearWhite(mirrorUniforms.uMirrorFar.value.set(gradientColorEdgeEl.value));
+    mirrorUniforms.uMirrorK.value = Math.max(modelMaxDim * 3, 80) * gradientFalloffScale;
+  }
+  mirrorUniforms.uMirrorFade.value = Math.max(modelMaxDim * 0.4, 20);
 }
 
 const rotationPivot = new THREE.Group();
@@ -2965,7 +3081,7 @@ let continuityEnabled = true;
 
 function buildTierComparator(parts, {
   preferBuildStep, heightTolerance = 1, insertFirst = null, sweepAxis = 'z', sweepSign = 1,
-  continuityEps = CONTINUITY_EPS_FLOOR,
+  continuityEps = CONTINUITY_EPS_FLOOR, slabCount = 0, slabAxis = 'z', slabSign = 1,
 }) {
   const posByPart = new Map(parts.map((p) => [p, getRestWorldPosition(p, new THREE.Vector3())]));
   const indexByPart = new Map(parts.map((p, i) => [p, i]));
@@ -2976,6 +3092,23 @@ function buildTierComparator(parts, {
   // dalam cincin (bukan jarak mentah) supaya di dalam satu cincin kontinuitas tetap berlaku
   // dan perakitan tidak melompat-lompat. Keping luar dirakit setelah keping dalam yang
   // mengapitnya, sehingga tidak ada yang harus menembus cangkang yang sudah jadi.
+  // IRISAN (mode meja putar): model dibagi beberapa irisan sepanjang arah rakit; satu irisan
+  // diselesaikan penuh (bawah ke atas) sebelum pindah ke irisan berikutnya, jadi sisi yang
+  // dikerjakan berpindah satu arah saja (belakang -> depan) alih-alih bolak-balik tiap
+  // lapisan tinggi. Urutan fisik tetap dijaga graf penyangga: keping yang belum punya
+  // sandaran tidak memenuhi syarat, apa pun irisannya.
+  let slabOf = null;
+  if (slabCount > 1 && parts.length > 2) {
+    let lo = Infinity; let hi = -Infinity;
+    posByPart.forEach((p) => { const c = slabAxis === 'x' ? p.x : p.z; lo = Math.min(lo, c); hi = Math.max(hi, c); });
+    const range = Math.max(hi - lo, 1e-3);
+    slabOf = (part) => {
+      const p = posByPart.get(part);
+      const f = ((slabAxis === 'x' ? p.x : p.z) - lo) / range;
+      const idx = Math.min(slabCount - 1, Math.max(0, Math.floor(f * slabCount)));
+      return slabSign >= 0 ? idx : slabCount - 1 - idx;
+    };
+  }
   let shellOf = null;
   if (innerFirstEnabled && parts.length > 2) {
     let minX = Infinity; let maxX = -Infinity; let minZ = Infinity; let maxZ = -Infinity;
@@ -3021,6 +3154,11 @@ function buildTierComparator(parts, {
       const ia = insertFirst.has(a) ? 0 : 1;
       const ib = insertFirst.has(b) ? 0 : 1;
       if (ia !== ib) return ia - ib;
+    }
+    if (slabOf) {
+      const la = slabOf(a);
+      const lb = slabOf(b);
+      if (la !== lb) return la - lb;
     }
     const pa = posByPart.get(a);
     const pb = posByPart.get(b);
@@ -3119,6 +3257,28 @@ const BUILD_DIRECTIONS = {
   left: { axis: 'x', sign: 1 },
   right: { axis: 'x', sign: -1 },
 };
+
+// Arah sapuan untuk mode meja putar. "Otomatis" memilih sumbu mendatar yang PANJANG (itu arah
+// "belakang ke depan" bagi kendaraan, apa pun orientasi berkasnya); pilihan lain memakai
+// arah yang dipilih pengguna apa adanya.
+const TURNTABLE_SLAB_COUNT = 3;
+let turntableSlabEnabled = true; // dicerminkan dari kotak centang #turntableSlab; ?slab=0 untuk audit
+function resolveTurntableSweep(parts) {
+  const choice = buildDirectionEl.value;
+  // Kiri/kanan: sumbu X apa adanya. Otomatis/Depan/Belakang: sumbu mendatar yang PANJANG.
+  if (choice === 'left' || choice === 'right') return BUILD_DIRECTIONS[choice];
+  let minX = Infinity; let maxX = -Infinity; let minZ = Infinity; let maxZ = -Infinity;
+  const v = new THREE.Vector3();
+  parts.forEach((part) => {
+    getRestWorldPosition(part, v);
+    minX = Math.min(minX, v.x); maxX = Math.max(maxX, v.x);
+    minZ = Math.min(minZ, v.z); maxZ = Math.max(maxZ, v.z);
+  });
+  const axis = (maxX - minX) > (maxZ - minZ) ? 'x' : 'z';
+  // Depan dulu (bawaan di mode ini), lalu tengah, lalu belakang. "Depan" = ujung yang lebih
+  // dekat ke kamera bawaan (koordinat lebih besar), sama seperti pilihan "Depan dulu".
+  return { axis, sign: choice === 'back' ? 1 : -1 };
+}
 
 // --- Can this piece still be got in? --------------------------------------------------
 // A person building from an instruction book does not only ask what a piece rests on. They
@@ -6197,8 +6357,12 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // choose its direction, so it cannot afford to wait while its bore fills up — which suggests
   // what is missing is not a better tie-break but the accessibility check that would tell the
   // order WHICH shafts are actually about to be sealed in.
-  const chosenDirection = BUILD_DIRECTIONS[buildDirectionEl.value] || BUILD_DIRECTIONS.auto;
+  const slabMode = isTurntableMode() && turntableSlabEnabled;
+  const chosenDirection = slabMode ? resolveTurntableSweep(targetParts) : (BUILD_DIRECTIONS[buildDirectionEl.value] || BUILD_DIRECTIONS.auto);
   const tierCompare = buildTierComparator(targetParts, {
+    slabCount: slabMode ? TURNTABLE_SLAB_COUNT : 0,
+    slabAxis: chosenDirection.axis,
+    slabSign: chosenDirection.sign,
     preferBuildStep: !preferHeight,
     heightTolerance: Math.max(medianDim * 0.15, 1),
     sweepAxis: chosenDirection.axis,
@@ -8910,7 +9074,7 @@ backgroundColorPickerEl.addEventListener('input', () => {
   if (floorPatternEl.value === 'same') setBackdropColor(groundMat, backgroundColorPickerEl.value);
 });
 floorColorEl.addEventListener('input', () => {
-  if (floorPatternEl.value !== 'none') return;
+  if (effectiveFloorPattern() !== 'none') return;
   setBackdropColor(groundMat, floorColorEl.value);
 });
 backgroundPatternEl.addEventListener('change', updateBackgroundPattern);
@@ -8987,7 +9151,19 @@ autoTargetDurationEl.addEventListener('change', () => {
   }
 });
 
-cameraFollowModeEl.addEventListener('change', () => {
+// Urutan per sisi (depan -> tengah -> belakang) hanya mengubah URUTAN rakit, jadi harus
+// disiapkan ulang; hanya kalau model sudah dimuat dan rakitan tidak sedang berjalan.
+const turntableSlabEl = document.getElementById('turntableSlab');
+if (turntableSlabEl) {
+  turntableSlabEl.addEventListener('change', () => {
+    turntableSlabEnabled = turntableSlabEl.checked;
+    if (model && assemblyPhase !== 'playing') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+  });
+  turntableSlabEnabled = turntableSlabEl.checked;
+}
+cameraFollowModeEl.addEventListener('change', (e) => {
+  // Urutan irisan bergantung pada mode meja putar, jadi ganti mode = susun ulang urutan.
+  if (e.isTrusted && model && assemblyPhase !== 'playing') prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
   if (cameraFollowEl.checked) refreshFollowParams();
 });
 
@@ -9281,6 +9457,7 @@ async function runAuditMode(params) {
     if (params.get('camPosMaxHold')) CAMERA_POSITION_MAX_HOLD_SECONDS = Number(params.get('camPosMaxHold'));
     if (params.get('camOrbitCluster')) CAMERA_ORBIT_CLUSTER_FACTOR = Number(params.get('camOrbitCluster'));
     if (params.get('camOrbitMaxHold')) CAMERA_ORBIT_MAX_HOLD_SECONDS = Number(params.get('camOrbitMaxHold'));
+    if (params.get('slab')) turntableSlabEnabled = params.get('slab') === '1';
     if (params.get('innerFirst')) innerFirstEnabled = params.get('innerFirst') === '1';
     if (params.get('innerShell')) INNER_FIRST_SHELL_WIDTH = Number(params.get('innerShell'));
     if (params.get('exactVerify')) exactVerifyEnabled = params.get('exactVerify') === '1';
@@ -9646,6 +9823,7 @@ function buildWaypointSchedule(clusterFactor, maxHoldSeconds, sweepMonotonic) {
 // rekaman, preview, dan __debugPoseAt tetap deterministik dan sama persis.
 const CAMERA_SHOT_TURN_RAD = 0.35;          // ~20 derajat: di bawah ini bukan pindah shot
 const CAMERA_SHOT_MOVE_DIST_FACTOR = 0.3;   // x modelMaxDim
+const CAMERA_TURNTABLE_TURN_RAD = 1.0;      // ~57 derajat: putaran meja putar yang lebih kecil dari ini diabaikan
 const CAMERA_SHOT_BEAT_BEFORE = 0.15;       // detik diam setelah keping terakhir mendarat
 const CAMERA_SHOT_BEAT_AFTER = 0.45;        // detik kamera steady sebelum keping pertama terbang
 let cameraGateWindows = [];
@@ -9770,13 +9948,36 @@ function buildCameraWaypoints() {
   // Mulai dari sisi yang sedang menghadap kamera, jadi shot pertama pun berputar lewat jeda
   // (tidak ada lompatan mendadak saat Mulai).
   let shownAz = turntable ? turntableCamAz : 0;
+  // Sisi yang ditampilkan hanya ditentukan oleh posisi sepanjang ARAH RAKIT (belakang atau
+  // depan), bukan oleh azimut keping: dengan azimut, keping kiri dan kanan di irisan yang sama
+  // memutar model 180 derajat bolak-balik. Di dekat tengah model (belum jelas belakang atau
+  // depan) sisi sebelumnya dipertahankan.
+  let sweep = null;
+  if (turntable) {
+    sweep = resolveTurntableSweep(explodeParts.map((e) => e.part));
+    let lo = Infinity; let hi = -Infinity;
+    const v = new THREE.Vector3();
+    explodeParts.forEach((e) => {
+      getRestWorldPosition(e.part, v);
+      const c = sweep.axis === 'x' ? v.x : v.z;
+      lo = Math.min(lo, c); hi = Math.max(hi, c);
+    });
+    sweep.mid = (lo + hi) / 2;
+    sweep.half = Math.max((hi - lo) / 2, 1e-3);
+  }
+  const turntableShotAz = (focus) => {
+    const c = (sweep.axis === 'x' ? focus.x : focus.z) - sweep.mid;
+    if (Math.abs(c) < sweep.half * 0.2) return shownAz;
+    const sgn = c > 0 ? 1 : -1;
+    return sweep.axis === 'x' ? Math.atan2(sgn, 0) : Math.atan2(0, sgn);
+  };
   for (let k = turntable ? 0 : 1; k < shots.length; k++) {
     const cur = shots[k];
     let angle;
     let dist = 0;
     if (turntable) {
-      angle = Math.abs(wrapPi(azimuthOf(cur.viewDir) - shownAz));
-      if (angle < CAMERA_SHOT_TURN_RAD) continue;
+      angle = Math.abs(wrapPi(turntableShotAz(cur.focus) - shownAz));
+      if (angle < CAMERA_TURNTABLE_TURN_RAD) continue;
     } else {
       const prev = shots[k - 1];
       angle = prev.viewDir.angleTo(cur.viewDir);
@@ -9792,7 +9993,7 @@ function buildCameraWaypoints() {
       : THREE.MathUtils.clamp(0.9 + angle * 0.8 + (dist / Math.max(modelMaxDim, 1e-3)) * 1.2, 1.0, 3.2);
     const need = CAMERA_SHOT_BEAT_BEFORE + travel + CAMERA_SHOT_BEAT_AFTER;
     const gap = Math.max(0, need - (cur.time - landEnd));
-    const az = turntable ? azimuthOf(cur.viewDir) : 0;
+    const az = turntable ? turntableShotAz(cur.focus) : 0;
     if (turntable) shownAz = az;
     boundaries.push({ time: cur.time, gap, travel, az });
   }
@@ -12612,6 +12813,7 @@ function sceneIsMoving() {
 // penuh ke renderer.render(), seringan sebelumnya, karena flicker-nya sudah tidak ada lagi
 // alasan untuk muncul (CSS-nya tidak pernah mati-nyala).
 function renderScene(force = false) {
+  syncMirror();
   // Latar disembunyikan hanya oleh ekspor PNG transparan; clear alpha tidak bisa dipakai
   // sebagai tanda karena renderer dibuat dengan alpha:true (nilainya 0 sepanjang waktu).
   if (!premiumRenderEl || !premiumRenderEl.checked || !skySphere.visible) {
