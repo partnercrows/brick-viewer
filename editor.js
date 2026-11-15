@@ -1603,28 +1603,101 @@ function setTemporaryGroup(refId) {
   syncSelectionDependentUI();
 }
 
-async function addModelToWorkspace(file) {
-  if (!file || !doc) return;
-  const text = await readModelText(file);
-  const source = parseDocument(text);
-  if (!source.files.length) { setStatusText('Berkas tidak berisi model.'); return; }
+const ADD_GAP_LDU = STUD_LDU * 3; // jarak antar model yang ditambahkan, supaya tidak menumpuk
+
+/** Kotak batas dunia seluruh isi lembar kerja (kosong bila belum ada piece). */
+function workspaceWorldBox() {
+  const box = new THREE.Box3();
+  if (model) box.setFromObject(model);
+  return box;
+}
+
+/**
+ * Tambahkan satu atau banyak berkas (.mpd/.ldr/.dat/.l3b/.io) ke lembar kerja yang aktif.
+ * Tiap berkas otomatis menjadi SATU grup (submodel), dan grup kedua dst. diletakkan di
+ * sebelah kanan isi yang sudah ada, bukan ditumpuk di titik asal — jadi tidak perlu lagi
+ * salin-tempel antar lembar kerja. Seluruh penambahan satu kali jalan jadi satu langkah Undo.
+ */
+async function addModelsToWorkspace(files) {
+  const list = Array.from(files || []).filter(Boolean);
+  if (!list.length) return;
+  if (!doc) await newWorkspace();
   const targetFile = findFile(doc, editFileName) || doc.files[0];
   if (!targetFile) return;
 
-  let groupRefId = null;
-  await commit(`Tambahkan ${file.name}`, () => {
-    const groupRef = mergeDocumentAsGroup(doc, source, targetFile, { groupName: file.name });
-    if (groupRef) groupRefId = groupRef.id;
-  });
-  if (groupRefId === null) { setStatusText('Gagal menambahkan model.'); return; }
+  const addedKeys = [];
+  const failed = [];
+  let lastRefId = null;
+  const hadContent = !workspaceWorldBox().isEmpty();
+  const undoDepth = history.past.length;
+  for (let i = 0; i < list.length; i += 1) {
+    const file = list[i];
+    setStatusText(`Menambahkan ${file.name} (${i + 1}/${list.length})...`);
+    let source;
+    try {
+      source = parseDocument(await readModelText(file));
+    } catch (err) {
+      console.error(err);
+      failed.push(file.name);
+      continue;
+    }
+    if (!source.files.length) { failed.push(file.name); continue; }
+    const before = workspaceWorldBox();
 
-  // Langsung terpilih sebagai satu keping, persis seperti menaruh objek ke kanvas: bisa
-  // langsung digeser/diputar tanpa memilih apa pun lebih dulu.
-  setSelection([groupRefId]);
-  setTemporaryGroup(groupRefId);
-  setMoveMode(true);
-  setStatusText(`${file.name} ditambahkan sebagai grup — geser/putar, lalu Lepaskan Grup kalau sudah pas`);
+    let groupRefId = null;
+    await commit(`Tambahkan ${file.name}`, () => {
+      const groupRef = mergeDocumentAsGroup(doc, source, targetFile, { groupName: file.name });
+      if (groupRef) groupRefId = groupRef.id;
+    });
+    if (groupRefId === null) { failed.push(file.name); continue; }
+    lastRefId = groupRefId;
+
+    // Model berikutnya digeser ke kanan isi lembar kerja (sumbu X sama di dunia dan LDraw),
+    // dasarnya rata dan pusat Z-nya disejajarkan. Pengukuran memakai node hasil rebuild.
+    const ref = refsOf(targetFile).find((r) => r.id === groupRefId);
+    const [key] = ref ? pathKeysForRefs([ref]) : [];
+    const node = key === undefined ? null : instances.get(key);
+    if (ref && node && !before.isEmpty()) {
+      const mine = new THREE.Box3().setFromObject(node);
+      if (!mine.isEmpty()) {
+        const dx = before.max.x + ADD_GAP_LDU - mine.min.x;
+        const dyWorld = before.min.y - mine.min.y;
+        const dzWorld = (before.min.z + before.max.z) / 2 - (mine.min.z + mine.max.z) / 2;
+        await commit(`Atur posisi ${file.name}`, () => translateRef(ref, dx, -dyWorld, -dzWorld));
+      }
+    }
+    const placed = refsOf(targetFile).find((r) => r.id === groupRefId);
+    const [placedKey] = placed ? pathKeysForRefs([placed]) : [];
+    if (placedKey !== undefined) addedKeys.push(placedKey);
+  }
+
+  // Penambahan + penataan posisi seluruh berkas dijadikan SATU langkah Undo.
+  if (history.past.length > undoDepth + 1) {
+    const first = history.past[undoDepth];
+    history.past.splice(undoDepth, history.past.length - undoDepth, {
+      label: list.length === 1 ? first.label : `Tambahkan ${list.length} model`,
+      snapshot: first.snapshot,
+    });
+    syncHistoryUI();
+  }
+
+  if (!addedKeys.length) { setStatusText('Gagal menambahkan model.'); return; }
+  setSelection(addedKeys);
+  const failNote = failed.length ? ` (gagal: ${failed.join(', ')})` : '';
+  if (list.length === 1 && lastRefId !== null) {
+    // Langsung terpilih sebagai satu keping, persis seperti menaruh objek ke kanvas: bisa
+    // langsung digeser/diputar tanpa memilih apa pun lebih dulu.
+    setTemporaryGroup(lastRefId);
+    setMoveMode(true);
+    setStatusText(`${list[0].name} ditambahkan sebagai grup — geser/putar, lalu Lepaskan Grup kalau sudah pas`);
+  } else {
+    setTemporaryGroup(null);
+    const box = workspaceWorldBox();
+    if (!box.isEmpty() && (!hadContent || addedKeys.length > 1)) frameBox(box);
+    setStatusText(`${addedKeys.length} model ditambahkan, masing-masing sebagai satu grup${failNote}`);
+  }
 }
+const addModelToWorkspace = (file) => addModelsToWorkspace(file ? [file] : []);
 
 /**
  * Piece yang sedang terpilih dan BISA dijadikan grup sekarang: minimal dua, dan sama-sama
@@ -1833,7 +1906,14 @@ document.getElementById('miOpen').addEventListener('click', pickFile);
     viewportEl.classList.remove('dragover');
   });
 });
-viewportEl.addEventListener('drop', (e) => openFile(e.dataTransfer?.files?.[0]));
+// Seret berkas ke kanvas = TAMBAHKAN ke lembar kerja aktif, tiap berkas jadi satu grup (bisa
+// banyak sekaligus). Tahan Shift untuk perilaku lama: buka sebagai lembar kerja baru.
+viewportEl.addEventListener('drop', (e) => {
+  const files = Array.from(e.dataTransfer?.files || []);
+  if (!files.length) return;
+  if (e.shiftKey) openFile(files[0]);
+  else addModelsToWorkspace(files);
+});
 
 // Menu bar: satu menu terbuka sekaligus, tertutup saat klik di luar atau Esc.
 const menus = Array.from(document.querySelectorAll('[data-menu]'));
@@ -3063,9 +3143,9 @@ document.getElementById('miRotateZ').addEventListener('click', () => rotateSelec
 const addModelInputEl = document.getElementById('addModelInput');
 document.getElementById('miAddModel').addEventListener('click', () => addModelInputEl.click());
 addModelInputEl.addEventListener('change', () => {
-  const file = addModelInputEl.files?.[0];
+  const files = Array.from(addModelInputEl.files || []);
   addModelInputEl.value = '';
-  addModelToWorkspace(file);
+  addModelsToWorkspace(files);
 });
 
 function toggleGrid() {
@@ -3226,7 +3306,7 @@ window.__editor = {
   setSelection, toggleSelection, selectAll, selectSameColour, clearSelection, focusSelection,
   deleteSelection, duplicateSelection, applyColourToSelection, undo, redo,
   copySelection, pasteClipboard, newWorkspace, saveActive,
-  ungroupSelection, rotateSelection,
+  ungroupSelection, rotateSelection, addModelsToWorkspace,
   addModelText: async (text, name) => {
     // Jalur yang sama dengan menu "Tambahkan MPD", tapi menerima teks langsung supaya bisa
     // diuji tanpa dialog berkas.

@@ -409,7 +409,7 @@
         <div class="menuList">
           <button class="menuItem" type="button" id="miNewWs">Lembar Kerja Baru<kbd>Ctrl+N</kbd></button>
           <button class="menuItem" type="button" id="miOpen">Buka MPD/LDR<kbd>Ctrl+O</kbd></button>
-          <button class="menuItem" type="button" id="miAddModel">Tambahkan MPD ke Lembar Kerja</button>
+          <button class="menuItem" type="button" id="miAddModel" title="Pilih satu atau banyak berkas; tiap berkas jadi satu grup. Bisa juga seret berkas ke kanvas.">Tambahkan Model ke Lembar Kerja (banyak berkas)</button>
           <div class="menuSep"></div>
           <button class="menuItem" type="button" id="miSave">Simpan<kbd>Ctrl+S</kbd></button>
           <button class="menuItem" type="button" id="miSaveAs">Simpan Sebagai</button>
@@ -728,7 +728,7 @@
   <input id="fileInput" type="file" accept=".ldr,.mpd,.dat,.l3b,.io" style="display:none" />
   <!-- Terpisah dari #fileInput: "Buka" membuat tab baru, "Tambahkan" menggabung ke lembar
        kerja aktif — dua alur berbeda yang tidak boleh saling memakai handler yang sama. -->
-  <input id="addModelInput" type="file" accept=".ldr,.mpd,.dat,.l3b,.io" style="display:none" />
+  <input id="addModelInput" type="file" multiple accept=".ldr,.mpd,.dat,.l3b,.io" style="display:none" />
 
   <div id="tracerPanel" hidden>
     <div class="dockHead">
