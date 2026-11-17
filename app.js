@@ -1255,8 +1255,10 @@ function syncMirror() {
   if (mirrorState.source !== model || mirrorState.glass !== isGlassFloor()) rebuildMirror();
   const on = mirrorState.glass && !!model && ground.visible && skySphere.visible;
   mirrorState.group.visible = on;
-  groundMat.depthWrite = !on;
-  ground.renderOrder = on ? -1 : 0;
+  // Rak komponen: lantai juga tidak boleh menulis kedalaman, kalau tidak sel rak di bawah garis lantai terpotong.
+  const rackOwnsGround = rack.active && !!rack.groundPrev;
+  groundMat.depthWrite = !on && !rackOwnsGround;
+  ground.renderOrder = on ? -1 : (rackOwnsGround ? -5 : 0);
   skySphere.renderOrder = on ? -2 : 0;
   shadowCatcher.renderOrder = on ? 2 : 0;
   if (!on) return;
