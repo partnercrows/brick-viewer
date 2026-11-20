@@ -448,6 +448,7 @@ const pieceSpeedEl = document.getElementById('pieceSpeed');
 const batchSizeEl = document.getElementById('batchSize');
 const batchHintEl = document.getElementById('batchHint');
 const batchAvoidClipEl = document.getElementById('batchAvoidClip');
+const noClipEl = document.getElementById('noClipGuarantee');
 // Gaya "Rak komponen" meniru orang merakit: selalu bebas tembus (kelompok hanya keping yang saling bebas + pencarian jalur penuh).
 const avoidClipOn = () => !!(batchAvoidClipEl && batchAvoidClipEl.checked) || isRackStyle();
 const autoTargetDurationEl = document.getElementById('autoTargetDuration');
@@ -5417,6 +5418,113 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
   return true;
 }
 
+
+// --- Jaminan tanpa tembus ---------------------------------------------------------------------
+// Pencarian jalur memakai proksi (kotak/bola) dan tidak bisa menjamin apa-apa: pada keping yang terkurung ia
+// memilih rute "paling sedikit buruk" lalu menerbangkannya menembus keping lain. Di sini dipakai ukuran yang
+// sama dengan audit (segitiga sungguhan, pasangan yang memang bersentuhan saat jadi dikecualikan) pada jalur
+// yang SUDAH final, lalu keping yang tetap menembus ditampilkan langsung di tempatnya (instantFallback, mekanisme
+// yang sama dengan Instant Snap): tidak ada gerak, jadi tidak mungkin menembus.
+const NOCLIP_MAX_PARTS = 500;
+let lastNoClipStats = { checked: false, fallback: 0, ms: 0, skipped: '' };
+async function guaranteeNoClip(entries, { onProgress, shouldAbort } = {}) {
+  lastNoClipStats = { checked: false, fallback: 0, ms: 0, skipped: 'start' };
+  if (!noClipEl || !noClipEl.checked || !entries.length) { lastNoClipStats.skipped = 'nonaktif'; return; }
+  if (entries.length > NOCLIP_MAX_PARTS) { lastNoClipStats.skipped = 'model ' + entries.length + ' keping > ' + NOCLIP_MAX_PARTS; return; }
+  if (scatterLayoutEl.value === 'instant') { lastNoClipStats.skipped = 'layout instan'; return; }
+  const t0 = performance.now();
+  let MeshBVH;
+  try { ({ MeshBVH } = await import('https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js')); } catch (err) { lastNoClipStats.skipped = 'pustaka BVH gagal dimuat'; return; }
+  const durationOf = (e) => perPartDuration * (e.durationScale || 1);
+  const bvhOf = entries.map((e) => auditCollectMeshes(e.part).map((mesh) => {
+    if (!mesh.geometry.__collisionBVH) {
+      let source = mesh.geometry;
+      if (!source.index) {
+        const pos = source.getAttribute('position');
+        const wrapper = new THREE.BufferGeometry();
+        wrapper.setAttribute('position', pos);
+        const n = pos.count;
+        const idx = n > 65535 ? new Uint32Array(n) : new Uint16Array(n);
+        for (let k = 0; k < n; k++) idx[k] = k;
+        wrapper.setIndex(new THREE.BufferAttribute(idx, 1));
+        source = wrapper;
+      }
+      mesh.geometry.__collisionBVH = new MeshBVH(source);
+    }
+    return { mesh, bvh: mesh.geometry.__collisionBVH };
+  }));
+  const pairKey = (i, j) => (i < j ? i + ':' + j : j + ':' + i);
+  const restPairs = new Set();
+  entries.forEach((e, i) => {
+    if (!e.restBoxUsable) return;
+    for (let j = i + 1; j < entries.length; j++) {
+      const c = entries[j];
+      if (c.restBoxUsable && e.restWorldBox.intersectsBox(c.restWorldBox)) restPairs.add(pairKey(i, j));
+    }
+  });
+  const times = new Set();
+  entries.forEach((e) => {
+    if (e.instantFallback) return;
+    const dur = durationOf(e);
+    for (let s = 0; s < AUDIT_UNIFORM_SAMPLES; s++) times.add(e.delay + dur * (s / (AUDIT_UNIFORM_SAMPLES - 1)) * 0.9999);
+    for (let s = 0; s < AUDIT_PRESNAP_SAMPLES; s++) {
+      const frac = 1 - AUDIT_PRESNAP_BAND + AUDIT_PRESNAP_BAND * (s / (AUDIT_PRESNAP_SAMPLES - 1));
+      times.add(e.delay + dur * frac * 0.9999);
+    }
+  });
+  const sampleTimes = [...times].sort((a, b) => a - b);
+  const clipping = new Set();
+  const movingBox = new THREE.Box3();
+  const obstacleBox = new THREE.Box3();
+  const planeScratch = new THREE.Plane();
+  const bvhMatrix = new THREE.Matrix4();
+  const prevPhase = assemblyPhase;
+  // Diulang sampai stabil: keping yang baru ditandai berubah dari terbang jadi muncul di tempat, dan itu bisa mengubah
+  // keping lain yang diukur setelahnya, jadi hasil akhirnya diukur ulang pada keadaan yang sama dengan yang akan diputar.
+  for (let pass = 0; pass < 3; pass++) {
+    const before = clipping.size;
+    let sliceStart = performance.now();
+    for (let s = 0; s < sampleTimes.length; s++) {
+      const time = sampleTimes[s];
+      if (!window.__debugPoseAt(time)) continue;
+      for (let i = 0; i < entries.length; i++) {
+        const e = entries[i];
+        if (e.instantFallback || clipping.has(i)) continue;
+        const t = (time - e.delay) / durationOf(e);
+        if (t <= 0 || t >= 1) continue;
+        movingBox.setFromObject(e.part);
+        if (movingBox.isEmpty()) continue;
+        for (let j = 0; j < entries.length; j++) {
+          if (j === i || restPairs.has(pairKey(i, j))) continue;
+          const c = entries[j];
+          const stillPiled = c.delay > time;
+          if (stillPiled) {
+            if (!c.scatterBoxUsable || t < PILE_CLEARANCE_IGNORE_UNTIL) continue;
+            obstacleBox.copy(c.scatterWorldBox);
+          } else if (time >= c.landTimeAbs && c.restBoxUsable) {
+            obstacleBox.copy(c.restWorldBox);
+          } else continue;
+          if (!movingBox.intersectsBox(obstacleBox)) continue;
+          const depth = auditTrianglePenetration(bvhOf[i], bvhOf[j], bvhMatrix, planeScratch);
+          if (depth.pairs > 0 && depth.depth > AUDIT_PENETRATION_THRESHOLD_LDU) { clipping.add(i); break; }
+        }
+      }
+      if (performance.now() - sliceStart > 80) {
+        if (onProgress) onProgress((s + 1) / sampleTimes.length);
+        await yieldForPaint();
+        if (shouldAbort && shouldAbort()) { assemblyPhase = prevPhase; lastNoClipStats.skipped = 'dibatalkan'; return; }
+        sliceStart = performance.now();
+      }
+    }
+
+    clipping.forEach((i) => { entries[i].instantFallback = true; });
+    if (clipping.size === before) break;
+  }
+  assemblyPhase = prevPhase;
+  lastNoClipStats = { checked: true, fallback: clipping.size, ms: Math.round(performance.now() - t0), skipped: '' };
+}
+window.__noClipStats = () => lastNoClipStats;
+
 // Even out the pace along each finished path. Deliberately a separate pass AFTER the
 // search: the search reshapes the curve many times per piece, and the table only needs to
 // describe the shape that was actually kept.
@@ -6558,6 +6666,23 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   if (cameraFollowEl.checked) {
     refreshFollowParams();
   }
+  // Setelah refreshFollowParams: jeda pindah shot menggeser delay keping, jadi pengukuran harus memakai jadwal final.
+  if (noClipEl && noClipEl.checked) {
+    setLoadingProgress(0.95, 'Memeriksa keping yang menembus...');
+    await guaranteeNoClip(explodeParts, { onProgress: (f) => setLoadingProgress(0.95 + f * 0.05, 'Memeriksa tembus ' + Math.round(f * 100) + '%'), shouldAbort: stale });
+    if (stale()) return;
+    explodeParts.forEach((e) => {
+      e.part.position.copy(e.fromPos);
+      e.part.quaternion.copy(e.fromQuat);
+      e.part.visible = !(instantSnap || hideUntilTurn || e.instantFallback);
+      e.part.scale.copy(e.restScale);
+      e.landed = false;
+      updatePartShadow(e);
+    });
+    explodeState = { elapsed: 0, useArc, arcHeight };
+    assemblyPhase = 'ready';
+    renderer.shadowMap.needsUpdate = true;
+  }
 }
 
 // A stable "typical part size" for this run, so the follow-cam's zoom/near-plane hold
@@ -6636,6 +6761,7 @@ function refreshFollowParams() {
     modelMaxDim * 0.9
   ) * parseFloat(followZoomEl.value);
   followSmoothedInit = false;
+  frameDist = null;
 }
 
 // --- Playback transport (play / pause / restart / stop) ---
@@ -8825,6 +8951,10 @@ batchSizeEl.addEventListener('change', () => {
   setStatus('Jumlah keping sekaligus diperbarui. Tekan "Mulai rakit".', 'ready');
 });
 
+if (noClipEl) noClipEl.addEventListener('change', () => {
+  if (!model || assemblyPhase === 'playing') return;
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+});
 if (batchAvoidClipEl) batchAvoidClipEl.addEventListener('change', () => {
   if (!model) return;
   prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
@@ -9487,6 +9617,8 @@ async function runAuditMode(params) {
     };
     // Graph mode is not a UI control, so it is validated the same way rather than assigned
     // blindly: a typo here would silently measure the default mode under another name.
+    if (params.get('noClip') && noClipEl) noClipEl.checked = params.get('noClip') === '1';
+    if (params.get('avoidClip') && batchAvoidClipEl) batchAvoidClipEl.checked = params.get('avoidClip') === '1';
     if (params.get('presnap')) presnapEnabled = params.get('presnap') === '1';
     if (params.get('seat')) SEATING_EXEMPT_FROM = Number(params.get('seat'));
     if (params.get('axialLock')) axialInsertionLock = params.get('axialLock') === '1';
@@ -9543,7 +9675,7 @@ async function runAuditMode(params) {
     // assembly; poll for that rather than threading a promise through every caller.
     const deadline = performance.now() + 180000;
     while (performance.now() < deadline) {
-      if (explodeParts.length && (assemblyPhase === 'ready' || assemblyPhase === 'done')) break;
+      if (explodeParts.length && !preparingNow && (assemblyPhase === 'ready' || assemblyPhase === 'done')) break;
       await new Promise((r) => setTimeout(r, 100));
     }
     if (!explodeParts.length) throw new Error('model never prepared');
@@ -9668,6 +9800,9 @@ const FOLLOW_MIN_ELEVATION_HARD = 0.12;
 const followCenterWorld = new THREE.Vector3();
 const followSmoothed = new THREE.Vector3();
 let followSmoothedInit = false;
+const frameBuiltBox = new THREE.Box3();
+const _frameSize = new THREE.Vector3();
+let frameDist = null;   // jarak kamera mode closeup rakitan (dihaluskan)
 let followNear = 0.1;
 let followCloseDistance = 50;
 
@@ -9884,6 +10019,7 @@ let turntableBase = null;      // transformasi model sebelum diputar: { pos, qua
 const turntableQuat = new THREE.Quaternion();
 const TURNTABLE_UP = new THREE.Vector3(0, 1, 0);
 
+function isFrameMode() { return cameraFollowEl.checked && cameraFollowModeEl.value === 'frame'; }
 function isTurntableMode() { return cameraFollowEl.checked && cameraFollowModeEl.value === 'turntable'; }
 function wrapPi(a) {
   a = (a + Math.PI) % (2 * Math.PI);
@@ -10024,7 +10160,7 @@ function buildCameraWaypoints() {
     return sgn > 0 ? aPos : aPos + Math.PI;
   };
   const turnThreshold = turntableOblique ? CAMERA_TURNTABLE_TURN_RAD * 0.5 : CAMERA_TURNTABLE_TURN_RAD;
-  for (let k = turntable ? 0 : 1; k < shots.length; k++) {
+  for (let k = turntable ? 0 : 1; k < (isFrameMode() ? 0 : shots.length); k++) {
     const cur = shots[k];
     let angle;
     let dist = 0;
@@ -11643,8 +11779,26 @@ function stepSimulation(dt, isRecordingStep) {
         // Soft mode keeps some visual context around the assembly center. Tracking
         // only 42% of the part offset makes front-to-back switches readable without
         // forcing the entire shot to chase every brick across the model.
+        const isFrameShot = cameraFollowModeEl.value === 'frame';
+        if (isFrameShot) {
+          // Closeup rakitan: bingkai kotak bagian yang sudah mulai terpasang (tujuan akhirnya, bukan
+          // posisi terbangnya), supaya kamera tidak ikut tersentak oleh keping yang melintas.
+          frameBuiltBox.makeEmpty();
+          explodeParts.forEach((e) => {
+            if (e.delay <= explodeState.elapsed && e.restBoxUsable !== false && e.restWorldBox && !e.restWorldBox.isEmpty()) frameBuiltBox.union(e.restWorldBox);
+          });
+          if (frameBuiltBox.isEmpty()) frameBuiltBox.setFromCenterAndSize(followWorldPos, new THREE.Vector3(1, 1, 1));
+          frameBuiltBox.getCenter(followFocusTarget);
+          followFocusTarget.lerp(followWorldPos, 0.25);
+          const r = frameBuiltBox.getSize(_frameSize).length() / 2;
+          const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+          const tanMin = Math.min(tanV, tanV * camera.aspect);
+          const wantDist = THREE.MathUtils.clamp((r * 1.12) / (tanMin * 0.9), modelMaxDim * 0.12, modelMaxDim * 2.5) * (parseFloat(followZoomEl.value) / 1.2);
+          frameDist = frameDist === null ? wantDist : THREE.MathUtils.lerp(frameDist, wantDist, 1 - Math.exp(-dt * 1.6));
+        } else {
         followFocusTarget.copy(followCenterWorld);
         followFocusTarget.lerp(followWorldPos, isSoftFollow ? 0.42 : 1);
+        }
         followFocusTarget.y = Math.max(followFocusTarget.y, ground.position.y);
         if (lockGroundOrbitEl.checked) {
           followFocusTarget.y = Math.max(
@@ -11699,7 +11853,7 @@ function stepSimulation(dt, isRecordingStep) {
         viewDirTarget.copy(scheduledViewDir);
         if (viewDirTarget.lengthSq() > 1e-6) {
           viewDirTarget.normalize();
-          viewDirTarget.y = Math.max(viewDirTarget.y, FOLLOW_MIN_ELEVATION_HARD);
+          viewDirTarget.y = Math.max(viewDirTarget.y, isFrameShot ? 0.7 : FOLLOW_MIN_ELEVATION_HARD);
           viewDirTarget.normalize();
           const maxTurn = FOLLOW_TURN_RATE * responsiveness * dt;
           const angle = followViewDir.angleTo(viewDirTarget);
@@ -11714,7 +11868,7 @@ function stepSimulation(dt, isRecordingStep) {
           }
         }
 
-        const desiredCamPos = followSmoothed.clone().addScaledVector(followViewDir, followCloseDistance);
+        const desiredCamPos = followSmoothed.clone().addScaledVector(followViewDir, isFrameShot && frameDist !== null ? frameDist : followCloseDistance);
         // The floor is a hard limit, not a preference.
         //
         // This clamp used to sit behind the "kunci orbit di atas lantai" checkbox along with

@@ -41,6 +41,9 @@ const MODELS = {
   // A 48-part Technic dump truck: axles, pins, bushes and beam holes, i.e. the case where a
   // piece has to be inserted INTO another rather than set down on it. Added as a benchmark
   // because it is where sideways-entering axles showed up.
+  mailman: 'models/6622 Mailman on Motorcycle.mpd',
+  norton: 'models/393 Norton Motorcycle.ldr',
+  lego10156: 'models/10156-1 - LEGO Truck.mpd',
   dumptruck: 'samples/26082026/Repro/3057_i_dumptruck.ldr',
 };
 // Rain is excluded: it is a straight vertical drop that skips the arc and the collision
@@ -125,6 +128,7 @@ async function main() {
   const continuityEpsFactor = arg('continuityEpsFactor', null);
   const direction = arg('direction', null);
   const exactVerify = arg('exactVerify', null);
+  const avoidClip = arg('avoidClip', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
   if (missing.length) console.warn(`skipping (file not found): ${missing.join(', ')}`);
@@ -160,6 +164,7 @@ async function main() {
         + `${continuity !== null ? `&continuity=${continuity}` : ''}`
         + `${continuityEpsFactor !== null ? `&continuityEpsFactor=${continuityEpsFactor}` : ''}`
         + `${direction ? `&direction=${direction}` : ''}`
+        + `${avoidClip !== null ? `&avoidClip=${avoidClip}` : ''}`
         + `${exactVerify !== null ? `&exactVerify=${exactVerify}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
       const started = Date.now();

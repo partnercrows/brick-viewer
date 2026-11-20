@@ -687,6 +687,7 @@
           </select>
         </div>
         <div class="hint explain" id="batchHint">Satu per satu: tiap keping menunggu giliran. Pilih lebih banyak supaya beberapa keping terpasang bersamaan, atau Otomatis untuk model besar (1000+ keping).</div>
+        <label class="row" title="Setelah jalur terbang selesai, tiap keping diperiksa dengan geometri sungguhan. Keping yang tetap menembus keping lain (biasanya yang terkurung) tidak diterbangkan: muncul langsung di tempatnya dengan efek klik. Hanya untuk model sampai 500 keping.">Jamin tanpa tembus <input id="noClipGuarantee" type="checkbox" checked /></label>
         <label class="row" title="Keping yang terbang bersamaan hanya yang saling bebas, dan pencarian jalur dibuat penuh untuk model kecil/menengah. Mengurangi keping yang tembus keping lain sekitar 80%, tetapi rakitan jadi lebih lambat karena kelompok lebih kecil (di model padat bisa nyaris satu per satu). Mati = kelompok penuh seperti biasa (cepat, tapi ada keping yang tembus).">Hindari tembus antar keping <input id="batchAvoidClip" type="checkbox" /></label>
         <label class="row">Durasi target otomatis <input id="autoTargetDuration" type="checkbox" /></label>
         <div class="field-row">
@@ -707,10 +708,12 @@
           <span>Gerakan kamera follow</span>
           <select id="cameraFollowMode" style="width:auto;">
             <option value="turntable" selected>Kamera diam, model berputar (stop motion)</option>
+            <option value="frame">Closeup rakitan (bingkai bagian yang sudah terpasang)</option>
             <option value="soft">Lembut</option>
             <option value="orbit">Ikuti penuh (sinematik)</option>
           </select>
         </div>
+        <div class="hint explain"><b>Closeup rakitan:</b> kamera membingkai bagian yang sudah terpasang beserta keping yang sedang masuk, sudut miring dari atas, mengitari pelan dan menjauh otomatis seiring model membesar. Tanpa jeda pindah shot.</div>
         <div class="hint explain"><b>Kamera diam, model berputar:</b> kamera tidak pernah berpindah. Saat rakitan pindah ke sisi lain model, rakit berhenti, model diputar di tempat (seperti piringan putar stop motion) sampai sisi itu menghadap kamera, lalu rakit lanjut. Mode lembut mempertahankan kamera di sekitar model dan hanya menggeser fokus perlahan, jadi perpindahan bumper depan ke belakang tidak membuat pusing. Saat rakitan pindah ke bagian lain model (belakang &rarr; depan, bawah &rarr; atas), rakit <b>berhenti sebentar</b>, kamera pindah dan diam steady dulu, baru rakit lanjut di sana. Total durasi jadi sedikit lebih panjang karena jeda ini.</div>
         <label class="row" title="Mode meja putar: rakit satu sisi sampai selesai (depan, lalu tengah, lalu belakang) sehingga model hanya berputar sekali-dua kali. Konsekuensinya keping belakang kadang harus masuk lewat bagian depan yang sudah jadi, jadi lebih sering tembus. Matikan untuk urutan yang lebih aman dari tembus tetapi model lebih sering berputar."><span id="turntableSlabLabel">Urutan per sisi: depan &rarr; tengah &rarr; belakang</span> <input id="turntableSlab" type="checkbox" checked /></label>
         <label class="row" title="Mode meja putar: sudut model terhadap kamera tetap. Serong: ujung dilihat 45 derajat dari samping dan bagian tengah dari samping penuh (satu sisi yang sama), sehingga sisi samping ikut tersorot dan putarannya kecil. Lurus: ujung depan/belakang menghadap kamera tepat.">Sudut sorot <select id="turntableAngle"><option value="oblique" selected>Serong (sisi samping terlihat)</option><option value="straight">Lurus (depan / belakang)</option></select></label>
