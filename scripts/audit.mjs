@@ -129,6 +129,8 @@ async function main() {
   const direction = arg('direction', null);
   const exactVerify = arg('exactVerify', null);
   const avoidClip = arg('avoidClip', null);
+  const disasm = arg('disasm', null);
+  const noClipArg = arg('noClip', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
   if (missing.length) console.warn(`skipping (file not found): ${missing.join(', ')}`);
@@ -165,6 +167,8 @@ async function main() {
         + `${continuityEpsFactor !== null ? `&continuityEpsFactor=${continuityEpsFactor}` : ''}`
         + `${direction ? `&direction=${direction}` : ''}`
         + `${avoidClip !== null ? `&avoidClip=${avoidClip}` : ''}`
+        + `${disasm !== null ? `&disasm=${disasm}` : ''}`
+        + `${noClipArg !== null ? `&noClip=${noClipArg}` : ''}`
         + `${exactVerify !== null ? `&exactVerify=${exactVerify}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
       const started = Date.now();

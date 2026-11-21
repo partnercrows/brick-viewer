@@ -449,6 +449,7 @@ const batchSizeEl = document.getElementById('batchSize');
 const batchHintEl = document.getElementById('batchHint');
 const batchAvoidClipEl = document.getElementById('batchAvoidClip');
 const noClipEl = document.getElementById('noClipGuarantee');
+const disasmEl = document.getElementById('disasmOrder');
 // Gaya "Rak komponen" meniru orang merakit: selalu bebas tembus (kelompok hanya keping yang saling bebas + pencarian jalur penuh).
 const avoidClipOn = () => !!(batchAvoidClipEl && batchAvoidClipEl.checked) || isRackStyle();
 const autoTargetDurationEl = document.getElementById('autoTargetDuration');
@@ -4167,7 +4168,18 @@ function applyApproach(e, axis, standoff) {
   e.approachLocal.set(axis[0], axis[1], axis[2]).transformDirection(e.invParent).normalize();
   e.ctrl2.copy(e.toPos).addScaledVector(e.approachLocal, standoff);
   e.ctrl2World.copy(e.restWorldOrigin).addScaledVector(e.approachWorld, standoff);
+  // Jalur akhir LURUS murni sepanjang arah bebas hasil pembongkaran terbalik: ruas itu terbukti bebas pada keping yang
+  // sudah terpasang, sedangkan kurva Bezier hanya mendekati arahnya. Kurva berakhir di Q, sisanya garis lurus ke tempat.
+  const leg = (e.disasmDir && !e.disasmStuck) ? Math.min(e.disasmLeg || 0, standoff * 0.6) : 0;
+  const along = leg > 0 && (axis[0] * e.disasmDir.x + axis[1] * e.disasmDir.y + axis[2] * e.disasmDir.z) > 0.999;
+  e.legLen = along ? leg : 0;
+  if (e.legLen > 0) {
+    if (!e.legQ) { e.legQ = new THREE.Vector3(); e.legQWorld = new THREE.Vector3(); }
+    e.legQ.copy(e.toPos).addScaledVector(e.approachLocal, e.legLen);
+    e.legQWorld.copy(e.restWorldOrigin).addScaledVector(e.approachWorld, e.legLen);
+  }
 }
+const PATH_LEG_SPLIT = 0.85;   // bagian parameter jalur untuk kurva; sisanya ruas lurus terakhir
 
 // First control point: one third along the straight run (the control point that would
 // reproduce plain linear motion) plus a vertical lift. Split out because collision
@@ -4459,6 +4471,17 @@ function clearDetour(e) { e.hasDetour = false; }
 // the fidelity probe — for the same reason the pacing has one function: the moment two of them
 // disagree about the shape of the path, every collision result taken from it is worthless.
 function evaluatePath(out, e, u, world) {
+  if (e.crane) return evaluateCrane(out, e, u, world);
+  if (!e.hasDetour && e.legLen > 0) {
+    if (u >= PATH_LEG_SPLIT) {
+      const t = (u - PATH_LEG_SPLIT) / (1 - PATH_LEG_SPLIT);
+      return world ? out.copy(e.legQWorld).lerp(e.restWorldOrigin, t) : out.copy(e.legQ).lerp(e.toPos, t);
+    }
+    const v = u / PATH_LEG_SPLIT;
+    return world
+      ? evaluateFlightPath(out, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.legQWorld, v)
+      : evaluateFlightPath(out, e.fromPos, e.ctrl1, e.ctrl2, e.legQ, v);
+  }
   if (!e.hasDetour) {
     return world
       ? evaluateFlightPath(out, e.restWorldFromPos, e.ctrl1World, e.ctrl2World, e.restWorldOrigin, u)
@@ -4474,6 +4497,38 @@ function evaluatePath(out, e, u, world) {
   return world
     ? evaluateFlightPath(out, e.detourWorld, e.dB1World, e.ctrl2World, e.restWorldOrigin, v)
     : evaluateFlightPath(out, e.detour, e.dB1, e.ctrl2, e.toPos, v);
+}
+
+// Jalur "derek" untuk keping yang arah bebasnya menjauhi tempat keping itu menunggu: naik lurus dari tempat menunggu,
+// geser mendatar di atas SELURUH kotak rakitan yang sudah terpasang, turun ke titik awal ruas lurus (Q), lalu masuk lurus
+// ke tempatnya. Dua ruas pertama berada di luar kotak itu dan ruas terakhir terbukti bebas, jadi tidak ada yang menembus.
+// Parameter jalur = pecahan panjang poligon, jadi kecepatan merata.
+function applyCrane(e) {
+  const P0 = e.restWorldFromPos, T = e.restWorldOrigin, d = e.disasmDir;
+  const leg = e.disasmLeg || 6;
+  if (!e.craneW) { e.craneW = Array.from({ length: 5 }, () => new THREE.Vector3()); e.craneL = Array.from({ length: 5 }, () => new THREE.Vector3()); e.craneU = new Float32Array(5); }
+  const Q = e.craneW[3].copy(T).addScaledVector(d, leg);
+  const below = T.y - (e.restBoxUsable ? e.restWorldBox.min.y : T.y);
+  const H = Math.max(e.disasmBuilt.max.y + 2 + below + 4, P0.y, Q.y);
+  e.craneW[0].copy(P0);
+  e.craneW[1].set(P0.x, H, P0.z);
+  e.craneW[2].set(Q.x, H, Q.z);
+  e.craneW[4].copy(T);
+  let total = 0;
+  e.craneU[0] = 0;
+  for (let k = 1; k < 5; k++) { total += e.craneW[k].distanceTo(e.craneW[k - 1]); e.craneU[k] = total; }
+  if (total < 1e-6) total = 1;
+  for (let k = 1; k < 5; k++) e.craneU[k] /= total;
+  for (let k = 0; k < 5; k++) e.craneL[k].copy(e.craneW[k]).applyMatrix4(e.invParent);
+  e.crane = true;
+}
+function evaluateCrane(out, e, u, world) {
+  const pts = world ? e.craneW : e.craneL;
+  let k = 1;
+  while (k < 4 && u > e.craneU[k]) k++;
+  const a = e.craneU[k - 1], b = e.craneU[k];
+  const t = b > a ? THREE.MathUtils.clamp((u - a) / (b - a), 0, 1) : 1;
+  return out.copy(pts[k - 1]).lerp(pts[k], t);
 }
 
 // Cubic Bezier evaluation, allocation-free — called per part per frame.
@@ -5238,6 +5293,20 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
   // kept continuous (see the candidate sort). Starts at the natural arc height.
   let prevLift = arcHeightBase;
 
+  // Kurva sebelum ruas lurus terakhir tidak boleh memotong kotak gabungan keping yang sudah terpasang (ruas lurus berakhir
+  // di luar kotak itu, jadi sisanya terbukti bebas). Kotak keping dipakai pada orientasi akhirnya.
+  const bodyBox = new THREE.Box3();
+  const bodyPos = new THREE.Vector3();
+  const bodyHitsBuilt = (e) => {
+    if (!e.disasmBuilt || e.disasmBuilt.isEmpty() || !e.restBoxUsable) return false;
+    const last = e.legLen > 0 ? PATH_LEG_SPLIT : 0.9;
+    for (let k = 0; k <= 24; k++) {
+      evaluatePath(bodyPos, e, (k / 24) * last, true);
+      bodyBox.copy(e.restWorldBox).translate(bodyPos.sub(e.restWorldOrigin));
+      if (bodyBox.intersectsBox(e.disasmBuilt)) return true;
+    }
+    return false;
+  };
   const processEntry = (e) => {
     if (!e.nearby || !e.nearby.length) return;
 
@@ -5246,19 +5315,23 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
     const ranking = e.approachRanking || [e.approachAxis];
 
     const candidates = [];
-    const axesToTry = ranking.slice(0, 3);
+    // Arah bebas dari pembongkaran terbalik sudah terbukti dengan geometri sungguhan; sumbu lain yang proksinya "bersih" justru
+    // pernah menembus tanpa terdeteksi (proxy-blind), jadi untuk keping ini hanya arah itu yang dicoba (tinggi angkat tetap naik).
+    const planned = !!(e.disasmDir && !e.disasmStuck);
+    const axesToTry = planned ? ranking.slice(0, 1) : ranking.slice(0, 3);
     for (let iter = 0; iter <= COLLISION_MAX_ITERATIONS; iter++) {
       const lift = baseLift + arcHeightBase * COLLISION_ARC_BUMP_FACTOR * iter;
       axesToTry.forEach((axis, axisRank) => candidates.push({ lift, axis, standoff: baseStandoff, axisRank }));
     }
     const maxLift = baseLift + arcHeightBase * COLLISION_ARC_BUMP_FACTOR * COLLISION_MAX_ITERATIONS;
-    [0.55, 0.3, 0.12, 0].forEach((factor) =>
+    (planned ? [] : [0.55, 0.3, 0.12, 0]).forEach((factor) =>   // standoff dipendekkan memotong ruas lurus yang terbukti bebas
       candidates.push({ lift: maxLift, axis: ranking[0], standoff: baseStandoff * factor, axisRank: 0 })
     );
+    if (planned && e.disasmBuilt && !e.disasmBuilt.isEmpty()) candidates.push({ lift: maxLift, axis: ranking[0], standoff: baseStandoff, axisRank: 0, crane: true });
     // Last: carry it over and lower it in. Offered only after every single-curve option has
     // failed, because a two-segment path is a bigger departure from the plain arc than any
     // amount of extra height, and most pieces never need it.
-    if (detourEnabled) {
+    if (detourEnabled && !planned) {   // detour memutus ruas lurus terakhir yang terbukti bebas
       axesToTry.forEach((axis, axisRank) => {
         DETOUR_HEIGHTS.forEach((factor) => candidates.push({
           lift: maxLift, axis, standoff: baseStandoff, axisRank,
@@ -5287,10 +5360,12 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
     );
 
     const apply = (cfg) => {
+      e.crane = false;
       e.liftHeight = cfg.lift;
       applyApproach(e, cfg.axis, cfg.standoff);
       applyFlightLift(e);
       if (cfg.detour) applyDetour(e, cfg.detour); else clearDetour(e);
+      if (cfg.crane) applyCrane(e);
       // Rebuilt per candidate: the mapping depends on the curve's shape, and each
       // candidate reshapes it. Without this the search would score every candidate through
       // whichever shape happened to be measured last.
@@ -5311,7 +5386,8 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
       apply(cfg);
       // Unabridged for the first candidate: it is the baseline the "did escalating help at
       // all" test compares against, and an aborted count is not comparable.
-      const cost = pathCost(e, best === null ? undefined : best.cost).hits;
+      let cost = pathCost(e, best === null ? undefined : best.cost).hits;
+      if (planned) { const bs = (window.__bodyStats = window.__bodyStats || { cand: 0, bodyHit: 0, noBuilt: 0 }); bs.cand++; if (!e.disasmBuilt) bs.noBuilt++; if (!e.crane && bodyHitsBuilt(e)) { bs.bodyHit++; cost += 1000; } }   // kurva menembus kotak rakitan sebelum ruas lurus terakhir
       if (e.firstCandidateCost === Infinity) e.firstCandidateCost = cost;
       if (cost === 0) {
         // The proxy calls this clean. Necessary, not sufficient — on the models this was
@@ -5428,6 +5504,8 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
 // yang sama dengan Instant Snap): tidak ada gerak, jadi tidak mungkin menembus.
 const NOCLIP_MAX_PARTS = 500;
 let noClipRunning = false;
+let lastDisasm = { used: false, stuck: 0, moved: 0, ms: 0, skipped: '' };
+window.__disasmStats = () => lastDisasm;
 let lastNoClipStats = { checked: false, fallback: 0, ms: 0, skipped: '' };
 async function guaranteeNoClip(entries, opts = {}) {
   noClipRunning = true;
@@ -5521,6 +5599,9 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
   const prevPhase = assemblyPhase;
   // Diulang sampai stabil: keping yang baru ditandai berubah dari terbang jadi muncul di tempat, dan itu bisa mengubah
   // keping lain yang diukur setelahnya, jadi hasil akhirnya diukur ulang pada keadaan yang sama dengan yang akan diputar.
+  // Putaran lanjutan hanya menguji terhadap keping yang BARU ditandai (pose-nya sebagai penghalang berubah), bukan
+  // seluruh pasangan lagi; progres satu bilah menerus (dulu kembali ke 0% tiap putaran).
+  let newlyFlagged = null;
   for (let pass = 0; pass < 3; pass++) {
     const before = clipping.size;
     let sliceStart = performance.now();
@@ -5536,6 +5617,7 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
         if (movingBox.isEmpty()) continue;
         for (let j = 0; j < entries.length; j++) {
           if (j === i) continue;
+          if (newlyFlagged && !newlyFlagged.has(j)) continue;
           const joined = restPairs.has(pairKey(i, j));
           const c = entries[j];
           const stillPiled = c.delay > time;
@@ -5553,20 +5635,330 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
         }
       }
       if (performance.now() - sliceStart > 80) {
-        if (onProgress) onProgress((s + 1) / sampleTimes.length);
+        if (onProgress) onProgress(pass === 0 ? ((s + 1) / sampleTimes.length) * 0.8 : 0.8 + 0.2 * ((pass - 1 + (s + 1) / sampleTimes.length) / 2));
         await yieldForPaint();
         if (shouldAbort && shouldAbort()) { assemblyPhase = prevPhase; lastNoClipStats.skipped = 'dibatalkan'; return; }
         sliceStart = performance.now();
       }
     }
 
-    clipping.forEach((i) => { entries[i].instantFallback = true; });
+    const fresh = new Set();
+    clipping.forEach((i) => { if (!entries[i].instantFallback) { entries[i].instantFallback = true; fresh.add(i); } });
+    newlyFlagged = fresh;
     if (clipping.size === before) break;
   }
   assemblyPhase = prevPhase;
   lastNoClipStats = { checked: true, fallback: clipping.size, ms: Math.round(performance.now() - t0), skipped: '' };
 }
 window.__noClipStats = () => lastNoClipStats;
+
+// --- Perencana pembongkaran terbalik (prototipe, baru probe pengukur) ---------------------------
+// Bongkar model dari keping terakhir ke pertama. Untuk tiap keping, cari arah geser LURUS yang bebas sampai keluar
+// dari keping-keping yang masih terpasang (geometri segitiga sungguhan, bukan kotak). Keping tanpa arah bebas berarti
+// urutan salah: penghalangnya (yang terpasang lebih dulu) seharusnya dipasang SESUDAH keping ini.
+const DISASM_DIRS = (() => {
+  const dirs = [];
+  const add = (x, y, z) => dirs.push(new THREE.Vector3(x, y, z).normalize());
+  add(0, 1, 0); add(1, 0, 0); add(-1, 0, 0); add(0, 0, 1); add(0, 0, -1);
+  [[1, 1, 0], [-1, 1, 0], [0, 1, 1], [0, 1, -1], [1, 0, 1], [1, 0, -1], [-1, 0, 1], [-1, 0, -1]].forEach((d) => add(...d));
+  [[1, 1, 1], [1, 1, -1], [-1, 1, 1], [-1, 1, -1]].forEach((d) => add(...d));
+  return dirs;   // tanpa arah ke bawah: lantai/rakitan di bawahnya menghalangi
+})();
+const DISASM_STEP_LDU = 1;
+// BVH per keping (dipakai bersama oleh probe dan perencana).
+async function buildPartBVHs(entries) {
+  const { MeshBVH } = await import('https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js');
+  return entries.map((e) => auditCollectMeshes(e.part).map((mesh) => {
+    if (!mesh.geometry.__collisionBVH) {
+      let source = mesh.geometry;
+      if (!source.index) {
+        const pos = source.getAttribute('position');
+        const wrapper = new THREE.BufferGeometry();
+        wrapper.setAttribute('position', pos);
+        const n = pos.count;
+        const idx = n > 65535 ? new Uint32Array(n) : new Uint16Array(n);
+        for (let k = 0; k < n; k++) idx[k] = k;
+        wrapper.setIndex(new THREE.BufferAttribute(idx, 1));
+        source = wrapper;
+      }
+      mesh.geometry.__collisionBVH = new MeshBVH(source);
+    }
+    return { mesh, bvh: mesh.geometry.__collisionBVH };
+  }));
+}
+async function disassemblyProbe(entries, { orderEntries = null } = {}) {
+  const t0 = performance.now();
+  const bvhOf = await buildPartBVHs(entries);
+  // Semua keping di pose jadi.
+  entries.forEach((e) => {
+    e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); e.part.scale.copy(e.restScale); e.part.visible = true;
+  });
+  model.updateMatrixWorld(true);
+  const boxOf = entries.map((e) => new THREE.Box3().setFromObject(e.part));
+  const mb = new THREE.Box3(), swept = new THREE.Box3(), tmpBox = new THREE.Box3();
+  const bm = new THREE.Matrix4(), ps = new THREE.Plane();
+  const o3 = new THREE.Vector3(), t3 = new THREE.Vector3();
+  const slotOf = new Map(order.map((e, k) => [e, k]));
+  const exitDist = modelMaxDim * 0.7;
+  const result = { total: order.length, free: 0, blocked: [], dirHist: {}, ms: 0 };
+  const stat = (name) => { result.dirHist[name] = (result.dirHist[name] || 0) + 1; };
+  const baseDepth = new Map();   // kedalaman tumpang tindih awal (sambungan yang memang menyatu)
+
+  for (let k = order.length - 1; k >= 0; k--) {
+    const e = order[k]; const i = idxOf.get(e);
+    const remaining = [];   // keping yang masih terpasang saat e dilepas
+    for (let m = 0; m < k; m++) remaining.push(idxOf.get(order[m]));
+    // Kedalaman awal dengan tiap keping yang kotaknya beririsan.
+    const near0 = [];
+    remaining.forEach((j) => {
+      if (!boxOf[i].intersectsBox(boxOf[j])) return;
+      const d = auditTrianglePenetration(bvhOf[i], bvhOf[j], bm, ps);
+      baseDepth.set(i + ':' + j, d.pairs > 0 ? d.depth : 0);
+    });
+    // Satuan geser dalam ruang induk.
+    o3.set(0, 0, 0).applyMatrix4(e.invParent);
+    let bestDir = -1; let bestBlockers = null;
+    for (let di = 0; di < DISASM_DIRS.length; di++) {
+      const dir = DISASM_DIRS[di];
+      t3.copy(dir).applyMatrix4(e.invParent).sub(o3);   // geser lokal per 1 satuan dunia
+      swept.copy(boxOf[i]);
+      tmpBox.copy(boxOf[i]).translate(o3.set(dir.x * exitDist, dir.y * exitDist, dir.z * exitDist));
+      swept.union(tmpBox);
+      o3.set(0, 0, 0).applyMatrix4(e.invParent);
+      const cands = remaining.filter((j) => swept.intersectsBox(boxOf[j]));
+      const blockers = new Set();
+      for (const j of cands) {
+        // Selang jarak di mana kotak e (digeser) beririsan dengan kotak j.
+        let lo = 0, hi = exitDist;
+        const a = boxOf[i], b = boxOf[j];
+        for (const ax of ['x', 'y', 'z']) {
+          const v = dir[ax];
+          if (Math.abs(v) < 1e-9) { if (a.max[ax] < b.min[ax] || a.min[ax] > b.max[ax]) { lo = 1; hi = 0; } continue; }
+          const s1 = (b.min[ax] - a.max[ax]) / v, s2 = (b.max[ax] - a.min[ax]) / v;
+          lo = Math.max(lo, Math.min(s1, s2)); hi = Math.min(hi, Math.max(s1, s2));
+        }
+        if (lo > hi) continue;
+        const allow = (baseDepth.get(i + ':' + j) || 0) + AUDIT_PENETRATION_THRESHOLD_LDU;
+        const from = Math.max(0, Math.floor(lo / DISASM_STEP_LDU) * DISASM_STEP_LDU);
+        let hit = false;
+        for (let s = from; s <= hi + DISASM_STEP_LDU; s += DISASM_STEP_LDU) {
+          e.part.position.copy(e.toPos).addScaledVector(t3, s);
+          e.part.updateMatrixWorld(true);
+          const d = auditTrianglePenetration(bvhOf[i], bvhOf[j], bm, ps);
+          if (d.pairs > 0 && d.depth > allow) { hit = true; break; }
+        }
+        if (hit) { blockers.add(j); }
+      }
+      e.part.position.copy(e.toPos); e.part.updateMatrixWorld(true);
+      if (!blockers.size) { bestDir = di; bestBlockers = null; break; }
+      if (!bestBlockers || blockers.size < bestBlockers.size) { bestBlockers = blockers; }
+    }
+    if (bestDir >= 0) { result.free++; stat(bestDir); }
+    else result.blocked.push({ slot: k, part: e.part.name, blockers: [...bestBlockers].map((j) => entries[j].part.name + '@' + slotOf.get(entries[j])) });
+  }
+  result.ms = Math.round(performance.now() - t0);
+  entries.forEach((e) => { e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat); });
+  model.updateMatrixWorld(true);
+  return result;
+}
+window.__disasmProbe = () => disassemblyProbe(explodeParts);
+window.__lab = { buildPartBVHs, auditTrianglePenetration, THREE, perPartDuration: () => perPartDuration, explodeParts: () => explodeParts };   // alat bantu uji
+
+/**
+ * Urutan rakit dari pembongkaran terbalik, greedy. Dari model utuh, berulang: lepas keping yang BISA keluar lurus tanpa
+ * menyentuh keping yang tersisa (segitiga sungguhan) dan tidak membuat keping tersisa melayang. Pilih yang paling akhir
+ * dalam urutan lama supaya urutan lama bergeser seminimal mungkin. Urutan rakit = kebalikan urutan lepas. Jika tak ada
+ * keping yang bisa dilepas (saling mengunci), keping dengan slot terakhir dilepas paksa dan dicatat di `stuck`.
+ * Mengembalikan juga arah bebas dan jarak keluarnya untuk tiap keping (dunia), dipakai sebagai lintasan akhir.
+ */
+async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph, isGrounded, shouldAbort = null, onProgress = null } = {}) {
+  const t0 = performance.now();
+  const n = order.length;
+  const bvhOf = await buildPartBVHs(entries);
+  const idxOf = new Map(entries.map((e, i) => [e.part, i]));
+  const saved = entries.map((e) => [e.part.position.clone(), e.part.quaternion.clone(), e.part.scale.clone(), e.part.visible]);
+  entries.forEach((e) => {
+    e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); e.part.scale.copy(e.restScale); e.part.visible = true;
+  });
+  model.updateMatrixWorld(true);
+  const boxOf = entries.map((e) => new THREE.Box3().setFromObject(e.part));
+  const bm = new THREE.Matrix4(), ps = new THREE.Plane();
+  const swept = new THREE.Box3(), tmpBox = new THREE.Box3();
+  const o3 = new THREE.Vector3(), t3 = new THREE.Vector3();
+  const exitDist = modelMaxDim * 0.7;
+  const STEP = 2;   // < tebal dua dinding tipis (1,6 + 1,6), jadi tidak ada keping yang "menembus tanpa terdeteksi"
+  const baseDepth = new Map();
+  const baseOf = (i, j) => {
+    const k = i * 100000 + j;
+    let v = baseDepth.get(k);
+    if (v === undefined) {
+      const tb = performance.now();
+      const d = auditTrianglePenetration(bvhOf[i], bvhOf[j], bm, ps);
+      v = d.pairs > 0 ? d.depth : 0;
+      baseDepth.set(k, v);
+      prof.bases++; prof.baseMs += performance.now() - tb;
+    }
+    return v;
+  };
+  const prof = { sweeps: 0, steps: 0, skips: 0, bases: 0, baseMs: 0, stepMs: 0 };
+  window.__disasmProf = prof;
+  const alive = new Set(entries.map((_e, i) => i));
+  const slotOld = new Map(order.map((part, k) => [idxOf.get(part), k]));
+  const byOldDesc = order.map((part) => idxOf.get(part)).reverse();
+  // Satu arah: bebas (kembalikan jarak keluar) atau terhalang oleh keping pertama yang ditemui.
+  const trySweep = (i, dir) => {
+    prof.sweeps++;
+    const e = entries[i];
+    o3.set(0, 0, 0).applyMatrix4(e.invParent);
+    t3.copy(dir).applyMatrix4(e.invParent).sub(o3);
+    tmpBox.copy(boxOf[i]).translate(new THREE.Vector3(dir.x * exitDist, dir.y * exitDist, dir.z * exitDist));
+    swept.copy(boxOf[i]).union(tmpBox);
+    const cands = [];
+    alive.forEach((j) => {
+      if (j === i || !swept.intersectsBox(boxOf[j])) return;
+      let lo = 0, hi = exitDist;
+      const a = boxOf[i], b = boxOf[j];
+      for (const ax of ['x', 'y', 'z']) {
+        const v = dir[ax];
+        if (Math.abs(v) < 1e-9) { if (a.max[ax] < b.min[ax] || a.min[ax] > b.max[ax]) { lo = 1; hi = 0; } continue; }
+        const s1 = (b.min[ax] - a.max[ax]) / v, s2 = (b.max[ax] - a.min[ax]) / v;
+        lo = Math.max(lo, Math.min(s1, s2)); hi = Math.min(hi, Math.max(s1, s2));
+      }
+      if (lo <= hi) cands.push([j, lo, hi, baseOf(i, j) + AUDIT_PENETRATION_THRESHOLD_LDU]);   // ambang diukur di pose awal
+    });
+    cands.sort((p, q) => p[1] - q[1]);
+    let clear = 0;
+    let blocker = -1;
+    for (const [j, lo, hi, allow] of cands) {
+      for (let s = Math.max(0, Math.floor(lo / STEP) * STEP); s <= hi + STEP; s += STEP) {
+        const ts = performance.now();
+        e.part.position.copy(e.toPos).addScaledVector(t3, s);
+        e.part.updateMatrixWorld(true);
+        const d = auditTrianglePenetration(bvhOf[i], bvhOf[j], bm, ps);
+        prof.steps++; prof.stepMs += performance.now() - ts;
+        if (d.pairs > 0 && d.depth > allow) { blocker = j; break; }
+      }
+      if (blocker >= 0) break;
+      clear = Math.max(clear, hi);
+    }
+    e.part.position.copy(e.toPos); e.part.updateMatrixWorld(true);
+    if (blocker < 0) {
+      // Lurus sampai keping keluar dari SELURUH kotak rakitan yang sudah terpasang, bukan hanya dari keping yang bersinggungan:
+      // kurva yang datang sesudah titik itu tidak lagi bisa masuk dari sisi yang menembus model.
+      if (!aliveUnionBox.isEmpty()) {
+        let lo = -Infinity, hi = Infinity;
+        for (const ax of ['x', 'y', 'z']) {
+          const v = dir[ax];
+          if (Math.abs(v) < 1e-9) { if (boxOf[i].max[ax] < aliveUnionBox.min[ax] || boxOf[i].min[ax] > aliveUnionBox.max[ax]) { lo = 1; hi = 0; } continue; }
+          const s1 = (aliveUnionBox.min[ax] - boxOf[i].max[ax]) / v, s2 = (aliveUnionBox.max[ax] - boxOf[i].min[ax]) / v;
+          lo = Math.max(lo, Math.min(s1, s2)); hi = Math.min(hi, Math.max(s1, s2));
+        }
+        if (lo <= hi && hi > 0) clear = Math.max(clear, Math.min(hi + 2, modelMaxDim * 1.2));
+      }
+      return { clear };
+    }
+    return { blocker };
+  };
+  const blockedBy = new Map();   // i -> Set(j): sampai salah satunya lepas, hasil uji i tidak berubah
+  const dirBlocker = entries.map(() => new Array(DISASM_DIRS.length).fill(-1));   // penghalang per arah (geometri statis)
+  const freeDirOf = new Map();
+  const aliveUnionBox = new THREE.Box3();
+  const findFree = (i) => {
+    aliveUnionBox.makeEmpty();
+    alive.forEach((j) => { if (j !== i) aliveUnionBox.union(boxOf[j]); });
+    const waits = new Set();
+    for (let di = 0; di < DISASM_DIRS.length; di++) {
+      const known = dirBlocker[i][di];
+      if (known >= 0 && alive.has(known)) { waits.add(known); continue; }   // masih terhalang oleh keping yang sama
+      const r = trySweep(i, DISASM_DIRS[di]);
+      if (r.blocker === undefined) { dirBlocker[i][di] = -1; freeDirOf.set(i, { dir: DISASM_DIRS[di], clear: r.clear, built: aliveUnionBox.clone() }); blockedBy.delete(i); return true; }
+      dirBlocker[i][di] = r.blocker;
+      waits.add(r.blocker);
+    }
+    blockedBy.set(i, waits);
+    return false;
+  };
+  // Sentuhan permukaan sebenarnya (jarak <= 2 LDU), sama dengan ukuran metrik "detached": keping yang dipasang belakangan
+  // dibandingkan dengan keping yang sudah terpasang. Graf kontak berbasis kotak terlalu longgar untuk ini.
+  const vertsOf = new Map(), bucketsOf = new Map();
+  const vertsFor = (i) => { if (!vertsOf.has(i)) vertsOf.set(i, auditWorldVertices(entries[i].part, [])); return vertsOf.get(i); };
+  const bucketsFor = (i) => { if (!bucketsOf.has(i)) bucketsOf.set(i, auditVertexBuckets(vertsFor(i), Math.max(AUDIT_PENETRATION_THRESHOLD_LDU, 1e-3))); return bucketsOf.get(i); };
+  const nbOf = entries.map((_e, i) => {
+    const list = [];
+    const bx = boxOf[i].clone().expandByScalar(AUDIT_PENETRATION_THRESHOLD_LDU);
+    for (let j = 0; j < entries.length; j++) if (j !== i && bx.intersectsBox(boxOf[j])) list.push(j);
+    return list;
+  });
+  const touchCache = new Map();
+  const touches = (i, j) => {   // i menyentuh j (i dipasang sesudah j)
+    const k = i * 100000 + j;
+    let v = touchCache.get(k);
+    if (v === undefined) { v = auditMinVertexDistance(vertsFor(i), vertsFor(j), bucketsFor(j), AUDIT_PENETRATION_THRESHOLD_LDU) <= AUDIT_PENETRATION_THRESHOLD_LDU; touchCache.set(k, v); }
+    return v;
+  };
+  // Boleh dilepas (dipasang paling akhir dari yang tersisa) tanpa membuat keping lain melayang?
+  const detachable = (p) => {
+    const part = entries[p].part;
+    // p sendiri harus menyentuh sesuatu yang tersisa, kecuali ia keping pertama.
+    // Keping yang dari awal tidak menyentuh apa pun (klip, aksesori) dikecualikan: tidak ada urutan yang bisa memperbaikinya.
+    if (alive.size > 1 && nbOf[p].some((j) => touches(p, j)) && !nbOf[p].some((j) => alive.has(j) && touches(p, j))) return false;
+    for (const q of nbOf[p]) {
+      if (!alive.has(q)) continue;
+      const sup = supportGraph.get(entries[q].part);
+      if (sup && sup.has(part)) return false;   // q bertumpu pada p
+      if (alive.size > 2 && touches(q, p) && !nbOf[q].some((j) => j !== p && alive.has(j) && touches(q, j))) return false;   // p satu-satunya pegangan q
+    }
+    return true;
+  };
+  const removal = [];   // urutan lepas
+  const stuck = [];
+  let tick = 0;
+  while (alive.size) {
+    let pick = -1;
+    for (const i of byOldDesc) {
+      if (!alive.has(i)) continue;
+      const waits = blockedBy.get(i);
+      if (waits) { let changed = false; waits.forEach((j) => { if (!alive.has(j)) changed = true; }); if (!changed) continue; }
+      if (!detachable(i)) continue;
+      if (findFree(i)) { pick = i; break; }
+    }
+    if (pick < 0) {
+      // Saling mengunci: lepas paksa yang paling akhir dalam urutan lama yang masih boleh dilepas (kalau tak ada, yang paling akhir).
+      for (const i of byOldDesc) { if (alive.has(i) && detachable(i)) { pick = i; break; } }
+      if (pick < 0) for (const i of byOldDesc) { if (alive.has(i)) { pick = i; break; } }
+      if (!stuck.length) {
+        let nd = 0, bl = 0; const names = [];
+        alive.forEach((i) => { if (!detachable(i)) nd++; else { bl++; if (names.length < 12) names.push(entries[i].part.name + '@' + slotOld.get(i)); } });
+        const top = [];
+        for (const i of byOldDesc) {
+          if (!alive.has(i) || top.length >= 14) continue;
+          const w = blockedBy.get(i);
+          top.push(entries[i].part.name + '@' + slotOld.get(i) + ' det=' + detachable(i) + ' blk=' + (w ? [...w].map((j) => entries[j].part.name + '@' + slotOld.get(j)).join('|') : '-'));
+        }
+        window.__disasmFirstStuck = { removed: removal.length, alive: alive.size, notDetachable: nd, detachableButBlocked: bl, top };
+      }
+      stuck.push(pick);
+    }
+    alive.delete(pick);
+    removal.push(pick);
+    if (shouldAbort && (++tick % 4 === 0)) { await yieldForPaint(); if (shouldAbort()) break; }
+    if (onProgress && tick % 8 === 0) onProgress(removal.length / n);
+  }
+  entries.forEach((e, i) => { e.part.position.copy(saved[i][0]); e.part.quaternion.copy(saved[i][1]); e.part.scale.copy(saved[i][2]); e.part.visible = saved[i][3]; });
+  model.updateMatrixWorld(true);
+  const newOrder = removal.slice().reverse().map((i) => entries[i].part);
+  let moved = 0;
+  newOrder.forEach((part, k) => { if (slotOld.get(idxOf.get(part)) !== k) moved++; });
+  return { order: newOrder, stuck: stuck.map((i) => entries[i].part), freeDir: freeDirOf, moved, ms: Math.round(performance.now() - t0) };
+}
+window.__disasmPlan = async () => {
+  const entries = explodeParts;
+  const order = entries.map((e, i) => [e, i]).sort((a, b) => (a[0].delay - b[0].delay) || (a[1] - b[1])).map((x) => x[0].part);
+  const r = await planDisassemblyOrder(entries, order, window.__disasmGraphs || {});
+  window.__disasmLast = r;
+  return { n: order.length, stuck: r.stuck.length, first: window.__disasmFirstStuck, moved: r.moved, ms: r.ms, prof: window.__disasmProf };
+};
+
 
 // Even out the pace along each finished path. Deliberately a separate pass AFTER the
 // search: the search reshapes the curve many times per piece, and the table only needs to
@@ -6638,6 +7030,29 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     lastPromotions = 0;
   }
   lastUnattachedPlacements = unattachedPlacements;
+  window.__disasmGraphs = { supportGraph, contactGraph, isGrounded };
+  // Urutan dari pembongkaran terbalik: tiap keping punya lintasan lurus yang terbukti bebas pada keping yang sudah terpasang.
+  lastDisasm = { used: false, stuck: 0, moved: 0, ms: 0, skipped: '' };
+  explodeParts.forEach((e) => { e.disasmDir = null; e.disasmClear = 0; e.disasmStuck = false; e.crane = false; });
+  if (disasmEl && disasmEl.checked && scatterLayoutEl.value !== 'instant') {
+    if (explodeParts.length > NOCLIP_MAX_PARTS) {
+      lastDisasm.skipped = 'model ' + explodeParts.length + ' keping > ' + NOCLIP_MAX_PARTS;
+    } else {
+      if (loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') { prepareOverlayOwned = true; showLoading('Merencanakan urutan bebas tembus...'); await yieldForPaint(); }
+      try {
+        const plan = await planDisassemblyOrder(explodeParts, buildOrder, {
+          supportGraph, contactGraph, isGrounded, shouldAbort: stale,
+          onProgress: (f) => setLoadingProgress(0.22 + f * 0.06, 'Merencanakan urutan bebas tembus ' + Math.round(f * 100) + '%'),
+        });
+        if (stale()) return;
+        buildOrder = plan.order;
+        window.__plannedOrder = plan.order;
+        plan.freeDir.forEach((v, i) => { explodeParts[i].disasmDir = v.dir; explodeParts[i].disasmClear = v.clear; explodeParts[i].disasmBuilt = v.built; });
+        plan.stuck.forEach((part) => { entryByPart.get(part).disasmStuck = true; });
+        lastDisasm = { used: true, stuck: plan.stuck.length, moved: plan.moved, ms: plan.ms, skipped: '' };
+      } catch (err) { lastDisasm.skipped = 'gagal: ' + (err && err.message); }
+    }
+  }
   lastAssemblyConflicts = [];
   if (!rackStyleNow) clearRack();
   const batchSize = resolveBatchSize(buildOrder.length);
@@ -6724,6 +7139,15 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     partMaxDims,
     arcHeightBase: arcHeight,
   });
+  explodeParts.forEach((e) => {
+    if (!e.disasmDir || e.disasmStuck) return;
+    // Arah bebas hasil pembongkaran jadi pilihan pertama; peringkat lama tetap di belakangnya sebagai cadangan.
+    const d = [e.disasmDir.x, e.disasmDir.y, e.disasmDir.z];
+    e.approachRanking = [d, ...(e.approachRanking || []).filter((a) => Math.abs(a[0] * d[0] + a[1] * d[1] + a[2] * d[2]) < 0.999)];
+    e.approachAxis = d;
+    e.disasmLeg = Math.max(6, e.disasmClear + 3);
+    e.standoff = Math.max(e.standoff || 0, e.disasmLeg / 0.6 + 2);   // ruas lurus dibatasi 0,6 x standoff (applyApproach)
+  });
   buildFlightPaths(explodeParts, { arcHeightBase: arcHeight, useArc });
   setLoadingProgress(0.3, 'Merencanakan jalur terbang...');
   const collisionDone = await precomputeCollisionAvoidance(explodeParts, {
@@ -6740,6 +7164,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     presnapScale,
   });
   if (!collisionDone || stale()) return;   // prepare yang lebih baru sudah mengambil alih
+  explodeParts.forEach((e) => { if (e.disasmStuck) e.instantFallback = true; });   // saling mengunci: muncul di tempat, tidak diterbangkan
   buildArcLengthTables(explodeParts, presnapScale);
 
   explodeParts.forEach((e) => {
@@ -9066,6 +9491,10 @@ batchSizeEl.addEventListener('change', () => {
   setStatus('Jumlah keping sekaligus diperbarui. Tekan "Mulai rakit".', 'ready');
 });
 
+if (disasmEl) disasmEl.addEventListener('change', () => {
+  if (!model || assemblyPhase === 'playing') return;
+  prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
+});
 if (noClipEl) noClipEl.addEventListener('change', () => {
   if (!model || assemblyPhase === 'playing') return;
   prepareAssembly(model, currentAssemblyScope, { reframeCamera: false });
@@ -9732,6 +10161,7 @@ async function runAuditMode(params) {
     };
     // Graph mode is not a UI control, so it is validated the same way rather than assigned
     // blindly: a typo here would silently measure the default mode under another name.
+    if (params.get('disasm') && disasmEl) disasmEl.checked = params.get('disasm') === '1';
     if (params.get('noClip') && noClipEl) noClipEl.checked = params.get('noClip') === '1';
     if (params.get('avoidClip') && batchAvoidClipEl) batchAvoidClipEl.checked = params.get('avoidClip') === '1';
     if (params.get('presnap')) presnapEnabled = params.get('presnap') === '1';
@@ -11165,6 +11595,10 @@ window.__debugPoseAt = function (t) {
   });
   stepSimulation(0, false);
   assemblyPhase = prevPhase;
+  // Mode turntable memutar MODEL menurut waktu. Kotak dunia keping (restWorldBox, scatterWorldBox) dihitung pada pose dasar,
+  // jadi tanpa ini kotak keping yang bergerak (bingkai berputar) dibandingkan dengan kotak penghalang (bingkai dasar) dan
+  // pemeriksaan awal (broadphase) meleset: audit dan jaminan tanpa tembus melaporkan terlalu sedikit.
+  resetTurntable();
   model.updateMatrixWorld(true);
   return true;
 };
@@ -12460,11 +12894,10 @@ function collectDriveWheels(parts, forwardChoice) {
   // The model drives along whichever horizontal axis it is longer on — a car is longer than
   // it is wide, and that holds for essentially anything with wheels — unless told otherwise.
   const chosen = DRIVE_FORWARD_VECTORS[forwardChoice];
-  const forwardWorld = chosen
+  // Arah depan sementara (kardinal); disempurnakan di bawah dari poros roda bila ada.
+  let forwardWorld = chosen
     ? new THREE.Vector3(chosen[0], chosen[1], chosen[2])
     : new THREE.Vector3(size.x >= size.z ? 1 : 0, 0, size.x >= size.z ? 0 : 1);
-  const forwardIsX = Math.abs(forwardWorld.x) > Math.abs(forwardWorld.z);
-  const forwardSign = (forwardIsX ? forwardWorld.x : forwardWorld.z) >= 0 ? 1 : -1;
 
   parts.forEach((part) => {
     if (!isWheelPart(part)) return;
@@ -12472,33 +12905,40 @@ function collectDriveWheels(parts, forwardChoice) {
     if (box.isEmpty()) return;
     const pos = box.getCenter(new THREE.Vector3());
 
-    // The shaft it turns on. Preferably the mating graph's answer; otherwise read off the
-    // wheel's own shape.
-    let axisWorld = null;
-    const edges = connectionAxisByPair.get(part);
-    if (edges) edges.forEach((edge) => { if (!axisWorld && edge && edge.axial) axisWorld = edge.axis.clone(); });
-
-    const s2 = box.getSize(new THREE.Vector3());
-    const dims = [s2.x, s2.y, s2.z];
-    // The axle is the axis the wheel is ROUND about — the one whose two perpendicular extents
-    // are most nearly equal. Not the thinnest: a narrow rim can easily be wider than it is
-    // tall (6014 measures 28 across the hub against a 26 diameter), and picking the smallest
-    // number then chooses a spoke direction and the wheel wobbles instead of rolling.
-    let bestAxis = 0;
-    let bestRoundness = Infinity;
-    for (let i = 0; i < 3; i++) {
-      const a = dims[(i + 1) % 3];
-      const b = dims[(i + 2) % 3];
-      const roundness = Math.abs(a - b) / Math.max(a, b, 1e-6);
-      if (roundness < bestRoundness) { bestRoundness = roundness; bestAxis = i; }
+    // Poros roda dibaca dari bentuk LOKAL roda (bulat terhadap sumbu mana), lalu diputar ke dunia lewat matriks pose akhir.
+    // Kotak sumbu-dunia tidak bisa dipakai di sini: roda pada model yang diputar (yaw bukan kelipatan 90 derajat) punya kotak
+    // yang hampir persegi pada dua sumbu, sehingga porosnya selalu terbaca kardinal dan arah jalan ikut salah.
+    const localBox = getLocalBoundingBox(part);
+    let dims, bestAxis = 0, bestRoundness = Infinity, axisWorld = null;
+    if (!localBox.isEmpty()) {
+      const ls = localBox.getSize(new THREE.Vector3());
+      dims = [ls.x, ls.y, ls.z];
+      for (let i = 0; i < 3; i++) {
+        const a = dims[(i + 1) % 3];
+        const b = dims[(i + 2) % 3];
+        const roundness = Math.abs(a - b) / Math.max(a, b, 1e-6);
+        if (roundness < bestRoundness) { bestRoundness = roundness; bestAxis = i; }
+      }
+      if (bestRoundness <= 0.15) {
+        const unit = new THREE.Vector3(bestAxis === 0 ? 1 : 0, bestAxis === 1 ? 1 : 0, bestAxis === 2 ? 1 : 0);
+        axisWorld = unit.transformDirection(getRestWorldMatrix(part)).normalize();
+      }
     }
-    // Anything that is not actually round about that axis is not a rolling wheel, whatever the
-    // catalogue calls it. The category is taken from the part's description, so "Plate 2 x 2
-    // with Wheel Holder" is filed under wheel too — and it measures 68 x 40 across, so it fails
-    // here and is left alone rather than spun like a disc.
-    if (bestRoundness > 0.15) return;
     if (!axisWorld) {
-      axisWorld = new THREE.Vector3(bestAxis === 0 ? 1 : 0, bestAxis === 1 ? 1 : 0, bestAxis === 2 ? 1 : 0);
+      // Cadangan: kotak dunia dan graf sambungan, seperti sebelumnya.
+      const s2 = box.getSize(new THREE.Vector3());
+      dims = [s2.x, s2.y, s2.z];
+      bestAxis = 0; bestRoundness = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const a = dims[(i + 1) % 3];
+        const b = dims[(i + 2) % 3];
+        const roundness = Math.abs(a - b) / Math.max(a, b, 1e-6);
+        if (roundness < bestRoundness) { bestRoundness = roundness; bestAxis = i; }
+      }
+      if (bestRoundness > 0.15) return;
+      const edges = connectionAxisByPair.get(part);
+      if (edges) edges.forEach((edge) => { if (!axisWorld && edge && edge.axial) axisWorld = edge.axis.clone(); });
+      if (!axisWorld) axisWorld = new THREE.Vector3(bestAxis === 0 ? 1 : 0, bestAxis === 1 ? 1 : 0, bestAxis === 2 ? 1 : 0);
     }
 
     part.parent.updateWorldMatrix(true, false);
@@ -12507,11 +12947,7 @@ function collectDriveWheels(parts, forwardChoice) {
 
     // Rolling radius is the wheel's extent ACROSS its axle, halved — the axle direction is the
     // hub width and says nothing about how far one turn carries it.
-    const across = [
-      Math.abs(axisWorld.x) > 0.7 ? null : dims[0],
-      Math.abs(axisWorld.y) > 0.7 ? null : dims[1],
-      Math.abs(axisWorld.z) > 0.7 ? null : dims[2],
-    ].filter((v) => v !== null);
+    const across = dims.filter((_v, i) => i !== bestAxis);
     const radius = Math.max(...across, 1) / 2;
 
     // A wheel turns about the axle running through its HUB, and a part's origin is not
@@ -12525,12 +12961,13 @@ function collectDriveWheels(parts, forwardChoice) {
 
     // Measured along the chosen forward, so the wheels that steer are the ones at the nose
     // whichever end that turns out to be.
-    const along = (forwardIsX ? pos.x - centre.x : pos.z - centre.z) * forwardSign;
     wheels.push({
       part,
       axisLocal,
+      axisWorld: axisWorld.clone(),
+      posWorld: pos.clone(),
       radius,
-      steers: along > size[forwardIsX ? 'x' : 'z'] * 0.1,
+      steers: false,
       restQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       rate: 0,
       restPos,
@@ -12542,6 +12979,37 @@ function collectDriveWheels(parts, forwardChoice) {
   });
 
   groupConcentricWheels(wheels);
+
+  // Poros roda menentukan arah jalan: kendaraan bergerak tegak lurus poros rodanya, pada yaw berapa pun. Opsi +X/-X/+Z/-Z
+  // dulu dipakai apa adanya, padahal model yang dirotasi (mis. submodel diputar 30 derajat) tidak sejajar sumbu dunia:
+  // W menggerakkan kendaraan menyerong dan roda "depan" dipilih dari setengah ruang yang salah. Sekarang opsi itu hanya
+  // memilih UJUNG mana yang depan (yang paling searah dengannya); garis geraknya sendiri mengikuti poros.
+  let cs = 0, sn = 0, weight = 0;
+  wheels.forEach((w) => {
+    const hx = w.axisWorld.x, hz = w.axisWorld.z;
+    const h2 = hx * hx + hz * hz;
+    if (h2 < 0.25) return;   // poros hampir tegak: bukan roda yang berguling di tanah
+    const th = Math.atan2(hz, hx);
+    cs += Math.cos(2 * th) * h2; sn += Math.sin(2 * th) * h2; weight += h2;
+  });
+  if (weight > 0 && Math.hypot(cs, sn) > weight * 0.5) {
+    const th = Math.atan2(sn, cs) / 2;
+    const perp = new THREE.Vector3(Math.sin(th), 0, -Math.cos(th));
+    if (perp.dot(forwardWorld) < 0 || (Math.abs(perp.dot(forwardWorld)) < 1e-6 && perp.x + perp.z < 0)) perp.negate();
+    forwardWorld = perp;
+  }
+  // Panjang kotak model searah depan, untuk menentukan roda yang berada di hidung.
+  let lo = Infinity, hi = -Infinity;
+  [modelBox.min.x, modelBox.max.x].forEach((x) => [modelBox.min.z, modelBox.max.z].forEach((z) => {
+    const pr = x * forwardWorld.x + z * forwardWorld.z;
+    lo = Math.min(lo, pr); hi = Math.max(hi, pr);
+  }));
+  const span = Math.max(hi - lo, 1e-6);
+  const cProj = centre.x * forwardWorld.x + centre.z * forwardWorld.z;
+  wheels.forEach((w) => {
+    const along = w.posWorld.x * forwardWorld.x + w.posWorld.z * forwardWorld.z - cProj;
+    w.steers = along > span * 0.1;
+  });
 
   return { wheels, forwardWorld };
 }
@@ -12572,6 +13040,7 @@ function groupConcentricWheels(wheels) {
     });
     if (leader === w) return;
     w.axisLocal = leader.axisLocal.clone();
+    w.axisWorld = leader.axisWorld.clone();
     w.radius = leader.radius;
   });
 }
@@ -12615,7 +13084,7 @@ function setDriveMode(on) {
       : (facing.z >= 0 ? '+Z' : '-Z');
     const steering = driveWheels.filter((w) => w.steers).length;
     setStatus(
-      `Mode gerak aktif — WASD jalan, Space lompat. Depan ${facingName}`
+      `Mode gerak aktif — WASD jalan, Space lompat. Depan ${facingName}${(Math.abs(facing.x) > 0.05 && Math.abs(facing.z) > 0.05) ? ' (menyerong, mengikuti poros roda)' : ''}`
       + (driveForwardEl.value === 'auto' ? ' (otomatis)' : ' (diatur)')
       + `, ${driveWheels.length} roda, ${steering} membelok.`
       + (driveWheels.length ? '' : ' Tidak ada roda terdeteksi, model bergeser tanpa roda berputar.'),
