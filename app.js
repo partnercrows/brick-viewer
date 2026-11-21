@@ -5504,6 +5504,7 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
 // yang sama dengan Instant Snap): tidak ada gerak, jadi tidak mungkin menembus.
 const NOCLIP_MAX_PARTS = 500;
 let noClipRunning = false;
+let disasmCache = null;
 let lastDisasm = { used: false, stuck: 0, moved: 0, ms: 0, skipped: '' };
 window.__disasmStats = () => lastDisasm;
 let lastNoClipStats = { checked: false, fallback: 0, ms: 0, skipped: '' };
@@ -6829,7 +6830,9 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
       fromQuat: fromQuat.clone(),
       toQuat: (part.userData.restQuaternion || part.quaternion).clone(),
       // Instant snap pops the scale briefly on appearance; this is what it returns to.
-      restScale: part.scale.clone(),
+      // Skala dasar dicatat SEKALI per keping. Antrean mengecilkan keping yang menunggu (part.scale dikali rackScale0) dan
+      // membiarkannya begitu setelah prepare; tanpa ini prepare berikutnya membaca skala kecil itu sebagai skala akhirnya.
+      restScale: (part.userData.baseScale || (part.userData.baseScale = part.scale.clone())).clone(),
       // Set true only when the exact-geometry search below exhausts every candidate without
       // finding one truly free of real contact. Such a piece is revealed in place instead of
       // flown — see the note above exactVerifyCandidate for why forcing a flight through it
@@ -7040,16 +7043,23 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     } else {
       if (loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') { prepareOverlayOwned = true; showLoading('Merencanakan urutan bebas tembus...'); await yieldForPaint(); }
       try {
-        const plan = await planDisassemblyOrder(explodeParts, buildOrder, {
+        window.__plannerInput = buildOrder.map((p) => p.name + '#' + explodeParts.findIndex((e) => e.part === p));
+        // Hasil perencana hanya bergantung pada geometri model, urutan masukan, dan graf kontak: pakai ulang bila sama.
+        const planKey = partsSignature(targetParts) + '|' + window.__plannerInput.join(',');
+        (window.__planKeys = window.__planKeys || []).push({ n: planKey.length, hit: !!(disasmCache && disasmCache.key === planKey) });
+        let plan = (disasmCache && disasmCache.key === planKey) ? disasmCache.plan : null;
+        if (plan) plan = { ...plan, ms: 0, cached: true };
+        else plan = await planDisassemblyOrder(explodeParts, buildOrder, {
           supportGraph, contactGraph, isGrounded, shouldAbort: stale,
           onProgress: (f) => setLoadingProgress(0.22 + f * 0.06, 'Merencanakan urutan bebas tembus ' + Math.round(f * 100) + '%'),
         });
         if (stale()) return;
+        if (!plan.cached) disasmCache = { key: planKey, plan };
         buildOrder = plan.order;
         window.__plannedOrder = plan.order;
         plan.freeDir.forEach((v, i) => { explodeParts[i].disasmDir = v.dir; explodeParts[i].disasmClear = v.clear; explodeParts[i].disasmBuilt = v.built; });
         plan.stuck.forEach((part) => { entryByPart.get(part).disasmStuck = true; });
-        lastDisasm = { used: true, stuck: plan.stuck.length, moved: plan.moved, ms: plan.ms, skipped: '' };
+        lastDisasm = { used: true, stuck: plan.stuck.length, moved: plan.moved, ms: plan.ms, cached: !!plan.cached, skipped: '' };
       } catch (err) { lastDisasm.skipped = 'gagal: ' + (err && err.message); }
     }
   }
@@ -11882,7 +11892,7 @@ window.__debugAudit = async function (opts = {}) {
   const vertsA = [];
   const vertsB = [];
   // Pose everything at rest so vertices are read at the assembled pose.
-  entries.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); });
+  entries.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); e.part.scale.copy(e.restScale); });   // skala juga: antrean mengecilkan keping yang menunggu
   model.updateMatrixWorld(true);
   const restVerts = new Map();
   const restBuckets = new Map();
