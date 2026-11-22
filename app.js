@@ -5716,6 +5716,8 @@ const DISASM_DIRS = (() => {
   return dirs;   // tanpa arah ke bawah: lantai/rakitan di bawahnya menghalangi
 })();
 const DISASM_STEP_LDU = 1;
+const DISASM_SWEEP_STEP = 4;
+const DISASM_MAX_PARTS = 200;   // biaya perencana naik cepat dengan jumlah keping; di atas ini dilewati (jalur lama)
 // BVH per keping (dipakai bersama oleh probe dan perencana).
 async function buildPartBVHs(entries) {
   const { MeshBVH } = await import('https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js');
@@ -5837,7 +5839,7 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
   const swept = new THREE.Box3(), tmpBox = new THREE.Box3();
   const o3 = new THREE.Vector3(), t3 = new THREE.Vector3();
   const exitDist = modelMaxDim * 0.7;
-  const STEP = 2;   // < tebal dua dinding tipis (1,6 + 1,6), jadi tidak ada keping yang "menembus tanpa terdeteksi"
+  const STEP = DISASM_SWEEP_STEP;   // 2 aman terhadap dua dinding tipis (1,6 + 1,6); lebih besar lebih cepat, sisanya ditangkap pemeriksaan eksak
   const baseDepth = new Map();
   const baseOf = (i, j) => {
     const k = i * 100000 + j;
@@ -7088,8 +7090,8 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   lastDisasm = { used: false, stuck: 0, moved: 0, ms: 0, skipped: '' };
   explodeParts.forEach((e) => { e.disasmDir = null; e.disasmClear = 0; e.disasmStuck = false; e.crane = false; });
   if (disasmEl && disasmEl.checked && scatterLayoutEl.value !== 'instant') {
-    if (explodeParts.length > NOCLIP_MAX_PARTS) {
-      lastDisasm.skipped = 'model ' + explodeParts.length + ' keping > ' + NOCLIP_MAX_PARTS;
+    if (explodeParts.length > DISASM_MAX_PARTS) {
+      lastDisasm.skipped = 'model ' + explodeParts.length + ' keping > ' + DISASM_MAX_PARTS;
     } else {
       if (loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') { prepareOverlayOwned = true; showLoading('Merencanakan urutan bebas tembus...'); await yieldForPaint(); }
       try {
