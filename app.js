@@ -5523,6 +5523,7 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
   let MeshBVH;
   try { ({ MeshBVH } = await import('https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js')); } catch (err) { lastNoClipStats.skipped = 'pustaka BVH gagal dimuat'; return; }
   const durationOf = (e) => perPartDuration * (e.durationScale || 1);
+  entries.forEach((e) => { e.landTimeAbs = e.delay + durationOf(e); });
   const bvhOf = entries.map((e) => auditCollectMeshes(e.part).map((mesh) => {
     if (!mesh.geometry.__collisionBVH) {
       let source = mesh.geometry;
@@ -5601,6 +5602,39 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
   const planeScratch = new THREE.Plane();
   const bvhMatrix = new THREE.Matrix4();
   const prevPhase = assemblyPhase;
+  // Pose cepat: awalnya semua keping di tempat jadi; tiap titik waktu hanya keping yang sedang terbang yang di-pose lewat
+  // stepSimulation (stepOnly), dan penghalang hanya diubah posenya saat statusnya berpindah (menunggu <-> mendarat).
+  resetTurntable();
+  const poseState = new Array(entries.length).fill('rest');
+  const toRest = (j) => {
+    if (poseState[j] === 'rest') return;
+    const e = entries[j];
+    e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); e.part.scale.copy(e.restScale);
+    e.part.updateMatrixWorld(true);
+    poseState[j] = 'rest';
+  };
+  const toPile = (j) => {
+    if (poseState[j] === 'pile') return;
+    const e = entries[j];
+    e.part.position.copy(e.fromPos); e.part.quaternion.copy(e.fromQuat); e.part.scale.copy(e.restScale);
+    e.part.updateMatrixWorld(true);
+    poseState[j] = 'pile';
+  };
+  entries.forEach((e) => { e.part.position.copy(e.toPos); e.part.quaternion.copy(e.toQuat); e.part.scale.copy(e.restScale); });
+  model.updateMatrixWorld(true);
+  const flying = new Set();
+  const poseMoversAt = (time, moverIdx) => {
+    // yang tadi terbang dan sekarang tidak: kembalikan ke tempat jadi
+    flying.forEach((i) => { if (!moverIdx.has(i)) { poseState[i] = 'fly'; toRest(i); flying.delete(i); } });
+    if (!moverIdx.size) return;
+    const movers = [...moverIdx].map((i) => entries[i]);
+    movers.forEach((e) => { e.landed = false; });
+    assemblyPhase = 'playing';
+    explodeState.elapsed = time;
+    stepOnly = new Set(movers);
+    try { stepSimulation(0, false); } finally { stepOnly = null; assemblyPhase = prevPhase; }
+    moverIdx.forEach((i) => { entries[i].part.updateMatrixWorld(true); poseState[i] = 'fly'; flying.add(i); });
+  };
   // Diulang sampai stabil: keping yang baru ditandai berubah dari terbang jadi muncul di tempat, dan itu bisa mengubah
   // keping lain yang diukur setelahnya, jadi hasil akhirnya diukur ulang pada keadaan yang sama dengan yang akan diputar.
   // Putaran lanjutan hanya menguji terhadap keping yang BARU ditandai (pose-nya sebagai penghalang berubah), bukan
@@ -5613,12 +5647,17 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
     let sliceStart = performance.now();
     for (let s = 0; s < sampleTimes.length; s++) {
       const time = sampleTimes[s];
-      if (!window.__debugPoseAt(time)) continue;
+      const moverIdx = new Set();
       for (let i = 0; i < entries.length; i++) {
         const e = entries[i];
         if (e.instantFallback || clipping.has(i)) continue;
         const t = (time - e.delay) / durationOf(e);
-        if (t <= 0 || t >= 1) continue;
+        if (t > 0 && t < 1) moverIdx.add(i);
+      }
+      poseMoversAt(time, moverIdx);
+      for (const i of moverIdx) {
+        const e = entries[i];
+        const t = (time - e.delay) / durationOf(e);
         movingBox.setFromObject(e.part);
         if (movingBox.isEmpty()) continue;
         for (let j = 0; j < entries.length; j++) {
@@ -5635,6 +5674,7 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
             obstacleBox.copy(c.restWorldBox);
           } else continue;
           if (!movingBox.intersectsBox(obstacleBox)) continue;
+          if (stillPiled) toPile(j); else toRest(j);
           const depth = auditTrianglePenetration(bvhOf[i], bvhOf[j], bvhMatrix, planeScratch);
           const limit = joined ? (restDepth.get(pairKey(i, j) + '#' + i) || 0) + AUDIT_PENETRATION_THRESHOLD_LDU * 2 : AUDIT_PENETRATION_THRESHOLD_LDU;
           if (depth.pairs > 0 && depth.depth > limit) { clipping.add(i); e.noClipWhy = { j, name: c.part.name, time: +time.toFixed(3), t: +t.toFixed(3), depth: +depth.depth.toFixed(1), limit: +limit.toFixed(1), joined, stillPiled, jFall: !!c.instantFallback, pass, restricted: !!newlyFlagged }; break; }
@@ -5660,6 +5700,7 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
   lastNoClipStats = { checked: true, fallback: clipping.size, ms: Math.round(performance.now() - t0), skipped: '' };
 }
 window.__noClipStats = () => lastNoClipStats;
+window.__turntableInfo = () => ({ follow: cameraFollowEl.checked, mode: cameraFollowModeEl.value, oblique: turntableOblique, camAz: turntableCamAz, moves: turntableMoves.map((m) => ({ ...m })), dir: buildDirectionEl.value });   // uji
 window.__runNoClip = async () => { await guaranteeNoClip(explodeParts, {}); return lastNoClipStats; };   // uji: ulangi pemeriksaan pada keadaan sekarang
 
 // --- Perencana pembongkaran terbalik (prototipe, baru probe pengukur) ---------------------------
@@ -7218,6 +7259,8 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     refreshFollowParams();
   }
   // Setelah refreshFollowParams: jeda pindah shot menggeser delay keping, jadi pengukuran harus memakai jadwal final.
+  // landTimeAbs dihitung sebelum jeda disisipkan; setelah delay bergeser nilainya basi dan keping dianggap sudah mendarat padahal masih terbang.
+  explodeParts.forEach((e) => { e.landTimeAbs = e.delay + perPartDuration * (e.durationScale || 1); });
   if (noClipEl && noClipEl.checked) {
     if (loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') {
       prepareOverlayOwned = true;
@@ -10651,18 +10694,26 @@ function captureTurntableBase() {
 }
 // Sisi (azimut) yang harus menghadap kamera pada waktu `elapsed`.
 function evaluateTurntableAz(elapsed) {
-  let from = turntableCamAz;
+  // Putar SELALU ke satu arah: model diputar sehingga tampak kamera bergerak dari kanan ke kiri (searah jarum jam bila dilihat
+  // dari atas). Dulu tiap perpindahan memilih jalan terpendek ke sisi tujuan, jadi arahnya bolak-balik mengikuti sisi yang
+  // sedang dirakit (135, 180, 135, 180, 225 derajat...). Besar tiap putaran tetap sudut terpendeknya; hanya arahnya yang dikunci.
+  // `logical` = sisi yang dituju terakhir (untuk menghitung besar putaran), `shown` = sudut tampil kumulatif.
+  let logical = turntableCamAz;
+  let shown = turntableCamAz;
   for (let i = 0; i < turntableMoves.length; i++) {
     const m = turntableMoves[i];
-    if (elapsed <= m.moveStart) return from;
+    if (elapsed <= m.moveStart) return shown;
+    const target = shown - Math.abs(wrapPi(m.az - logical));
     if (elapsed < m.moveEnd) {
       const f = (elapsed - m.moveStart) / (m.moveEnd - m.moveStart);
-      return from + wrapPi(m.az - from) * (f * f * (3 - 2 * f));
+      return shown + (target - shown) * (f * f * (3 - 2 * f));
     }
-    from = m.az;
+    shown = target;
+    logical = m.az;
   }
-  return from;
+  return shown;
 }
+window.__turntableAz = (t) => evaluateTurntableAz(t);   // uji
 function applyTurntable(az) {
   if (!model || !turntableBase) return;
   // Sisi dengan azimut `az` diputar ke azimut kamera. Putaran +Y sebesar d menambah azimut
@@ -11755,6 +11806,7 @@ window.__debugAudit = async function (opts = {}) {
   const durationOf = (e) => perPartDuration * (e.durationScale || 1);
   const entries = explodeParts;
   const indexOf = new Map(entries.map((e, i) => [e, i]));
+  entries.forEach((e) => { e.landTimeAbs = e.delay + durationOf(e); });   // jadwal final (jeda kamera sudah menggeser delay)
 
   // ---- BVHs, built once per part from its rest geometry ----
   // LDrawLoader produces NON-INDEXED geometry, and handing that straight to MeshBVH hangs
@@ -11856,6 +11908,7 @@ window.__debugAudit = async function (opts = {}) {
       const dur = durationOf(e);
       const t = (time - e.delay) / dur;
       if (t <= 0 || t >= 1) continue;   // only while this part is actually in flight
+      if (e.instantFallback) continue;   // tidak diterbangkan: tersembunyi sampai mendarat
 
       e.part.getWorldPosition(worldPos);
       perPart[i].samples.push({ t, x: worldPos.x, y: worldPos.y, z: worldPos.z });
@@ -12229,6 +12282,9 @@ function updatePartShadow(e) {
 
 const BIG_MODEL_PART_COUNT = 300;
 let shadowFrameCounter = 0;
+// Uji tembus: bila diisi, hanya keping-keping ini yang di-pose (sisanya dibiarkan apa adanya) dan langkah berhenti sebelum
+// kamera/turntable. Memose seluruh model tiap titik waktu adalah biaya terbesar pemeriksaan tembus.
+let stepOnly = null;
 function stepSimulation(dt, isRecordingStep) {
   const isFollowing = cameraFollowEl.checked && assemblyPhase === 'playing';
   const activeBuildPreset = BUILD_STYLE_PRESETS[buildStyleEl.value];
@@ -12244,6 +12300,7 @@ function stepSimulation(dt, isRecordingStep) {
     explodeState.elapsed += dt;
     let allDone = true;
     explodeParts.forEach((e) => {
+      if (stepOnly && !stepOnly.has(e)) return;
       const partDuration = perPartDuration * (e.durationScale || 1);
       const t = THREE.MathUtils.clamp((explodeState.elapsed - e.delay) / partDuration, 0, 1);
       if (t < 1) allDone = false;
@@ -12264,7 +12321,10 @@ function stepSimulation(dt, isRecordingStep) {
       // position and orientation are exactly the assembled ones from the first frame the part
       // is visible — nothing to overlap, nothing to pass through, nothing to reorient.
       if (instantSnap || e.instantFallback) {
-        if (t <= 0) { e.part.visible = false; return; }
+        // Keping fallback (tidak diterbangkan) baru muncul saat mendarat, bukan di awal jendela waktunya: di awal, keping yang
+        // menjadi penyangganya (satu kelompok "keping sekaligus") masih terbang, jadi ia tampak melayang tanpa tumpuan.
+        // Pengukuran juga memperlakukannya sebagai penghalang baru sesudah mendarat.
+        if (t <= 0 || (e.instantFallback && !instantSnap && t < 1)) { e.part.visible = false; return; }
         e.part.visible = true;
         if (!e.landed) {
           e.landed = true;
@@ -12343,6 +12403,7 @@ function stepSimulation(dt, isRecordingStep) {
       }
       if (e.landed) applyLandingBounce(e);
     });
+    if (stepOnly) return;
 
     if (rack.active) { updateRack(explodeState.elapsed); updateRackCables(explodeState.elapsed); }
 
