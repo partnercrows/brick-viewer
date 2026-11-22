@@ -10639,6 +10639,8 @@ let cameraGateWindows = [];
 // rekaman dan preview tetap identik dan loncat waktu (stop / ulang) tidak menyisakan keadaan.
 let turntableCamAz = 0;        // azimut kamera terhadap titik tengah, diambil saat play
 let turntableMoves = [];       // [{moveStart, moveEnd, az}] urut waktu
+const TURNTABLE_MIN_HOLD_SECONDS = 8;   // detik rakit di satu sisi sebelum boleh pindah lagi
+let turntableStartAz = null;   // sisi yang menghadap kamera sejak detik 0 (shot pertama), tanpa putaran awal
 let turntableBase = null;      // transformasi model sebelum diputar: { pos, quat }
 const turntableQuat = new THREE.Quaternion();
 const TURNTABLE_UP = new THREE.Vector3(0, 1, 0);
@@ -10700,8 +10702,8 @@ function evaluateTurntableAz(elapsed) {
   // dari atas). Dulu tiap perpindahan memilih jalan terpendek ke sisi tujuan, jadi arahnya bolak-balik mengikuti sisi yang
   // sedang dirakit (135, 180, 135, 180, 225 derajat...). Besar tiap putaran tetap sudut terpendeknya; hanya arahnya yang dikunci.
   // `logical` = sisi yang dituju terakhir (untuk menghitung besar putaran), `shown` = sudut tampil kumulatif.
-  let logical = turntableCamAz;
-  let shown = turntableCamAz;
+  let logical = turntableStartAz !== null ? turntableStartAz : turntableCamAz;
+  let shown = logical;
   for (let i = 0; i < turntableMoves.length; i++) {
     const m = turntableMoves[i];
     if (elapsed <= m.moveStart) return shown;
@@ -10760,6 +10762,7 @@ function buildCameraWaypoints() {
   // Mulai dari sisi yang sedang menghadap kamera, jadi shot pertama pun berputar lewat jeda
   // (tidak ada lompatan mendadak saat Mulai).
   let shownAz = turntable ? turntableCamAz : 0;
+  turntableStartAz = turntable ? turntableCamAz : null;
   // Sisi yang ditampilkan hanya ditentukan oleh posisi sepanjang ARAH RAKIT (belakang atau
   // depan), bukan oleh azimut keping: dengan azimut, keping kiri dan kanan di irisan yang sama
   // memutar model 180 derajat bolak-balik. Di dekat tengah model (belum jelas belakang atau
@@ -10791,12 +10794,23 @@ function buildCameraWaypoints() {
     if (Math.abs(c) < sweep.half * 0.2) return shownAz;
     return sgn > 0 ? aPos : aPos + Math.PI;
   };
+  let lastTurntableTime = 0;
   const turnThreshold = turntableOblique ? CAMERA_TURNTABLE_TURN_RAD * 0.5 : CAMERA_TURNTABLE_TURN_RAD;
   for (let k = turntable ? 0 : 1; k < (isFrameMode() ? 0 : shots.length); k++) {
     const cur = shots[k];
     let angle;
     let dist = 0;
+    if (turntable && k === 0) {
+      // Shot pertama TIDAK diputar lewat jeda: model langsung menghadap sisi pertama sejak Play dan keping pertama mulai di detik 0.
+      // Dulu putaran awal ini membuat tampilan berputar ±2 detik dulu sebelum perakitan dimulai.
+      turntableStartAz = turntableShotAz(cur.focus);
+      shownAz = turntableStartAz;
+      continue;
+    }
     if (turntable) {
+      // Bertahan di satu sisi minimal TURNTABLE_MIN_HOLD detik rakit: sisi shot berayun cepat di awal (bagian bawah tersebar di
+      // kedua ujung), dan tiap ayunan jadi putaran + jeda yang terasa seperti efek berputar yang tidak diminta.
+      if (cur.time - lastTurntableTime < TURNTABLE_MIN_HOLD_SECONDS) continue;
       angle = Math.abs(wrapPi(turntableShotAz(cur.focus) - shownAz));
       if (angle < turnThreshold) continue;
     } else {
@@ -10815,7 +10829,7 @@ function buildCameraWaypoints() {
     const need = CAMERA_SHOT_BEAT_BEFORE + travel + CAMERA_SHOT_BEAT_AFTER;
     const gap = Math.max(0, need - (cur.time - landEnd));
     const az = turntable ? turntableShotAz(cur.focus) : 0;
-    if (turntable) shownAz = az;
+    if (turntable) { shownAz = az; lastTurntableTime = cur.time; }
     boundaries.push({ time: cur.time, gap, travel, az });
   }
   turntableMoves = [];
