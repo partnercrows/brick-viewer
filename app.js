@@ -5503,6 +5503,8 @@ async function precomputeCollisionAvoidance(entries, { arcHeightBase, perPartDur
 // yang SUDAH final, lalu keping yang tetap menembus ditampilkan langsung di tempatnya (instantFallback, mekanisme
 // yang sama dengan Instant Snap): tidak ada gerak, jadi tidak mungkin menembus.
 const NOCLIP_MAX_PARTS = 500;
+const NOCLIP_EXTRA_ROUNDS_BUDGET_MS = 25000;
+const NOCLIP_SAMPLE_DENSITY = 1;   // kisi waktu lebih rapat dari audit: tembus sempit bisa jatuh di antara dua sampel
 let noClipRunning = false;
 let disasmCache = null;
 let lastDisasm = { used: false, stuck: 0, moved: 0, ms: 0, skipped: '' };
@@ -5559,9 +5561,10 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
   entries.forEach((e) => {
     if (e.instantFallback) return;
     const dur = durationOf(e);
-    for (let s = 0; s < AUDIT_UNIFORM_SAMPLES; s++) times.add(e.delay + dur * (s / (AUDIT_UNIFORM_SAMPLES - 1)) * 0.9999);
-    for (let s = 0; s < AUDIT_PRESNAP_SAMPLES; s++) {
-      const frac = 1 - AUDIT_PRESNAP_BAND + AUDIT_PRESNAP_BAND * (s / (AUDIT_PRESNAP_SAMPLES - 1));
+    const nU = AUDIT_UNIFORM_SAMPLES * NOCLIP_SAMPLE_DENSITY, nP = AUDIT_PRESNAP_SAMPLES * NOCLIP_SAMPLE_DENSITY;
+    for (let s = 0; s < nU; s++) times.add(e.delay + dur * (s / (nU - 1)) * 0.9999);
+    for (let s = 0; s < nP; s++) {
+      const frac = 1 - AUDIT_PRESNAP_BAND + AUDIT_PRESNAP_BAND * (s / (nP - 1));
       times.add(e.delay + dur * frac * 0.9999);
     }
   });
@@ -5603,7 +5606,9 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
   // Putaran lanjutan hanya menguji terhadap keping yang BARU ditandai (pose-nya sebagai penghalang berubah), bukan
   // seluruh pasangan lagi; progres satu bilah menerus (dulu kembali ke 0% tiap putaran).
   let newlyFlagged = null;
-  for (let pass = 0; pass < 3; pass++) {
+  // Berhenti saat stabil (tidak ada tanda baru). Reaksi berantai bisa panjang: di truk 130 keping, 3 putaran tidak cukup dan
+  // 13 keping tembus tersisa. Putaran lanjutan murah karena hanya menguji terhadap keping yang baru ditandai.
+  for (let pass = 0; pass < 2; pass++) {   // sisanya ditangani putaran luar (dengan reset), yang terbukti lebih ampuh
     const before = clipping.size;
     let sliceStart = performance.now();
     for (let s = 0; s < sampleTimes.length; s++) {
@@ -5632,11 +5637,11 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
           if (!movingBox.intersectsBox(obstacleBox)) continue;
           const depth = auditTrianglePenetration(bvhOf[i], bvhOf[j], bvhMatrix, planeScratch);
           const limit = joined ? (restDepth.get(pairKey(i, j) + '#' + i) || 0) + AUDIT_PENETRATION_THRESHOLD_LDU * 2 : AUDIT_PENETRATION_THRESHOLD_LDU;
-          if (depth.pairs > 0 && depth.depth > limit) { clipping.add(i); break; }
+          if (depth.pairs > 0 && depth.depth > limit) { clipping.add(i); e.noClipWhy = { j, name: c.part.name, time: +time.toFixed(3), t: +t.toFixed(3), depth: +depth.depth.toFixed(1), limit: +limit.toFixed(1), joined, stillPiled, jFall: !!c.instantFallback, pass, restricted: !!newlyFlagged }; break; }
         }
       }
       if (performance.now() - sliceStart > 80) {
-        if (onProgress) onProgress(pass === 0 ? ((s + 1) / sampleTimes.length) * 0.8 : 0.8 + 0.2 * ((pass - 1 + (s + 1) / sampleTimes.length) / 2));
+        if (onProgress) onProgress(pass === 0 ? ((s + 1) / sampleTimes.length) * 0.8 : Math.min(0.99, 0.8 + 0.19 * ((pass - 1 + (s + 1) / sampleTimes.length) / 4)));
         await yieldForPaint();
         if (shouldAbort && shouldAbort()) { assemblyPhase = prevPhase; lastNoClipStats.skipped = 'dibatalkan'; return; }
         sliceStart = performance.now();
@@ -5645,13 +5650,17 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
 
     const fresh = new Set();
     clipping.forEach((i) => { if (!entries[i].instantFallback) { entries[i].instantFallback = true; fresh.add(i); } });
-    newlyFlagged = fresh;
-    if (clipping.size === before) break;
+    // Putaran berikutnya terbatas pada keping yang baru ditandai; bila itu tidak menemukan apa pun, satu putaran PENUH
+    // memverifikasi (putaran terbatas terbukti melewatkan kasus di truk 130 keping). Berhenti saat putaran penuh bersih.
+    if (fresh.size > 0) newlyFlagged = fresh;
+    else if (newlyFlagged) newlyFlagged = null;
+    else break;
   }
   assemblyPhase = prevPhase;
   lastNoClipStats = { checked: true, fallback: clipping.size, ms: Math.round(performance.now() - t0), skipped: '' };
 }
 window.__noClipStats = () => lastNoClipStats;
+window.__runNoClip = async () => { await guaranteeNoClip(explodeParts, {}); return lastNoClipStats; };   // uji: ulangi pemeriksaan pada keadaan sekarang
 
 // --- Perencana pembongkaran terbalik (prototipe, baru probe pengukur) ---------------------------
 // Bongkar model dari keping terakhir ke pertama. Untuk tiap keping, cari arah geser LURUS yang bebas sampai keluar
@@ -7216,19 +7225,34 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
       await yieldForPaint();
     }
     setLoadingProgress(0.95, 'Memeriksa keping yang menembus...');
-    await guaranteeNoClip(explodeParts, { onProgress: (f) => setLoadingProgress(0.95 + f * 0.05, 'Memeriksa tembus ' + Math.round(f * 100) + '%'), shouldAbort: stale });
-    if (stale()) return;
-    explodeParts.forEach((e) => {
-      e.part.position.copy(e.fromPos);
-      e.part.quaternion.copy(e.fromQuat);
-      e.part.visible = !(instantSnap || (hideUntilTurn && !(e.queueAppearAt <= 0)) || e.instantFallback);
-      e.part.scale.copy(e.restScale);
-      if (e.queueAppearAt !== undefined && e.rackScale0) e.part.scale.multiplyScalar(e.rackScale0);
-      e.landed = false;
-      updatePartShadow(e);
-    });
-    explodeState = { elapsed: 0, useArc, arcHeight };
-    assemblyPhase = 'ready';
+    // Pemeriksaan diulang SESUDAH keping dikembalikan ke keadaan awal (seperti saat Play): pemanggilan yang berjalan pada
+    // keadaan itu terbukti menemukan tembus yang dilewatkan pemanggilan di tengah prepare (truk 130 keping: 83 tembus -> 0).
+    const resetForPlay = () => {
+      explodeParts.forEach((e) => {
+        e.part.position.copy(e.fromPos);
+        e.part.quaternion.copy(e.fromQuat);
+        e.part.visible = !(instantSnap || (hideUntilTurn && !(e.queueAppearAt <= 0)) || e.instantFallback);
+        e.part.scale.copy(e.restScale);
+        if (e.queueAppearAt !== undefined && e.rackScale0) e.part.scale.multiplyScalar(e.rackScale0);
+        e.landed = false;
+        updatePartShadow(e);
+      });
+      explodeState = { elapsed: 0, useArc, arcHeight };
+      assemblyPhase = 'ready';
+    };
+    let flaggedTotal = 0, msTotal = 0;
+    const roundsStart = performance.now();
+    for (let round = 0; round < 4; round++) {
+      // Putaran tambahan dibatasi waktunya supaya loading tetap wajar; model kecil biasanya selesai jauh sebelum batas ini.
+      if (round > 0 && performance.now() - roundsStart > NOCLIP_EXTRA_ROUNDS_BUDGET_MS) break;
+      await guaranteeNoClip(explodeParts, { onProgress: (f) => setLoadingProgress(0.95 + f * 0.05, 'Memeriksa tembus ' + Math.round(f * 100) + '%'), shouldAbort: stale });
+      if (stale()) return;
+      resetForPlay();
+      flaggedTotal += lastNoClipStats.fallback || 0;
+      msTotal += lastNoClipStats.ms || 0;
+      if (!lastNoClipStats.checked || !lastNoClipStats.fallback) break;
+    }
+    if (lastNoClipStats.checked) lastNoClipStats = { ...lastNoClipStats, fallback: flaggedTotal, ms: msTotal };
     renderer.shadowMap.needsUpdate = true;
   }
 }
@@ -11815,6 +11839,8 @@ window.__debugAudit = async function (opts = {}) {
     samples: [],
   }));
 
+  const auditPairLog = [];
+  window.__auditPairLog = auditPairLog;
   const movingBox = new THREE.Box3();
   const obstacleBox = new THREE.Box3();
   const worldPos = new THREE.Vector3();
@@ -11866,6 +11892,7 @@ window.__debugAudit = async function (opts = {}) {
           perPart[i].trianglePairs += depth.pairs;
           if (depth.depth > perPart[i].maxDepthLDU) perPart[i].maxDepthLDU = depth.depth;
           if (depth.depth > threshold) {
+            if (auditPairLog.length < 400) auditPairLog.push({ i, j, t: +t.toFixed(3), depth: +depth.depth.toFixed(1), piled: stillPiled, fi: !!e.instantFallback, fj: !!c.instantFallback, vis: e.part.visible });
             perPart[i].penetrationEvents++;
             perPart[i].blockers.add(c.part.name || c.part.uuid);
             if (stillPiled) {

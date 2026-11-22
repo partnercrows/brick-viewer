@@ -43,6 +43,10 @@ const MODELS = {
   // because it is where sideways-entering axles showed up.
   mailman: 'models/6622 Mailman on Motorcycle.mpd',
   norton: 'models/393 Norton Motorcycle.ldr',
+  challenger: 'models/1000056-dodge-challenger-srt-demon.io.mpd',
+  truck3661: 'models/3661-1_Truck.io.mpd',
+  ep9: 'models/EP9.io.mpd',
+  harley: 'models/394 Harley-Davidson 1000cc.ldr',
   lego10156: 'models/10156-1 - LEGO Truck.mpd',
   dumptruck: 'samples/26082026/Repro/3057_i_dumptruck.ldr',
 };
