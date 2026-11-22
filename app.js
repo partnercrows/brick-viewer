@@ -5506,7 +5506,14 @@ const NOCLIP_MAX_PARTS = 500;
 const NOCLIP_EXTRA_ROUNDS_BUDGET_MS = 25000;
 const NOCLIP_SAMPLE_DENSITY = 1;   // kisi waktu lebih rapat dari audit: tembus sempit bisa jatuh di antara dua sampel
 let noClipRunning = false;
-let disasmCache = null;
+// Cache kecil (entri terlama dibuang): ganti mode kamera / gaya rakit bolak-balik tidak boleh menghitung ulang yang sama.
+const disasmCache = new Map();
+const noClipCache = new Map();
+function cacheRemember(map, key, value, max = 8) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) map.delete(map.keys().next().value);
+}
 let lastDisasm = { used: false, stuck: 0, moved: 0, ms: 0, skipped: '' };
 window.__disasmStats = () => lastDisasm;
 let lastNoClipStats = { checked: false, fallback: 0, ms: 0, skipped: '' };
@@ -5815,7 +5822,7 @@ async function disassemblyProbe(entries, { orderEntries = null } = {}) {
   return result;
 }
 window.__disasmProbe = () => disassemblyProbe(explodeParts);
-window.__lab = { buildPartBVHs, auditTrianglePenetration, THREE, perPartDuration: () => perPartDuration, explodeParts: () => explodeParts };   // alat bantu uji
+window.__lab = { get computeRackFit() { return computeRackFit; }, get rack() { return rack; }, buildPartBVHs, auditTrianglePenetration, THREE, perPartDuration: () => perPartDuration, explodeParts: () => explodeParts };   // alat bantu uji
 
 /**
  * Urutan rakit dari pembongkaran terbalik, greedy. Dari model utuh, berulang: lepas keping yang BISA keluar lurus tanpa
@@ -5949,9 +5956,33 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
     if (v === undefined) { v = auditMinVertexDistance(vertsFor(i), vertsFor(j), bucketsFor(j), AUDIT_PENETRATION_THRESHOLD_LDU) <= AUDIT_PENETRATION_THRESHOLD_LDU; touchCache.set(k, v); }
     return v;
   };
+  // Keping yang dari awal tidak menyentuh apa pun dalam 2 LDU (lampu, klip, aksesori) tetap harus dipasang SESUDAH keping
+  // terdekat yang menyentuh sesuatu, kalau tidak ia tampak melayang di udara (lampu atap sebelum kabinnya). Penopang = keping
+  // bersentuhan terdekat (jarak kotak <= 24 LDU); penopang tidak boleh dilepas lebih dulu daripada keping yang bergantung padanya.
+  const touchAnyArr = entries.map((_e, i) => nbOf[i].some((j) => touches(i, j)));
+  const anchorOf = new Array(entries.length).fill(-1);
+  const dependents = entries.map(() => []);
+  const boxGap = (a, b) => Math.hypot(
+    Math.max(0, a.min.x - b.max.x, b.min.x - a.max.x),
+    Math.max(0, a.min.y - b.max.y, b.min.y - a.max.y),
+    Math.max(0, a.min.z - b.max.z, b.min.z - a.max.z));
+  entries.forEach((_e, i) => {
+    if (touchAnyArr[i]) return;
+    let best = -1, bestD = Infinity;
+    for (let j = 0; j < entries.length; j++) {
+      if (j === i || !touchAnyArr[j]) continue;
+      const d = boxGap(boxOf[i], boxOf[j]);
+      if (d < bestD) { bestD = d; best = j; }
+    }
+    if (best >= 0 && bestD <= 24) { anchorOf[i] = best; dependents[best].push(i); }
+  });
+  window.__disasmAnchors = anchorOf.filter((a) => a >= 0).length;
+  window.__disasmAnchorOf = anchorOf;
   // Boleh dilepas (dipasang paling akhir dari yang tersisa) tanpa membuat keping lain melayang?
   const detachable = (p) => {
     const part = entries[p].part;
+    if (anchorOf[p] >= 0 && !alive.has(anchorOf[p])) return false;   // harus dipasang sesudah penopangnya
+    for (const q of dependents[p]) if (alive.has(q)) return false;   // masih ada keping tanpa sentuhan yang bergantung padanya
     // p sendiri harus menyentuh sesuatu yang tersisa, kecuali ia keping pertama.
     // Keping yang dari awal tidak menyentuh apa pun (klip, aksesori) dikecualikan: tidak ada urutan yang bisa memperbaikinya.
     if (alive.size > 1 && nbOf[p].some((j) => touches(p, j)) && !nbOf[p].some((j) => alive.has(j) && touches(p, j))) return false;
@@ -6314,7 +6345,7 @@ function rackThumb(key, rep, scale) {
 }
 
 // Pose kamera (tanpa menerapkannya) yang membingkai `box` di sisa ruang kanan rak; frac = 0 berarti model di tengah penuh.
-function computeRackFit(box, frac) {
+function computeRackFit(box, frac, corners = null) {
   // Seperti fitCameraToBoxTight tetapi tanpa putaran meja putar, dan model dibingkai di sisa ruang di kanan rak.
   const dirV = new THREE.Vector3(1, 0.7, 1).normalize();
   const tanV = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
@@ -6322,9 +6353,13 @@ function computeRackFit(box, frac) {
   const forward = dirV.clone().negate();
   const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
   const up = new THREE.Vector3().crossVectors(right, forward).normalize();
-  const fillW = Math.max(0.3, (1 - frac) * 0.95);
-  const fillH = 0.78;
-  const pts = BOX_CORNER_OFFSETS.map(([fx, fy, fz]) => new THREE.Vector3(fx ? box.max.x : box.min.x, fy ? box.max.y : box.min.y, fz ? box.max.z : box.min.z));
+  const fillW = Math.max(0.3, (1 - frac) * 0.97);
+  const fillH = 0.88;
+  // Sudut kotak tiap keping (bukan kotak seluruh model): pada model yang menyerong terhadap kamera, kotak sumbu-dunia
+  // seluruh model jauh lebih besar daripada bentuk sebenarnya, jadi objek tampak kecil di bingkai.
+  const pts = (corners && corners.length)
+    ? corners
+    : BOX_CORNER_OFFSETS.map(([fx, fy, fz]) => new THREE.Vector3(fx ? box.max.x : box.min.x, fy ? box.max.y : box.min.y, fz ? box.max.z : box.min.z));
   const center = box.getCenter(new THREE.Vector3());
   let minX = Infinity; let maxX = -Infinity; let minY = Infinity; let maxY = -Infinity;
   pts.forEach((q) => {
@@ -6345,8 +6380,8 @@ function computeRackFit(box, frac) {
   return { camPos: anchor.clone().addScaledVector(dirV, dist).add(shift), target: anchor.clone().add(shift), dist };
 }
 
-function fitRackCamera(box, frac) {
-  const f = computeRackFit(box, frac);
+function fitRackCamera(box, frac, corners = null) {
+  const f = computeRackFit(box, frac, corners);
   camera.position.copy(f.camPos);
   controls.target.copy(f.target);
   camera.near = Math.max(0.01, f.dist / 100);
@@ -6394,7 +6429,7 @@ function startRackCenter(onDone) {
   rackCenter = {
     t: 0, onDone,
     from: { pos: camera.position.clone(), target: controls.target.clone() },
-    to: computeRackFit(rack.box, 0),
+    to: computeRackFit(rack.box, 0, rack.corners),
   };
 }
 function stepRackCenter(dt) {
@@ -6491,10 +6526,17 @@ function setupRack(entries, buildOrder, entryByPart) {
   const box = new THREE.Box3();
   entries.forEach((e) => { if (e.restBoxUsable !== false && e.restWorldBox && !e.restWorldBox.isEmpty()) box.union(e.restWorldBox); });
   if (box.isEmpty()) box.setFromObject(model);
-  fitRackCamera(box, lay.frac);
+  const fitCorners = [];
+  entries.forEach((e) => {
+    if (e.restBoxUsable === false || !e.restWorldBox || e.restWorldBox.isEmpty()) return;
+    const b = e.restWorldBox;
+    BOX_CORNER_OFFSETS.forEach(([fx, fy, fz]) => fitCorners.push(new THREE.Vector3(fx ? b.max.x : b.min.x, fy ? b.max.y : b.min.y, fz ? b.max.z : b.min.z)));
+  });
+  fitRackCamera(box, lay.frac, fitCorners);
   const D = camera.position.distanceTo(controls.target);
   rack.D = D;
   rack.box = box.clone();
+  rack.corners = fitCorners;
   const hh = D * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
   const hw = hh * camera.aspect;
   const margin = 0.02 * 2 * hw;
@@ -7098,15 +7140,15 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
         window.__plannerInput = buildOrder.map((p) => p.name + '#' + explodeParts.findIndex((e) => e.part === p));
         // Hasil perencana hanya bergantung pada geometri model, urutan masukan, dan graf kontak: pakai ulang bila sama.
         const planKey = partsSignature(targetParts) + '|' + window.__plannerInput.join(',');
-        (window.__planKeys = window.__planKeys || []).push({ n: planKey.length, hit: !!(disasmCache && disasmCache.key === planKey) });
-        let plan = (disasmCache && disasmCache.key === planKey) ? disasmCache.plan : null;
+        (window.__planKeys = window.__planKeys || []).push({ n: planKey.length, hit: disasmCache.has(planKey) });
+        let plan = disasmCache.get(planKey) || null;
         if (plan) plan = { ...plan, ms: 0, cached: true };
         else plan = await planDisassemblyOrder(explodeParts, buildOrder, {
           supportGraph, contactGraph, isGrounded, shouldAbort: stale,
           onProgress: (f) => setLoadingProgress(0.22 + f * 0.06, 'Merencanakan urutan bebas tembus ' + Math.round(f * 100) + '%'),
         });
         if (stale()) return;
-        if (!plan.cached) disasmCache = { key: planKey, plan };
+        if (!plan.cached) cacheRemember(disasmCache, planKey, plan);
         buildOrder = plan.order;
         window.__plannedOrder = plan.order;
         plan.freeDir.forEach((v, i) => { explodeParts[i].disasmDir = v.dir; explodeParts[i].disasmClear = v.clear; explodeParts[i].disasmBuilt = v.built; });
@@ -7264,12 +7306,6 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // landTimeAbs dihitung sebelum jeda disisipkan; setelah delay bergeser nilainya basi dan keping dianggap sudah mendarat padahal masih terbang.
   explodeParts.forEach((e) => { e.landTimeAbs = e.delay + perPartDuration * (e.durationScale || 1); });
   if (noClipEl && noClipEl.checked) {
-    if (loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') {
-      prepareOverlayOwned = true;
-      showLoading('Memeriksa keping yang menembus...');
-      await yieldForPaint();
-    }
-    setLoadingProgress(0.95, 'Memeriksa keping yang menembus...');
     // Pemeriksaan diulang SESUDAH keping dikembalikan ke keadaan awal (seperti saat Play): pemanggilan yang berjalan pada
     // keadaan itu terbukti menemukan tembus yang dilewatkan pemanggilan di tengah prepare (truk 130 keping: 83 tembus -> 0).
     const resetForPlay = () => {
@@ -7285,6 +7321,36 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
       explodeState = { elapsed: 0, useArc, arcHeight };
       assemblyPhase = 'ready';
     };
+    // Kunci cache = jalur terbang dan urutan, BUKAN waktu mutlak: mode kamera hanya menggeser waktu mulai (jeda shot), tidak
+    // jalur, jadi ganti mode kamera / gaya rakit yang tidak mengubah jalur tidak perlu memeriksa ulang.
+    const ncKey = (() => {
+      const r = (v) => Math.round(v * 10);
+      const order = explodeParts.map((e, i) => [e, i]).sort((x, y) => (x[0].delay - y[0].delay) || (x[1] - y[1]));
+      let prev = null;
+      const bits = order.map(([e, i]) => {
+        const dd = prev === null ? 0 : Math.min(e.delay - prev, perPartDuration * 2);
+        prev = e.delay;
+        const ax = e.approachAxis || [0, 0, 0];
+        return [i, r(dd), r(e.fromPos.x), r(e.fromPos.y), r(e.fromPos.z), r(ax[0] * 100), r(ax[1] * 100), r(ax[2] * 100),
+          r(e.standoff || 0), r(e.liftHeight || 0), e.crane ? 1 : 0, e.hasDetour ? 1 : 0, r(e.legLen || 0), e.instantFallback ? 1 : 0,
+          r((e.durationScale || 1) * 100)].join(':');
+      });
+      return partsSignature(targetParts) + '|' + scatterLayoutEl.value + '|' + flightStyleEl.value + '|' + perPartDuration.toFixed(3) + '|' + bits.join(',');
+    })();
+    const cached = noClipCache.get(ncKey);
+    if (cached) {
+      explodeParts.forEach((e, i) => { if (cached.flags.has(i)) e.instantFallback = true; });
+      resetForPlay();
+      lastNoClipStats = { checked: true, fallback: cached.fallback, ms: 0, cached: true, skipped: '' };
+      renderer.shadowMap.needsUpdate = true;
+      return;
+    }
+    if (loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') {
+      prepareOverlayOwned = true;
+      showLoading('Memeriksa keping yang menembus...');
+      await yieldForPaint();
+    }
+    setLoadingProgress(0.95, 'Memeriksa keping yang menembus...');
     let flaggedTotal = 0, msTotal = 0;
     const roundsStart = performance.now();
     for (let round = 0; round < 4; round++) {
@@ -7297,7 +7363,12 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
       msTotal += lastNoClipStats.ms || 0;
       if (!lastNoClipStats.checked || !lastNoClipStats.fallback) break;
     }
-    if (lastNoClipStats.checked) lastNoClipStats = { ...lastNoClipStats, fallback: flaggedTotal, ms: msTotal };
+    if (lastNoClipStats.checked) {
+      lastNoClipStats = { ...lastNoClipStats, fallback: flaggedTotal, ms: msTotal };
+      const flags = new Set();
+      explodeParts.forEach((e, i) => { if (e.instantFallback) flags.add(i); });
+      cacheRemember(noClipCache, ncKey, { flags, fallback: flaggedTotal });
+    }
     renderer.shadowMap.needsUpdate = true;
   }
 }
@@ -10994,59 +11065,42 @@ function applyOrbitSweepRatchet(outViewDir) {
 // stepSimulation() like everything else, so it plays identically live and while
 // recording (and since recording no longer auto-stops on completion, this reveal
 // gets captured automatically too, for free).
-// Tetap, TIDAK tergantung kecepatan rakit (pieceSpeed): reveal adalah sapuan showcase di
-// akhir, bukan bagian dari animasi perakitan - orang menontonnya sama saja apakah rakitnya
-// dipercepat atau diperlambat, dan sapuan yang ikut berubah kecepatan terasa terburu-buru
-// atau lambat tanpa alasan. 1.4 detik per sudut dipilih agar tetap terasa mulus dan mewah.
-const REVEAL_STOP_DURATION = 1.4; // detik per sudut, tetap
-const REVEAL_ANGLES = [
-  new THREE.Vector3(1, 0.6, 1),
-  new THREE.Vector3(-1, 0.5, 1),
-  new THREE.Vector3(-1, 0.8, -1),
-  new THREE.Vector3(1, 0.5, -1),
-  new THREE.Vector3(1, 0.6, 1), // loop back to the start for a clean finish
-].map((v) => v.normalize());
+// Tetap, TIDAK tergantung kecepatan rakit (pieceSpeed): reveal adalah sapuan showcase di akhir, bukan bagian dari animasi
+// perakitan. Dulu berhenti di 4 sudut tetap (1,4 detik per sudut, mulai-berhenti tiap sudut) dan terasa patah-patah. Sekarang
+// satu putaran penuh yang mulus seperti mode rak: kamera mengitari model 360 derajat, mulai dan berhenti perlahan, tengahnya
+// lebih cepat, lalu kembali tepat ke pose awal.
+const REVEAL_SPIN_DURATION = 9;   // detik, satu putaran penuh
 let revealActive = false;
 let revealElapsed = 0;
-let revealDistance = 50;
+const revealCenter = new THREE.Vector3();
+const revealOffset = new THREE.Vector3();
+const revealPos = new THREE.Vector3();
+const REVEAL_UP = new THREE.Vector3(0, 1, 0);
 
 function startRevealSequence() {
   if (!revealEnabledEl.checked || !model) return;
   revealActive = true;
   revealElapsed = 0;
-  // keep whatever camera distance/zoom the follow-cam (or the user's own manual
-  // framing) left us at during assembly, instead of resetting to a fixed wide
-  // "auto-fit" distance — a close cinematic follow shouldn't suddenly zoom out just
-  // because the reveal sweep started
-  const center = new THREE.Box3().setFromObject(model).getCenter(new THREE.Vector3());
-  revealDistance = Math.max(camera.position.distanceTo(center), modelMaxDim * 0.15);
+  // Pose kamera dipertahankan apa adanya (jarak dan elevasi dari saat merakit): putaran dimulai dari pose itu tanpa lompatan,
+  // seperti putaran di mode rak.
+  new THREE.Box3().setFromObject(model).getCenter(revealCenter);
+  revealOffset.copy(camera.position).sub(revealCenter);
+  if (revealOffset.length() < modelMaxDim * 0.15) revealOffset.setLength(modelMaxDim * 0.15);
 }
 
-const revealDir = new THREE.Vector3();
 function stepReveal(dt) {
   if (!revealActive) return;
   revealElapsed += dt;
-  const totalDuration = REVEAL_STOP_DURATION * (REVEAL_ANGLES.length - 1);
-  const center = new THREE.Box3().setFromObject(model).getCenter(new THREE.Vector3());
-
-  if (revealElapsed >= totalDuration) {
+  const u = THREE.MathUtils.clamp(revealElapsed / REVEAL_SPIN_DURATION, 0, 1);
+  const e = -(Math.cos(Math.PI * u) - 1) / 2;   // easeInOutSine: halus di awal dan akhir
+  revealPos.copy(revealOffset).applyAxisAngle(REVEAL_UP, e * Math.PI * 2);
+  camera.position.copy(revealCenter).add(revealPos);
+  controls.target.copy(revealCenter);
+  if (u >= 1) {
     revealActive = false;
-    // settle at the SAME distance the sweep used — calling the generic auto-fit
-    // framing here would undo the whole point by zooming right at the very end
-    camera.position.copy(center).addScaledVector(REVEAL_ANGLES[0], revealDistance);
-    controls.target.copy(center);
+    camera.position.copy(revealCenter).add(revealOffset);   // tepat kembali ke pose awal
     controls.update();
-    return;
   }
-
-  const segment = revealElapsed / REVEAL_STOP_DURATION;
-  const idx = Math.min(Math.floor(segment), REVEAL_ANGLES.length - 2);
-  const localT = THREE.MathUtils.clamp(segment - idx, 0, 1);
-  const eased = easeAssembly(localT);
-  revealDir.lerpVectors(REVEAL_ANGLES[idx], REVEAL_ANGLES[idx + 1], eased).normalize();
-
-  camera.position.copy(center).addScaledVector(revealDir, revealDistance);
-  controls.target.copy(center);
 }
 
 // "Smooth Build" only: an extra tumble layered on top of the base fromQuat->toQuat
