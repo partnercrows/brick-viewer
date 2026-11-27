@@ -5724,6 +5724,7 @@ const DISASM_DIRS = (() => {
 })();
 const DISASM_STEP_LDU = 1;
 const DISASM_SWEEP_STEP = 4;
+const ATTACH_ORDER_MAX_PARTS = 600;   // urutan ringan (aturan pegangan saja): murah, aktif untuk model sampai sebesar ini
 const DISASM_MAX_PARTS = 200;   // biaya perencana naik cepat dengan jumlah keping; di atas ini dilewati (jalur lama)
 // BVH per keping (dipakai bersama oleh probe dan perencana).
 async function buildPartBVHs(entries) {
@@ -5822,7 +5823,7 @@ async function disassemblyProbe(entries, { orderEntries = null } = {}) {
   return result;
 }
 window.__disasmProbe = () => disassemblyProbe(explodeParts);
-window.__lab = { get computeRackFit() { return computeRackFit; }, get rack() { return rack; }, buildPartBVHs, auditTrianglePenetration, THREE, perPartDuration: () => perPartDuration, explodeParts: () => explodeParts };   // alat bantu uji
+window.__lab = { get auditWorldVertices() { return auditWorldVertices; }, get auditVertexBuckets() { return auditVertexBuckets; }, get auditMinVertexDistance() { return auditMinVertexDistance; }, get computeRackFit() { return computeRackFit; }, get rack() { return rack; }, buildPartBVHs, auditTrianglePenetration, THREE, perPartDuration: () => perPartDuration, explodeParts: () => explodeParts };   // alat bantu uji
 
 /**
  * Urutan rakit dari pembongkaran terbalik, greedy. Dari model utuh, berulang: lepas keping yang BISA keluar lurus tanpa
@@ -5831,10 +5832,12 @@ window.__lab = { get computeRackFit() { return computeRackFit; }, get rack() { r
  * keping yang bisa dilepas (saling mengunci), keping dengan slot terakhir dilepas paksa dan dicatat di `stuck`.
  * Mengembalikan juga arah bebas dan jarak keluarnya untuk tiap keping (dunia), dipakai sebagai lintasan akhir.
  */
-async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph, isGrounded, shouldAbort = null, onProgress = null } = {}) {
+// sweeps = false: hanya aturan pegangan (tiap keping dipasang sesudah keping yang menyentuhnya, lampu/klip sesudah penopangnya),
+// tanpa uji sapuan lintasan. Cepat (tanpa BVH) dan memperbaiki keping yang terpasang melayang; tidak menjamin bebas tembus.
+async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph, isGrounded, shouldAbort = null, onProgress = null, sweeps = true } = {}) {
   const t0 = performance.now();
   const n = order.length;
-  const bvhOf = await buildPartBVHs(entries);
+  const bvhOf = sweeps ? await buildPartBVHs(entries) : null;
   const idxOf = new Map(entries.map((e, i) => [e.part, i]));
   const saved = entries.map((e) => [e.part.position.clone(), e.part.quaternion.clone(), e.part.scale.clone(), e.part.visible]);
   entries.forEach((e) => {
@@ -5924,6 +5927,7 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
   const freeDirOf = new Map();
   const aliveUnionBox = new THREE.Box3();
   const findFree = (i) => {
+    if (!sweeps) return true;   // mode ringan: tidak ada uji lintasan
     aliveUnionBox.makeEmpty();
     alive.forEach((j) => { if (j !== i) aliveUnionBox.union(boxOf[j]); });
     const waits = new Set();
@@ -5978,6 +5982,34 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
   });
   window.__disasmAnchors = anchorOf.filter((a) => a >= 0).length;
   window.__disasmAnchorOf = anchorOf;
+  // Keterhubungan ke tanah: graf sentuhan + ikatan penopang. B0 = keping yang pada model jadi tersambung ke keping bertanah.
+  // Di tiap tahap, semua keping B0 yang sudah terpasang harus tetap tersambung ke keping bertanah lewat rantai sentuhan;
+  // kalau tidak, ia (atau kelompoknya) terpasang melayang walau menyentuh keping lain.
+  const adjG = entries.map(() => []);
+  entries.forEach((_e, i) => nbOf[i].forEach((j) => { if (touches(i, j) || touches(j, i)) adjG[i].push(j); }));
+  anchorOf.forEach((a, i) => { if (a >= 0) { adjG[i].push(a); adjG[a].push(i); } });
+  const groundedArr = entries.map((e) => !!isGrounded(e.part));
+  const inB0 = new Uint8Array(entries.length);
+  {
+    const st = [];
+    groundedArr.forEach((g, i) => { if (g) { inB0[i] = 1; st.push(i); } });
+    while (st.length) { const x = st.pop(); for (const y of adjG[x]) if (!inB0[y]) { inB0[y] = 1; st.push(y); } }
+  }
+  const staysConnected = (p) => {
+    const seen = new Uint8Array(entries.length);
+    const st = [];
+    let targets = 0;
+    alive.forEach((j) => { if (j !== p && inB0[j]) { targets++; if (groundedArr[j]) { seen[j] = 1; st.push(j); } } });
+    let reached = st.length;
+    while (st.length) {
+      const x = st.pop();
+      for (const y of adjG[x]) {
+        if (y === p || seen[y] || !inB0[y] || !alive.has(y)) continue;
+        seen[y] = 1; reached++; st.push(y);
+      }
+    }
+    return reached === targets;
+  };
   // Boleh dilepas (dipasang paling akhir dari yang tersisa) tanpa membuat keping lain melayang?
   const detachable = (p) => {
     const part = entries[p].part;
@@ -5992,6 +6024,7 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
       if (sup && sup.has(part)) return false;   // q bertumpu pada p
       if (alive.size > 2 && touches(q, p) && !nbOf[q].some((j) => j !== p && alive.has(j) && touches(q, j))) return false;   // p satu-satunya pegangan q
     }
+    if (alive.size > 2 && inB0[p] && !staysConnected(p)) return false;   // melepas p memutus keping lain dari tanah
     return true;
   };
   const removal = [];   // urutan lepas
@@ -7131,28 +7164,34 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // Urutan dari pembongkaran terbalik: tiap keping punya lintasan lurus yang terbukti bebas pada keping yang sudah terpasang.
   lastDisasm = { used: false, stuck: 0, moved: 0, ms: 0, skipped: '' };
   explodeParts.forEach((e) => { e.disasmDir = null; e.disasmClear = 0; e.disasmStuck = false; e.crane = false; });
-  if (disasmEl && disasmEl.checked && scatterLayoutEl.value !== 'instant') {
-    if (explodeParts.length > DISASM_MAX_PARTS) {
-      lastDisasm.skipped = 'model ' + explodeParts.length + ' keping > ' + DISASM_MAX_PARTS;
-    } else {
-      if (loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') { prepareOverlayOwned = true; showLoading('Merencanakan urutan bebas tembus...'); await yieldForPaint(); }
+  // Dua tingkat: penuh (uji sapuan, opsi "Urutan bebas tembus", lambat) atau ringan (hanya aturan pegangan, selalu aktif).
+  const sweepsOn = !!(disasmEl && disasmEl.checked && scatterLayoutEl.value !== 'instant' && explodeParts.length <= DISASM_MAX_PARTS);
+  const attachOn = !sweepsOn && !window.__noAttach && explodeParts.length <= ATTACH_ORDER_MAX_PARTS;   // __noAttach: hanya untuk uji banding
+  if (disasmEl && disasmEl.checked && scatterLayoutEl.value !== 'instant' && explodeParts.length > DISASM_MAX_PARTS) {
+    lastDisasm.skipped = 'model ' + explodeParts.length + ' keping > ' + DISASM_MAX_PARTS;
+  }
+  if (sweepsOn || attachOn) {
+    {
+      if (sweepsOn && loadingOverlayEl && loadingOverlayEl.style.display !== 'grid') { prepareOverlayOwned = true; showLoading('Merencanakan urutan bebas tembus...'); await yieldForPaint(); }
       try {
         window.__plannerInput = buildOrder.map((p) => p.name + '#' + explodeParts.findIndex((e) => e.part === p));
         // Hasil perencana hanya bergantung pada geometri model, urutan masukan, dan graf kontak: pakai ulang bila sama.
-        const planKey = partsSignature(targetParts) + '|' + window.__plannerInput.join(',');
+        const planKey = (sweepsOn ? 'S' : 'A') + partsSignature(targetParts) + '|' + window.__plannerInput.join(',');
         (window.__planKeys = window.__planKeys || []).push({ n: planKey.length, hit: disasmCache.has(planKey) });
         let plan = disasmCache.get(planKey) || null;
         if (plan) plan = { ...plan, ms: 0, cached: true };
         else plan = await planDisassemblyOrder(explodeParts, buildOrder, {
-          supportGraph, contactGraph, isGrounded, shouldAbort: stale,
-          onProgress: (f) => setLoadingProgress(0.22 + f * 0.06, 'Merencanakan urutan bebas tembus ' + Math.round(f * 100) + '%'),
+          supportGraph, contactGraph, isGrounded, shouldAbort: stale, sweeps: sweepsOn,
+          onProgress: (f) => { if (sweepsOn) setLoadingProgress(0.22 + f * 0.06, 'Merencanakan urutan bebas tembus ' + Math.round(f * 100) + '%'); },
         });
         if (stale()) return;
         if (!plan.cached) cacheRemember(disasmCache, planKey, plan);
         buildOrder = plan.order;
         window.__plannedOrder = plan.order;
-        plan.freeDir.forEach((v, i) => { explodeParts[i].disasmDir = v.dir; explodeParts[i].disasmClear = v.clear; explodeParts[i].disasmBuilt = v.built; });
-        plan.stuck.forEach((part) => { entryByPart.get(part).disasmStuck = true; });
+        if (sweepsOn) {
+          plan.freeDir.forEach((v, i) => { explodeParts[i].disasmDir = v.dir; explodeParts[i].disasmClear = v.clear; explodeParts[i].disasmBuilt = v.built; });
+          plan.stuck.forEach((part) => { entryByPart.get(part).disasmStuck = true; });
+        }
         lastDisasm = { used: true, stuck: plan.stuck.length, moved: plan.moved, ms: plan.ms, cached: !!plan.cached, skipped: '' };
       } catch (err) { lastDisasm.skipped = 'gagal: ' + (err && err.message); }
     }
