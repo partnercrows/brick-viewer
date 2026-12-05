@@ -5946,7 +5946,43 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
   // dibandingkan dengan keping yang sudah terpasang. Graf kontak berbasis kotak terlalu longgar untuk ini.
   const vertsOf = new Map(), bucketsOf = new Map();
   const vertsFor = (i) => { if (!vertsOf.has(i)) vertsOf.set(i, auditWorldVertices(entries[i].part, [])); return vertsOf.get(i); };
-  const bucketsFor = (i) => { if (!bucketsOf.has(i)) bucketsOf.set(i, auditVertexBuckets(vertsFor(i), Math.max(AUDIT_PENETRATION_THRESHOLD_LDU, 1e-3))); return bucketsOf.get(i); };
+  // Kunci angka (bukan teks) dan hanya titik di dalam kotak keping lawan yang diperiksa: kunci teks untuk ratusan ribu titik
+  // dan 27 pencarian per titik adalah biaya terbesar urutan ringan (dulu ±4 detik untuk 112 keping).
+  const CELL = Math.max(AUDIT_PENETRATION_THRESHOLD_LDU, 1e-3);
+  const cellKey = (cx, cy, cz) => ((cx * 73856093) ^ (cy * 19349663) ^ (cz * 83492791));
+  const bucketsFor = (i) => {
+    let m = bucketsOf.get(i);
+    if (m) return m;
+    m = new Map();
+    const v = vertsFor(i);
+    for (let k = 0; k < v.length; k += 3) {
+      const key = cellKey(Math.floor(v[k] / CELL), Math.floor(v[k + 1] / CELL), Math.floor(v[k + 2] / CELL));
+      const list = m.get(key);
+      if (list) list.push(k); else m.set(key, [k]);
+    }
+    bucketsOf.set(i, m);
+    return m;
+  };
+  const expBoxOf = boxOf.map((b) => b.clone().expandByScalar(CELL));
+  const limSq = AUDIT_PENETRATION_THRESHOLD_LDU * AUDIT_PENETRATION_THRESHOLD_LDU;
+  const oneWayTouch = (a, b) => {
+    const va = vertsFor(a), vb = vertsFor(b), bk = bucketsFor(b), eb = expBoxOf[b];
+    for (let k = 0; k < va.length; k += 3) {
+      const x = va[k], y = va[k + 1], z = va[k + 2];
+      if (x < eb.min.x || x > eb.max.x || y < eb.min.y || y > eb.max.y || z < eb.min.z || z > eb.max.z) continue;
+      const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL), cz = Math.floor(z / CELL);
+      for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) for (let dz = -1; dz <= 1; dz++) {
+        const list = bk.get(cellKey(cx + dx, cy + dy, cz + dz));
+        if (!list) continue;
+        for (let q = 0; q < list.length; q++) {
+          const w = list[q];
+          const ex = vb[w] - x, ey = vb[w + 1] - y, ez = vb[w + 2] - z;
+          if (ex * ex + ey * ey + ez * ez <= limSq) return true;
+        }
+      }
+    }
+    return false;
+  };
   const nbOf = entries.map((_e, i) => {
     const list = [];
     const bx = boxOf[i].clone().expandByScalar(AUDIT_PENETRATION_THRESHOLD_LDU);
@@ -5954,16 +5990,19 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
     return list;
   });
   const touchCache = new Map();
-  const touches = (i, j) => {   // i menyentuh j (i dipasang sesudah j)
-    const k = i * 100000 + j;
+  const touches = (i, j) => {   // simetris: i dan j bersentuhan dalam 2 LDU
+    const lo = i < j ? i : j, hi = i < j ? j : i;
+    const k = lo * 100000 + hi;
     let v = touchCache.get(k);
-    if (v === undefined) { v = auditMinVertexDistance(vertsFor(i), vertsFor(j), bucketsFor(j), AUDIT_PENETRATION_THRESHOLD_LDU) <= AUDIT_PENETRATION_THRESHOLD_LDU; touchCache.set(k, v); }
+    if (v === undefined) { v = oneWayTouch(lo, hi) || oneWayTouch(hi, lo); touchCache.set(k, v); }
     return v;
   };
   // Keping yang dari awal tidak menyentuh apa pun dalam 2 LDU (lampu, klip, aksesori) tetap harus dipasang SESUDAH keping
   // terdekat yang menyentuh sesuatu, kalau tidak ia tampak melayang di udara (lampu atap sebelum kabinnya). Penopang = keping
   // bersentuhan terdekat (jarak kotak <= 24 LDU); penopang tidak boleh dilepas lebih dulu daripada keping yang bergantung padanya.
+  const _tA = performance.now();
   const touchAnyArr = entries.map((_e, i) => nbOf[i].some((j) => touches(i, j)));
+  const _tB = performance.now();
   const anchorOf = new Array(entries.length).fill(-1);
   const dependents = entries.map(() => []);
   const boxGap = (a, b) => Math.hypot(
@@ -5988,6 +6027,7 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
   const adjG = entries.map(() => []);
   entries.forEach((_e, i) => nbOf[i].forEach((j) => { if (touches(i, j) || touches(j, i)) adjG[i].push(j); }));
   anchorOf.forEach((a, i) => { if (a >= 0) { adjG[i].push(a); adjG[a].push(i); } });
+  const _tC = performance.now();
   const groundedArr = entries.map((e) => !!isGrounded(e.part));
   const inB0 = new Uint8Array(entries.length);
   {
@@ -5995,20 +6035,40 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
     groundedArr.forEach((g, i) => { if (g) { inB0[i] = 1; st.push(i); } });
     while (st.length) { const x = st.pop(); for (const y of adjG[x]) if (!inB0[y]) { inB0[y] = 1; st.push(y); } }
   }
+  // Titik putus: keping yang bila dilepas memutus keping B0 lain dari tanah. Satu penelusuran (Tarjan) untuk SEMUA keping di tiap
+  // langkah lepas, bukan satu penelusuran per kandidat (dulu ±7 detik untuk 112 keping). Tanah = simpul akar maya.
+  const artPoint = new Uint8Array(entries.length);
+  let artDirty = true;
+  const recomputeArticulation = () => {
+    const N = entries.length;
+    const ROOT = N;   // simpul akar maya = tanah; terhubung ke semua keping B0 bertanah yang masih ada
+    artPoint.fill(0);
+    const disc = new Int32Array(N + 1).fill(-1), low = new Int32Array(N + 1);
+    let timer = 1;
+    const groundedAlive = [];
+    alive.forEach((g) => { if (inB0[g] && groundedArr[g]) groundedAlive.push(g); });
+    const visit = (u, parent) => {
+      disc[u] = low[u] = timer++;
+      const nbrs = u === ROOT ? groundedAlive : adjG[u];
+      const consider = (v) => {
+        if (v === parent) return;
+        if (disc[v] === -1) {
+          visit(v, u);
+          low[u] = Math.min(low[u], low[v]);
+          if (u !== ROOT && low[v] >= disc[u]) artPoint[u] = 1;   // subpohon v hanya tersambung ke tanah lewat u
+        } else {
+          low[u] = Math.min(low[u], disc[v]);
+        }
+      };
+      for (const v of nbrs) { if (alive.has(v) && inB0[v]) consider(v); }
+      if (u !== ROOT && groundedArr[u]) consider(ROOT);   // keping bertanah juga terhubung ke akar
+    };
+    visit(ROOT, -1);
+    artDirty = false;
+  };
   const staysConnected = (p) => {
-    const seen = new Uint8Array(entries.length);
-    const st = [];
-    let targets = 0;
-    alive.forEach((j) => { if (j !== p && inB0[j]) { targets++; if (groundedArr[j]) { seen[j] = 1; st.push(j); } } });
-    let reached = st.length;
-    while (st.length) {
-      const x = st.pop();
-      for (const y of adjG[x]) {
-        if (y === p || seen[y] || !inB0[y] || !alive.has(y)) continue;
-        seen[y] = 1; reached++; st.push(y);
-      }
-    }
-    return reached === targets;
+    if (artDirty) recomputeArticulation();
+    return !artPoint[p];
   };
   // Boleh dilepas (dipasang paling akhir dari yang tersisa) tanpa membuat keping lain melayang?
   const detachable = (p) => {
@@ -6027,9 +6087,11 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
     if (alive.size > 2 && inB0[p] && !staysConnected(p)) return false;   // melepas p memutus keping lain dari tanah
     return true;
   };
+  window.__planPhases = { setupMs: Math.round(_tA - t0), touchAnyMs: Math.round(_tB - _tA), adjMs: Math.round(_tC - _tB), touchPairs: touchCache.size };
   const removal = [];   // urutan lepas
   const stuck = [];
   let tick = 0;
+  let sliceT = performance.now();
   while (alive.size) {
     let pick = -1;
     for (const i of byOldDesc) {
@@ -6057,10 +6119,14 @@ async function planDisassemblyOrder(entries, order, { supportGraph, contactGraph
       stuck.push(pick);
     }
     alive.delete(pick);
+    artDirty = true;
     removal.push(pick);
-    if (shouldAbort && (++tick % 4 === 0)) { await yieldForPaint(); if (shouldAbort()) break; }
+    ++tick;
+    // Beri halaman kesempatan menggambar, tetapi per potongan waktu (bukan per 4 keping): tiap jeda menunggu satu frame penuh.
+    if (shouldAbort && performance.now() - sliceT > 80) { await yieldForPaint(); sliceT = performance.now(); if (shouldAbort()) break; }
     if (onProgress && tick % 8 === 0) onProgress(removal.length / n);
   }
+  if (window.__planPhases) window.__planPhases.loopMs = Math.round(performance.now() - t0 - window.__planPhases.setupMs - window.__planPhases.touchAnyMs - window.__planPhases.adjMs);
   entries.forEach((e, i) => { e.part.position.copy(saved[i][0]); e.part.quaternion.copy(saved[i][1]); e.part.scale.copy(saved[i][2]); e.part.visible = saved[i][3]; });
   model.updateMatrixWorld(true);
   const newOrder = removal.slice().reverse().map((i) => entries[i].part);
@@ -7186,6 +7252,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
         });
         if (stale()) return;
         if (!plan.cached) cacheRemember(disasmCache, planKey, plan);
+        if (!plan.cached) console.log('prepare:orderPlanner(' + (sweepsOn ? 'sweeps' : 'attach') + ') ' + plan.ms + ' ms, ' + explodeParts.length + ' parts');
         buildOrder = plan.order;
         window.__plannedOrder = plan.order;
         if (sweepsOn) {
