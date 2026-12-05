@@ -134,6 +134,7 @@ async function main() {
   const exactVerify = arg('exactVerify', null);
   const avoidClip = arg('avoidClip', null);
   const disasm = arg('disasm', null);
+  const rawTri = arg('rawTriPairs', null);
   const noClipArg = arg('noClip', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
@@ -172,6 +173,7 @@ async function main() {
         + `${direction ? `&direction=${direction}` : ''}`
         + `${avoidClip !== null ? `&avoidClip=${avoidClip}` : ''}`
         + `${disasm !== null ? `&disasm=${disasm}` : ''}`
+        + `${rawTri !== null ? `&rawTriPairs=${rawTri}` : ''}`
         + `${noClipArg !== null ? `&noClip=${noClipArg}` : ''}`
         + `${exactVerify !== null ? `&exactVerify=${exactVerify}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);

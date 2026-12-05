@@ -2313,7 +2313,10 @@ function computeRainLayout(parts, center, clearRadius) {
     // Cukup tinggi untuk terbaca sebagai jatuh, cukup pendek untuk tetap di dalam bingkai.
     const dropHeight = modelMaxDim * (0.45 + scatterRandom() * 0.25);
     const pos = new THREE.Vector3(worldPos.x, worldPos.y + dropHeight, worldPos.z);
-    return { pos, quat: new THREE.Quaternion() };
+    // Orientasi REST (jatuh tegak seperti hujan), bukan kuaternion identitas: dengan identitas tiap keping berputar dari
+    // orientasi acak ke orientasi akhirnya selama jatuh, volume sapuannya jauh lebih besar dari kolomnya, dan kotak tumpukan
+    // (yang diturunkan dari kotak rest yang digeser) tidak lagi cocok dengan pose aslinya.
+    return { pos, quat: (part.userData.restQuaternion || part.quaternion).clone() };
   });
 }
 
@@ -7327,6 +7330,9 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // and only then is any extra clearance layered on without disturbing that axis.
   // Resolved once here so the collision search's inner loop never re-derives them: box
   // emptiness never changes, and a piece's landing time follows straight from its delay.
+  // Keping yang tersembunyi sampai gilirannya (Hujan) tidak bisa ditembus secara visual selagi menunggu, jadi bukan penghalang.
+  // Antrean sudah melakukan hal yang sama lewat setupQueue.
+  if (hideUntilTurn && !queueNow) explodeParts.forEach((e) => { e.scatterWorldBox = new THREE.Box3(); });
   explodeParts.forEach((e) => {
     e.restBoxUsable = !!(e.restWorldBox && !e.restWorldBox.isEmpty());
     e.scatterBoxUsable = !!(e.scatterWorldBox && !e.scatterWorldBox.isEmpty());
@@ -7358,6 +7364,11 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
     e.disasmLeg = Math.max(6, e.disasmClear + 3);
     e.standoff = Math.max(e.standoff || 0, e.disasmLeg / 0.6 + 2);   // ruas lurus dibatasi 0,6 x standoff (applyApproach)
   });
+  if (layoutKey === 'rain') {
+    // Hujan jatuh lurus dari atas: sumbu pendekatan dunia [0,1,0]. Tanpa ini sumbu dipilih dari ruang terlapang di sekitar tujuan
+    // dan jalur Bezier tertarik menyamping ke tetangga (Hujan melewati pencarian jalur, jadi tidak ada yang meluruskannya).
+    explodeParts.forEach((e) => { e.approachRanking = [[0, 1, 0]]; e.approachAxis = [0, 1, 0]; });
+  }
   buildFlightPaths(explodeParts, { arcHeightBase: arcHeight, useArc });
   setLoadingProgress(0.3, 'Merencanakan jalur terbang...');
   const collisionDone = await precomputeCollisionAvoidance(explodeParts, {
@@ -9098,9 +9109,9 @@ function handleFile(file) {
 const builtinModelNameToFile = new Map();
 function populateBuiltinModelSelect() {
   fetch('models/manifest.json')
-    .then((res) => res.json())
+    .then((res) => (res.ok ? res.json() : []))   // tanpa folder models/ (mis. deployment tanpa model bawaan): daftar kosong, bukan galat
     .then((files) => {
-      files.forEach((filename) => {
+      (Array.isArray(files) ? files : []).forEach((filename) => {
         const label = displayModelName(filename);
         builtinModelNameToFile.set(label, filename);
         const opt = document.createElement('option');
@@ -9108,9 +9119,18 @@ function populateBuiltinModelSelect() {
         builtinModelDatalistEl.appendChild(opt);
       });
     })
-    .catch((err) => console.warn('Gagal memuat daftar model bawaan:', err));
+    .catch(() => {});
 }
-populateBuiltinModelSelect();
+// Daftar model bawaan dimuat malas: baru saat kotak pencarian pertama kali disentuh, bukan saat boot. Deployment tanpa folder
+// models/ tidak lagi menghasilkan 404 di setiap pembukaan halaman.
+let builtinModelsRequested = false;
+function ensureBuiltinModelsLoaded() {
+  if (builtinModelsRequested) return;
+  builtinModelsRequested = true;
+  populateBuiltinModelSelect();
+}
+builtinModelSelectEl.addEventListener('focus', ensureBuiltinModelsLoaded);
+builtinModelSelectEl.addEventListener('pointerdown', ensureBuiltinModelsLoaded);
 
 function loadBuiltinModel(filename) {
   if (!filename) return;
@@ -11881,6 +11901,7 @@ window.__debugPoseAt = function (t) {
 // COLLISION_SAMPLE_COUNT above deliberately does not. That is not a contradiction: the
 // sampler up there SCORES candidate paths, and over-weighting one segment biases which path
 // gets picked. This one only measures. Different job, opposite requirement.
+const AUDIT_REQUIRE_REAL_INTERSECTION = !(new URLSearchParams(location.search).get('rawTriPairs'));   // ?rawTriPairs=1: metrik lama, untuk uji banding
 const AUDIT_PENETRATION_THRESHOLD_LDU = 2;   // the empty band between real joins and real
                                              // gaps — same number, same reason, as the
                                              // detached-placement threshold below
@@ -12374,6 +12395,10 @@ function auditTrianglePenetration(meshesA, meshesB, matrixScratch, planeScratch)
       matrixScratch.copy(a.mesh.matrixWorld).invert().multiply(b.mesh.matrixWorld);
       a.bvh.bvhcast(b.bvh, matrixScratch, {
         intersectsTriangles(tri1, tri2) {
+          // bvhcast memanggil ini untuk SETIAP pasangan segitiga di daun yang kotaknya beririsan, bukan hanya yang benar-benar
+          // berpotongan. Tanpa filter ini, pasangan yang saling menyilang bidang tapi tidak bersentuhan dihitung "menembus" dengan
+          // kedalaman bidang tak hingga (razor-edge: bersentuhan saja terbaca 40 LDU, dan satu kejadian terbaca 999.640 LDU).
+          if (AUDIT_REQUIRE_REAL_INTERSECTION && !tri1.intersectsTriangle(tri2, undefined, true)) return false;
           pairs++;
           // How far each triangle's vertices lie behind the other's plane.
           let d1 = 0;
