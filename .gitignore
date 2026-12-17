@@ -18,3 +18,6 @@ scripts/audit-results/*
 # pakai, bukan sumber - sama sifatnya dengan scripts/audit-results per-tahap di atas.
 scratchpad-editor/
 scripts/.bounds-cache/
+
+# Hasil render/ekspor Blender dan rekaman (besar, bisa dibuat ulang)
+out/

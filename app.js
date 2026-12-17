@@ -654,9 +654,47 @@ renderer.shadowMap.autoUpdate = false;
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 canvasFrameEl.appendChild(renderer.domElement);
 
-const pmremGenerator = new THREE.PMREMGenerator(renderer);
-scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
-pmremGenerator.dispose();
+// Lingkungan pantulan. Bawaan tetap RoomEnvironment (tampilan lama tidak berubah). `?env=studio` memakai studio
+// prosedural: ruang netral terang + softbox persegi panjang (atas, kiri-depan sebagai key, kanan sebagai fill, strip
+// rim belakang). Softbox itulah yang membuat plastik ABS memantulkan sorotan lembut berbentuk kotak seperti foto produk,
+// tanpa berkas HDRI eksternal. Intensitas >1 diizinkan karena target PMREM berformat float.
+function buildStudioEnvironmentScene() {
+  const s = new THREE.Scene();
+  const room = new THREE.Mesh(
+    new THREE.BoxGeometry(40, 24, 40),
+    new THREE.MeshBasicMaterial({ color: new THREE.Color(0.55, 0.55, 0.6), side: THREE.BackSide }),
+  );
+  room.position.y = 10;
+  s.add(room);
+  const panel = (w, h, x, y, z, intensity, tint = [1, 1, 1]) => {
+    const m = new THREE.Mesh(
+      new THREE.PlaneGeometry(w, h),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(tint[0] * intensity, tint[1] * intensity, tint[2] * intensity), side: THREE.DoubleSide }),
+    );
+    m.position.set(x, y, z);
+    m.lookAt(0, 4, 0);
+    s.add(m);
+  };
+  panel(22, 16, 0, 21, 0, 6.0);                   // softbox atas besar
+  panel(10, 14, -16, 10, 12, 7.0, [1, 0.95, 0.86]); // key kiri-depan, hangat
+  panel(14, 14, 17, 8, 4, 3.0, [0.9, 0.95, 1]);     // fill kanan, dingin
+  panel(22, 3, 0, 9, -18, 4.0);                   // strip rim belakang
+  panel(30, 30, 0, -1.9, 0, 0.35);                 // lantai terang netral: bagian bawah brick tidak hitam
+  return s;
+}
+const envModeEl = document.getElementById('envMode');
+function setEnvironmentMode(mode) {
+  const gen = new THREE.PMREMGenerator(renderer);
+  const old = scene.environment;
+  scene.environment = mode === 'studio'
+    ? gen.fromScene(buildStudioEnvironmentScene(), 0.03).texture
+    : gen.fromScene(new RoomEnvironment(), 0.04).texture;
+  gen.dispose();
+  if (old) old.dispose();
+  if (envModeEl) envModeEl.value = mode === 'studio' ? 'studio' : 'room';
+}
+setEnvironmentMode(new URLSearchParams(location.search).get('env'));
+if (envModeEl) envModeEl.addEventListener('change', () => { setEnvironmentMode(envModeEl.value); premiumInvalidate(); });
 
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
@@ -1094,6 +1132,7 @@ function applyRadialGradientColors(geometry, axisComponent, falloffK, nearColorH
   colorAttr.needsUpdate = true;
 }
 
+let skyTopTintHex = null;   // diisi preset Ungu Glossy
 function applyGradientBackground() {
   const centerHex = gradientColorCenterEl.value;
   const edgeHex = gradientColorEdgeEl.value;
@@ -1111,6 +1150,19 @@ function applyGradientBackground() {
   // what guarantees they agree at the shared boundary.
   applyRadialGradientColors(ground.geometry, 'y', falloffK, centerHex, edgeHex);
   applyRadialGradientColors(skySphere.geometry, 'z', falloffK, centerHex, edgeHex);
+  if (skyTopTintHex) {
+    // Bagian atas langit sedikit terang dan keabuan (seperti cahaya studio di atas kepala), seperti still Blender.
+    const g = skySphere.geometry, pos = g.attributes.position, col = g.getAttribute('color');
+    let maxY = 1e-6; for (let i = 0; i < pos.count; i++) maxY = Math.max(maxY, pos.getY(i));
+    const top = new THREE.Color(skyTopTintHex), c = new THREE.Color();
+    for (let i = 0; i < pos.count; i++) {
+      const h = Math.max(0, pos.getY(i) / maxY), t = Math.min(1, Math.max(0, (h - 0.08) / 0.7));
+      const w = t * t * (3 - 2 * t) * 0.8;
+      c.setRGB(col.getX(i), col.getY(i), col.getZ(i)).lerp(top, w);
+      col.setXYZ(i, c.r, c.g, c.b);
+    }
+    col.needsUpdate = true;
+  }
 }
 
 // Menata satu material (lantai ATAU tembok) ke sebuah pola: 'none' = warna polos dari
@@ -2318,6 +2370,56 @@ function computeRainLayout(parts, center, clearRadius) {
     // (yang diturunkan dari kotak rest yang digeser) tidak lagi cocok dengan pose aslinya.
     return { pos, quat: (part.userData.restQuaternion || part.quaternion).clone() };
   });
+}
+
+// Urutan jatuh Hujan: dari bawah ke atas secara topologis. Sisi (a) keping penopang jatuh sebelum yang bertumpu padanya;
+// (b) kolom jatuh: kalau keping B berada sepenuhnya di atas keping M pada jejak yang sama, M harus jatuh lebih dulu, kalau tidak
+// jatuhnya M menembus B yang sudah terpasang. Prioritas keping dengan sasaran terendah; siklus (saling mengunci) dipecah dengan
+// mengambil yang terendah. Pada Hujan keping tersembunyi sampai gilirannya, jadi hanya urutan ini yang menentukan bersih tidaknya.
+function rainFallOrder(order, supportGraph) {
+  const n = order.length;
+  const idx = new Map(order.map((p, i) => [p, i]));
+  const boxes = order.map((p) => getRestWorldAABB(p));
+  const succ = order.map(() => new Set());
+  const indeg = new Array(n).fill(0);
+  const addEdge = (a, b) => { if (a !== b && !succ[a].has(b)) { succ[a].add(b); indeg[b]++; } };
+  order.forEach((p, i) => {
+    const sup = supportGraph.get(p);
+    if (sup) sup.forEach((s) => { const j = idx.get(s); if (j !== undefined) addEdge(j, i); });
+  });
+  const EPS = 0.5;
+  for (let i = 0; i < n; i++) {
+    const bi = boxes[i];
+    if (bi.isEmpty()) continue;
+    for (let j = 0; j < n; j++) {
+      if (i === j) continue;
+      const bj = boxes[j];
+      if (bj.isEmpty()) continue;
+      if (bj.max.x <= bi.min.x + EPS || bj.min.x >= bi.max.x - EPS || bj.max.z <= bi.min.z + EPS || bj.min.z >= bi.max.z - EPS) continue;
+      if (bj.min.y < bi.max.y - EPS) continue;   // tidak sepenuhnya di atas: bersentuhan/berbagi ketinggian, bukan kolom
+      addEdge(i, j);   // M (i) jatuh sebelum B (j)
+    }
+  }
+  const lower = (a, b) => (boxes[a].min.y - boxes[b].min.y) || (a - b);
+  const done = new Array(n).fill(false);
+  const ready = [];
+  for (let i = 0; i < n; i++) if (indeg[i] === 0) ready.push(i);
+  const out = [];
+  while (out.length < n) {
+    if (!ready.length) {
+      let best = -1;
+      for (let i = 0; i < n; i++) if (!done[i] && (best < 0 || lower(i, best) < 0)) best = i;
+      ready.push(best);
+    }
+    let k = 0;
+    for (let q = 1; q < ready.length; q++) if (lower(ready[q], ready[k]) < 0) k = q;
+    const u = ready.splice(k, 1)[0];
+    if (done[u]) continue;
+    done[u] = true;
+    out.push(order[u]);
+    succ[u].forEach((v) => { if (!done[v] && --indeg[v] === 0) ready.push(v); });
+  }
+  return out;
 }
 
 // Every part starts exactly where it finishes. Nothing has to travel, so there is nothing to
@@ -5640,6 +5742,7 @@ async function guaranteeNoClipCore(entries, { onProgress, shouldAbort } = {}) {
     const movers = [...moverIdx].map((i) => entries[i]);
     movers.forEach((e) => { e.landed = false; });
     assemblyPhase = 'playing';
+    if (!explodeState) { assemblyPhase = prevPhase; return; }
     explodeState.elapsed = time;
     stepOnly = new Set(movers);
     try { stepSimulation(0, false); } finally { stepOnly = null; assemblyPhase = prevPhase; }
@@ -5728,7 +5831,7 @@ const DISASM_DIRS = (() => {
 const DISASM_STEP_LDU = 1;
 const DISASM_SWEEP_STEP = 4;
 const ATTACH_ORDER_MAX_PARTS = 600;   // urutan ringan (aturan pegangan saja): murah, aktif untuk model sampai sebesar ini
-const DISASM_MAX_PARTS = 200;   // biaya perencana naik cepat dengan jumlah keping; di atas ini dilewati (jalur lama)
+let DISASM_MAX_PARTS = 200;   // biaya perencana naik cepat dengan jumlah keping; di atas ini dilewati (jalur lama)
 // BVH per keping (dipakai bersama oleh probe dan perencana).
 async function buildPartBVHs(entries) {
   const { MeshBVH } = await import('https://cdn.jsdelivr.net/npm/three-mesh-bvh@0.7.8/build/index.module.js');
@@ -6845,6 +6948,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   // Rak lama (dan kabelnya) hilang begitu persiapan baru dimulai; kalau tidak, keping lama yang masih terbang menggambar kabel di rak baru.
   clearRack();
   revealActive = false; // a fresh scatter/prepare should take over the camera, not the reveal sweep
+  revealFinished = false;
   resetTurntable(); // scatter dan urutan dihitung pada pose dasar, bukan pose sisa meja putar
   stopMusic(); // a fresh prepare is a fresh take — don't let a previous run's track keep playing under it
   root.updateMatrixWorld(true);
@@ -7266,6 +7370,7 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
       } catch (err) { lastDisasm.skipped = 'gagal: ' + (err && err.message); }
     }
   }
+  if (layoutKey === 'rain') buildOrder = rainFallOrder(buildOrder, supportGraph);
   lastAssemblyConflicts = [];
   if (!rackStyleNow) clearRack();
   const batchSize = resolveBatchSize(buildOrder.length);
@@ -7410,7 +7515,12 @@ async function prepareAssemblyCore(root, parts = null, { reframeCamera = true } 
   if (rack.active) { rack.cells.forEach((c) => { c.evIdx = 0; }); updateRack(0); updateRackCables(-1e9); }
   updatePlayPauseButton();
   if (reframeCamera && !rackStyleNow) {
-    frameCameraToBoxAroundAnchor(combinedBox, center);
+    // Antrean rapi: keping menunggu jauh di sisi, jadi membingkai kotak gabungan (model + antrean) membuat model jadi kecil di tengah.
+    // Bingkai model JADI saja, rapat dan di tengah (seperti Reels); antrean masuk dari tepi layar.
+    const restBox = new THREE.Box3();
+    if (scatterLayoutEl && scatterLayoutEl.value === 'queue') explodeParts.forEach((e) => { if (e.restWorldBox) restBox.union(e.restWorldBox); });
+    if (!restBox.isEmpty()) fitCameraToBoxTight(restBox);
+    else frameCameraToBoxAroundAnchor(combinedBox, center);
   }
   // Request an immediate refresh after the batch transform so the next frame cannot
   // briefly display the previous assembled/scattered pose's shadow.
@@ -8402,6 +8512,7 @@ async function commitPendingImport() {
   setEdgesVisible(group, showEdgesEl.checked);
   upgradeMaterialsToClearcoat(group);
   applyPremiumTransparency(group);
+  if (glossyLookActive) applyCgiLook(group, { lightEdges: true, catcher: false, edgeOpacity: 0.12 });   // kaca bening untuk model baru
   resetPremiumMotionBudget(group);
   applyMaterialFinish(group, parseFloat(materialRoughnessEl.value));
   if (colorThemeEl.value !== 'default') applyColorTheme(group, colorThemeEl.value);
@@ -10438,6 +10549,10 @@ async function runAuditMode(params) {
     // Graph mode is not a UI control, so it is validated the same way rather than assigned
     // blindly: a typo here would silently measure the default mode under another name.
     if (params.get('disasm') && disasmEl) disasmEl.checked = params.get('disasm') === '1';
+    if (params.get('disasmMax')) DISASM_MAX_PARTS = Number(params.get('disasmMax'));
+    // Dipakai scripts/export-blender.mjs: berapa keping terbang paralel dan kecepatan per keping (menentukan durasi total).
+    if (params.get('batch') && batchSizeEl) batchSizeEl.value = params.get('batch');
+    if (params.get('speed') && pieceSpeedEl) { pieceSpeedEl.value = params.get('speed'); perPartDuration = parseFloat(pieceSpeedEl.value); }
     if (params.get('noClip') && noClipEl) noClipEl.checked = params.get('noClip') === '1';
     if (params.get('avoidClip') && batchAvoidClipEl) batchAvoidClipEl.checked = params.get('avoidClip') === '1';
     if (params.get('presnap')) presnapEnabled = params.get('presnap') === '1';
@@ -10489,7 +10604,10 @@ async function runAuditMode(params) {
 
     const res = await fetch(path);
     if (!res.ok) throw new Error(`fetch ${path}: ${res.status}`);
-    const text = await res.text();
+    // Studio .io adalah arsip zip: dibaca lewat pembaca yang sama dengan unggahan manual, bukan res.text().
+    const text = /\.io$/i.test(path)
+      ? await readModelText(new File([await res.blob()], path.split('/').pop()))
+      : await res.text();
     loadLDrawText(text, path.split('/').pop(), path.split('/').pop(), { skipPreview: true });
 
     // loadLDrawText finishes inside the loader's callback, which then prepares the
@@ -10520,6 +10638,8 @@ async function runAuditMode(params) {
     // __debugAudit can be driven by hand, one phase at a time.
     if (params.get('prepareOnly')) { document.title = 'AUDIT-PREPARED'; return; }
 
+    // Prepare ulang (profil konektor, dsb.) bisa mulai setelah penantian di atas; ukur hanya setelah benar-benar tenang.
+    for (let k = 0; k < 600 && (preparingNow || !explodeState || !explodeParts.length); k++) await new Promise((r) => setTimeout(r, 100));
     window.__auditResult = await window.__debugAudit({
       partLimit: params.get('partLimit') ? Number(params.get('partLimit')) : 120,
       label: `${path}|${scatterLayoutEl.value}|${buildStyleEl.value}|${flightStyleEl.value}`,
@@ -11196,35 +11316,54 @@ function applyOrbitSweepRatchet(outViewDir) {
 // satu putaran penuh yang mulus seperti mode rak: kamera mengitari model 360 derajat, mulai dan berhenti perlahan, tengahnya
 // lebih cepat, lalu kembali tepat ke pose awal.
 const REVEAL_SPIN_DURATION = 9;   // detik, satu putaran penuh
+const REVEAL_ZOOM_DURATION = 1.4;   // detik: zoom halus ke model jadi SEBELUM berputar
+const REVEAL_ZOOM_FACTOR = 0.84;    // jarak kamera dikali ini (zoom ±19%)
 let revealActive = false;
+let revealFinished = false;
 let revealElapsed = 0;
 const revealCenter = new THREE.Vector3();
+const revealStartTarget = new THREE.Vector3();
+const revealDir = new THREE.Vector3();
 const revealOffset = new THREE.Vector3();
 const revealPos = new THREE.Vector3();
 const REVEAL_UP = new THREE.Vector3(0, 1, 0);
+let revealDist0 = 1;
+window.__isRevealFinished = () => revealFinished;
 
 function startRevealSequence() {
   if (!revealEnabledEl.checked || !model) return;
   revealActive = true;
+  revealFinished = false;
   revealElapsed = 0;
-  // Pose kamera dipertahankan apa adanya (jarak dan elevasi dari saat merakit): putaran dimulai dari pose itu tanpa lompatan,
-  // seperti putaran di mode rak.
+  // Tahap 1: zoom halus sambil menggeser fokus ke tengah model jadi. Tahap 2: berputar 360 derajat pada jarak yang sudah
+  // di-zoom, lalu berhenti di sana. Arah dan jarak awal dipertahankan dari saat merakit, jadi tidak ada lompatan.
   new THREE.Box3().setFromObject(model).getCenter(revealCenter);
-  revealOffset.copy(camera.position).sub(revealCenter);
-  if (revealOffset.length() < modelMaxDim * 0.15) revealOffset.setLength(modelMaxDim * 0.15);
+  revealStartTarget.copy(controls.target);
+  revealDir.copy(camera.position).sub(controls.target);
+  revealDist0 = Math.max(revealDir.length(), modelMaxDim * 0.15);
+  revealDir.normalize();
 }
 
 function stepReveal(dt) {
   if (!revealActive) return;
   revealElapsed += dt;
-  const u = THREE.MathUtils.clamp(revealElapsed / REVEAL_SPIN_DURATION, 0, 1);
+  if (revealElapsed < REVEAL_ZOOM_DURATION) {
+    const u = revealElapsed / REVEAL_ZOOM_DURATION;
+    const e = -(Math.cos(Math.PI * u) - 1) / 2;
+    revealPos.lerpVectors(revealStartTarget, revealCenter, e);   // fokus bergeser ke tengah model
+    controls.target.copy(revealPos);
+    camera.position.copy(revealPos).addScaledVector(revealDir, revealDist0 * THREE.MathUtils.lerp(1, REVEAL_ZOOM_FACTOR, e));
+    return;
+  }
+  const u = THREE.MathUtils.clamp((revealElapsed - REVEAL_ZOOM_DURATION) / REVEAL_SPIN_DURATION, 0, 1);
   const e = -(Math.cos(Math.PI * u) - 1) / 2;   // easeInOutSine: halus di awal dan akhir
-  revealPos.copy(revealOffset).applyAxisAngle(REVEAL_UP, e * Math.PI * 2);
-  camera.position.copy(revealCenter).add(revealPos);
+  revealOffset.copy(revealDir).multiplyScalar(revealDist0 * REVEAL_ZOOM_FACTOR).applyAxisAngle(REVEAL_UP, e * Math.PI * 2);
+  camera.position.copy(revealCenter).add(revealOffset);
   controls.target.copy(revealCenter);
   if (u >= 1) {
     revealActive = false;
-    camera.position.copy(revealCenter).add(revealOffset);   // tepat kembali ke pose awal
+    revealFinished = true;
+    camera.position.copy(revealCenter).addScaledVector(revealDir, revealDist0 * REVEAL_ZOOM_FACTOR);   // berhenti di pose yang sudah di-zoom
     controls.update();
   }
 }
@@ -11844,6 +11983,15 @@ window.__debugCollisionState = function () {
   }));
 };
 
+// Debug-only (hanya baca): skala/induk tiap keping sekarang, untuk melacak keping yang tampak menciut atau hilang.
+window.__debugPartScales = function () {
+  return explodeParts.map((e, i) => ({
+    i, s: e.part.scale.toArray().map((v) => +v.toFixed(3)), rs: e.restScale.toArray().map((v) => +v.toFixed(3)),
+    base: e.part.userData.baseScale ? e.part.userData.baseScale.toArray().map((v) => +v.toFixed(3)) : null,
+    vis: e.part.visible, landed: !!e.landed, par: e.part.parent ? (e.part.parent.name || e.part.parent.type) : null,
+  }));
+};
+
 // Debug-only: pose every part exactly as it would be at time `t`, WITHOUT waiting for an
 // animation frame. Needed because measuring clipping honestly means examining each piece
 // during its own flight — and a harness that instead samples moments in wall-clock time
@@ -11852,7 +12000,7 @@ window.__debugCollisionState = function () {
 // coverage). Driving the app's OWN posing code, rather than a probe reimplementing the
 // curve maths, is the whole point: a probe that duplicates it has already been wrong here.
 window.__debugPoseAt = function (t) {
-  if (!explodeParts.length) return false;
+  if (!explodeParts.length || !explodeState) return false;   // prepare baru bisa mengosongkan explodeState di tengah pengukuran
   // Only strictly before the end: stepSimulation flips the phase to 'done' when
   // everything has landed, which also fires the completion sound and re-frames the camera.
   let lastEnd = 0;
@@ -11882,6 +12030,51 @@ window.__debugPoseAt = function (t) {
   resetTurntable();
   model.updateMatrixWorld(true);
   return true;
+};
+
+// --- Ekspor ke Blender ----------------------------------------------------------------------------
+// Jalur render "foto" (Cycles/Eevee): aplikasi tetap menjadi otak rakitan (urutan, jalur terbang, waktu, semua yang
+// sudah teruji planner), Blender hanya merender. Dua keluaran:
+//  1) glb: satu klon tiap keping dengan transformasi IDENTITAS (geometri di ruang-keping), bernama P0..Pn, tanpa garis tepi.
+//  2) frames: matriks dunia tiap keping + visible untuk tiap frame, diambil dari pose aplikasi sendiri (__debugPoseAt),
+//     jadi persis sama dengan yang dilihat di viewer. Blender memasang matriks itu ke objek P<i> (lihat scripts/blender/).
+// Dipanggil dari scripts/export-blender.mjs setelah model dimuat dan disiapkan (mode audit &prepareOnly=1).
+window.__exportBlender = async function ({ fps = 30, tail = 1.0 } = {}) {
+  if (!model || !explodeParts.length || !explodeState) throw new Error('model belum disiapkan');
+  const { GLTFExporter } = await import('three/addons/exporters/GLTFExporter.js');
+  let lastEnd = 0;
+  explodeParts.forEach((e) => { lastEnd = Math.max(lastEnd, e.delay + perPartDuration * (e.durationScale || 1)); });
+  const flat = new THREE.Scene();
+  explodeParts.forEach((e, i) => {
+    const c = e.part.clone(true);
+    const drop = [];
+    c.traverse((n) => { if (n.isLineSegments || n.isLine || n.userData.isDecal) drop.push(n); });
+    drop.forEach((n) => n.parent && n.parent.remove(n));
+    c.name = 'P' + i;
+    c.position.set(0, 0, 0); c.quaternion.identity(); c.scale.set(1, 1, 1); c.visible = true;
+    flat.add(c);
+  });
+  flat.updateMatrixWorld(true);
+  const glb = await new Promise((res, rej) => new GLTFExporter().parse(flat, res, rej, { binary: true, onlyVisible: false }));
+  let bin = '';
+  const bytes = new Uint8Array(glb);
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  const total = lastEnd + tail;
+  const n = Math.ceil(total * fps);
+  const frames = [];
+  for (let f = 0; f < n; f++) {
+    const t = Math.min(f / fps, lastEnd - 1e-4);
+    window.__debugPoseAt(t);
+    model.updateMatrixWorld(true);
+    frames.push({
+      t: +t.toFixed(4),
+      m: explodeParts.map((e) => Array.from(e.part.matrixWorld.elements, (v) => +v.toFixed(5))),
+      v: explodeParts.map((e) => (e.part.visible ? 1 : 0)),
+    });
+  }
+  // Pose akhir (semua mendarat) untuk membingkai kamera di Blender.
+  window.__debugPoseAt(Math.max(0, lastEnd - 1e-3));
+  return { fps, duration: total, parts: explodeParts.length, glbBase64: btoa(bin), frames };
 };
 
 // --- Audit harness -------------------------------------------------------------------
@@ -12583,6 +12776,9 @@ function stepSimulation(dt, isRecordingStep) {
         e.part.position.addScaledVector(e.localUp, flightBobOffset(e, eased, flightStyle, explodeState.arcHeight));
       }
       e.part.quaternion.slerpQuaternions(e.fromQuat, e.toQuat, rotationProgress(eased));
+      // Skala dikembalikan ke ukuran dasar tiap langkah. Tanpa ini efek "muncul membesar" di bawah (multiplyScalar pada skala
+      // yang sedang ada) menumpuk tiap frame dan menciutkan keping antrean sampai nyaris nol dan tidak pernah pulih.
+      if (!e.rackScale0) e.part.scale.copy(e.restScale);
       if (e.rackScale0) {
         // Rak komponen: keping keluar dari sel dengan ukuran gambar rak lalu mencapai ukuran aslinya.
         const u = THREE.MathUtils.smoothstep(t, 0, RACK_START_SCALE_DONE);
@@ -13017,6 +13213,131 @@ if (studioPresetBtn) {
     setStatus('Preset Studio dipakai: latar nyaris putih, tanpa garis tepi, AO nyala, plastik mengilap.', 'ready');
   });
 }
+
+// Preset CGI putih. Tiga hal yang membuat render CGI referensi terbaca "plastik asli", dan bisa ditiru real-time:
+// 1) sorotan tipis di tepi brick (bevel pada brick asli) - ditiru dengan garis tepi LDraw berwarna LEBIH TERANG dari
+//    warna brick, bukan garis gelap; 2) brick bening berupa kaca bias (transmission), bukan semi-transparan datar;
+// 3) bayangan kontak lantai yang jelas dan lembut. Semua bisa dikembalikan lewat restoreCgiLook().
+function eachBrickMaterial(root, fn) {
+  root.traverse((node) => {
+    if (!node.isMesh || node.userData.isDecal) return;
+    const seen = new Set();
+    [node.material, node.userData.originalMaterial, node.userData.baseMaterial].forEach((m) => {
+      (Array.isArray(m) ? m : [m]).forEach((mm) => { if (mm && !seen.has(mm)) { seen.add(mm); fn(mm, node); } });
+    });
+  });
+}
+function applyCgiLook(root, { lightEdges = true, catcher = true, edgeOpacity = 0.55 } = {}) {
+  if (!root) return;
+  const tmp = new THREE.Color();
+  if (lightEdges) root.traverse((node) => {
+    if (!node.isLineSegments) return;
+    const mats = Array.isArray(node.material) ? node.material : [node.material];
+    mats.forEach((lm) => {
+      if (!lm || !lm.color || cgiLook.edges.has(lm)) return;
+      cgiLook.edges.set(lm, { color: lm.color.clone(), opacity: lm.opacity, transparent: lm.transparent });
+      lm.color.copy(lm.color).lerp(tmp.set(0xffffff), 0.0);
+    });
+  });
+  // Warna garis tepi diturunkan dari warna brick pemiliknya: terangkan dari mesh tetangga dalam grup yang sama.
+  if (lightEdges) root.traverse((node) => {
+    if (!node.isLineSegments || !node.parent) return;
+    const sib = node.parent.children.find((c) => c.isMesh && c.material && c.material.color);
+    const base = sib ? (Array.isArray(sib.material) ? sib.material[0] : sib.material).color : null;
+    const mats = Array.isArray(node.material) ? node.material : [node.material];
+    mats.forEach((lm) => {
+      if (!lm || !lm.color) return;
+      lm.color.copy(base || lm.color).lerp(tmp.set(0xffffff), 0.55);
+      lm.transparent = true; lm.opacity = edgeOpacity; lm.needsUpdate = true;
+    });
+  });
+  eachBrickMaterial(root, (m) => {
+    if (!m.isMeshPhysicalMaterial || !m.transparent || cgiLook.clear.has(m)) return;
+    cgiLook.clear.set(m, { transparent: m.transparent, opacity: m.opacity, transmission: m.transmission, thickness: m.thickness, ior: m.ior, depthWrite: m.depthWrite,
+      roughness: m.roughness, emissive: m.emissive.clone(), emissiveIntensity: m.emissiveIntensity, clearcoat: m.clearcoat, clearcoatRoughness: m.clearcoatRoughness, specularIntensity: m.specularIntensity, envMapIntensity: m.envMapIntensity });
+    m.transmission = 1; m.thickness = 3; m.ior = 1.5; m.transparent = false; m.opacity = 1; m.depthWrite = true;
+    m.roughness = Math.min(m.roughness, 0.08);
+    // Brick transparan BERWARNA (lampu oranye/merah, kaca biru): transmission penuh hanya membiaskan latar gelap di belakangnya
+    // sehingga tampak kusam. Beri pendar warnanya sendiri + lapisan kilap supaya berkilau seperti plastik bening aslinya.
+    // Brick bening (hampir putih) tetap kaca murni.
+    const hsl = { h: 0, s: 0, l: 0 }; m.color.getHSL(hsl);
+    if (hsl.s > 0.35) {
+      m.transmission = 0.9; m.thickness = 1.2;
+      m.emissive.copy(m.color); m.emissiveIntensity = 0.18;   // pendar tipis saja: terlalu kuat membuatnya cakram warna datar
+      m.clearcoat = 1; m.clearcoatRoughness = 0.02;
+      m.specularIntensity = 1; m.envMapIntensity = Math.max(m.envMapIntensity || 1, 1.8);   // sorot softbox terlihat jelas di permukaannya
+    }
+    m.needsUpdate = true;
+  });
+  if (catcher) cgiLook.catcherOpacity = 0.85;
+  applyPremiumTransparency(root);
+}
+function restoreCgiLook(root) {
+  cgiLook.edges.forEach((v, lm) => { lm.color.copy(v.color); lm.opacity = v.opacity; lm.transparent = v.transparent; lm.needsUpdate = true; });
+  cgiLook.edges.clear();
+  cgiLook.clear.forEach((v, m) => { Object.assign(m, v); m.needsUpdate = true; });
+  cgiLook.clear.clear();
+  cgiLook.catcherOpacity = null;
+  if (root) applyPremiumTransparency(root);
+}
+const cgiPresetBtn = document.getElementById('cgiPresetBtn');
+if (studioPresetBtn) studioPresetBtn.addEventListener('click', () => restoreCgiLook(model), true);
+if (cgiPresetBtn) {
+  cgiPresetBtn.addEventListener('click', () => {
+    if (studioPresetBtn) studioPresetBtn.click();
+    setControl(envModeEl, 'studio');
+    // Bayangan lebih lebar dan lembut dari preset Studio (radius 7): bayangan kontak produk CGI hampir tanpa tepi.
+    dirLight.shadow.radius = 14;
+    dirLight.shadow.needsUpdate = true;
+    renderer.shadowMap.needsUpdate = true;
+    setControl(showEdgesEl, true);
+    applyCgiLook(model);
+    premiumInvalidate();
+    setStatus('Preset CGI putih dipakai: latar putih, softbox, sorotan tepi, kaca bening, bayangan lembut.', 'ready');
+  });
+}
+
+// Preset "Ungu Glossy": tampilan seperti still Blender yang disetujui (latar gradasi ungu studio, lantai kaca glossy yang
+// memantulkan model, softbox studio, plastik mengilap, kaca bening, bayangan lembut) + model dimuat dalam keadaan jadi.
+// Dipakai otomatis SEKALI pada kunjungan pertama setelah fitur ini ada (setelah itu pilihan pengguna yang berlaku, tersimpan
+// seperti biasa), dan bisa dipanggil lagi lewat tombolnya. Tombol Preset Studio / Preset CGI membatalkannya.
+let glossyLookActive = false;
+function applyPurpleGlossyPreset() {
+  if (studioPresetBtn) studioPresetBtn.click();   // dasar: tanpa garis tepi, AO nyala, plastik mengilap
+  setControl(importAssembledEl, true);
+  setControl(showEdgesEl, true);   // sorotan tepi lembut = pengganti bevel Blender
+  if (backgroundColorPickerEl) setControl(backgroundPatternEl, 'gradient');
+  skyTopTintHex = '#8a82b4';
+  setControl(document.getElementById('gradientColorCenter'), '#5a3bc4');
+  setControl(document.getElementById('gradientColorEdge'), '#4a3d8e');
+  setControl(floorPatternEl, 'glass');
+  setControl(floorReflectEl, 0.58);
+  setControl(materialRoughnessEl, 0.22);
+  setControl(exposureEl, 0.9);
+  setControl(envModeEl, 'studio');
+  dirLight.shadow.radius = 14;
+  dirLight.shadow.needsUpdate = true;
+  renderer.shadowMap.needsUpdate = true;
+  glossyLookActive = true;
+  if (model) applyCgiLook(model, { lightEdges: true, catcher: false, edgeOpacity: 0.12 });
+  premiumInvalidate();
+  setStatus('Preset Ungu Glossy dipakai: latar ungu studio, lantai kaca memantulkan model, softbox, plastik mengilap. Unggah model lalu tekan Ulangi/Rekam.', 'ready');
+}
+const glossyPresetBtn = document.getElementById('glossyPresetBtn');
+if (glossyPresetBtn) glossyPresetBtn.addEventListener('click', applyPurpleGlossyPreset);
+// Preset lain membatalkan tampilan glossy (restoreCgiLook sudah dipanggil oleh klik Preset Studio).
+if (studioPresetBtn) studioPresetBtn.addEventListener('click', () => { glossyLookActive = false; }, true);
+if (cgiPresetBtn) cgiPresetBtn.addEventListener('click', () => { glossyLookActive = false; }, true);
+const LOOK_DEFAULT_KEY = 'brickLookDefault_v1';
+// Ditunda sampai seluruh modul selesai dievaluasi: preset memakai state yang dideklarasikan lebih bawah di berkas ini.
+setTimeout(() => {
+  try {
+    if (!localStorage.getItem(LOOK_DEFAULT_KEY) && !new URLSearchParams(location.search).get('audit')) {
+      localStorage.setItem(LOOK_DEFAULT_KEY, '1');
+      applyPurpleGlossyPreset();
+    }
+  } catch { /* penyimpanan tidak tersedia: lewati preset otomatis */ }
+}, 0);
 
 // Render foto: path tracing di kanvas terpisah (lihat photo.js). Ukuran, latar transparan,
 // dan kamera mengikuti ekspor PNG supaya hasilnya persis bingkai yang sedang terlihat.
@@ -13674,11 +13995,13 @@ const PREMIUM_OPACITY_FACTOR_TINTED = 0.55;
 // foto LEGO) memperlihatkannya hampir hitam pekat. Hanya selama render premium.
 const LDRAW_BLACK_HEX = '1b2a34';
 const PREMIUM_BLACK = new THREE.Color('#0b1116');
+// Keadaan Preset CGI putih (null/kosong = perilaku bawaan). Lihat applyCgiLook().
+const cgiLook = { catcherOpacity: null, edges: new Map(), clear: new Map() };
 const _lum = new THREE.Color();
 function applyPremiumTransparency(root) {
   if (!root) return;
   const on = !!(premiumRenderEl && premiumRenderEl.checked);
-  if (shadowCatcherMat) shadowCatcherMat.opacity = on ? 0.5 : 0.35;
+  if (shadowCatcherMat) shadowCatcherMat.opacity = cgiLook.catcherOpacity ?? (on ? 0.5 : 0.35);
   const fix = (m) => {
     if (!m || !m.color) return;
     if (m.userData.baseColor === undefined && m.color.getHexString() === LDRAW_BLACK_HEX) {

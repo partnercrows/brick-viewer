@@ -460,6 +460,8 @@
           <summary>Material &amp; cahaya</summary>
           <div class="groupBody">
         <button id="studioPresetBtn" class="btn-secondary" title="Satu tombol untuk tampilan foto produk: tanpa garis tepi, render premium (AO) nyala, latar studio polos, plastik mengilap.">Preset Studio (tampilan foto)</button>
+        <button id="cgiPresetBtn" class="btn-secondary" title="Seperti render CGI: latar putih bersih, softbox studio, bayangan kontak lebar dan lembut, AO nyala, tanpa garis tepi.">Preset CGI putih</button>
+        <button id="glossyPresetBtn" class="btn-secondary" title="Seperti still Blender yang disetujui: latar gradasi ungu studio, lantai kaca glossy memantulkan model, softbox, kaca bening. Model dimuat dalam keadaan jadi. Dipakai otomatis pada kunjungan pertama.">Preset Ungu Glossy (default)</button>
         <div class="field-row">
           <span>Glossy</span>
           <input id="materialRoughness" type="range" min="0" max="1" step="0.05" value="0.3" style="flex:1; margin: 0 6px;" />
@@ -470,6 +472,12 @@
           <input id="exposure" type="range" min="0.3" max="1.8" step="0.05" value="0.85" style="flex:1; margin: 0 6px;" />
           <span>Terang</span>
         </div>
+        <label class="row" title="Pantulan cahaya pada plastik. Studio = softbox persegi (atas, key hangat, fill dingin, rim) seperti foto produk.">Lingkungan pantulan
+          <select id="envMode" style="width:auto;">
+            <option value="room">Ruangan (bawaan)</option>
+            <option value="studio">Studio softbox</option>
+          </select>
+        </label>
         <label class="row" title="Ambient occlusion: sela antar-brick dan titik sentuh ke lantai menggelap, seperti render produk. Lebih berat di HP.">Render premium (AO) <input id="premiumRender" type="checkbox" checked /></label>
         <label class="row" title="Tanpa centang: premium saat bergerak dipakai OTOMATIS selama perangkat masih lancar (sekitar 30 fps ke atas), dan turun ke render cepat untuk model yang terlalu berat. Dicentang: selalu premium, walau jadi berat.">Selalu premium saat bergerak <input id="premiumMotion" type="checkbox" /></label>
         <div class="hint explain">Bawaannya otomatis: selama merakit atau memutar kamera, tampilan premium dipakai bila perangkat masih lancar (sekitar 30 fps ke atas); model yang terlalu berat turun ke render cepat, lalu tampil premium lagi begitu berhenti. Centang ini untuk memaksa premium di setiap frame, walau jadi berat.</div>

@@ -47,6 +47,7 @@ const MODELS = {
   truck3661: 'models/3661-1_Truck.io.mpd',
   ep9: 'models/EP9.io.mpd',
   harley: 'models/394 Harley-Davidson 1000cc.ldr',
+  lorry6: 'City Lorry 6.io',
   lego10156: 'models/10156-1 - LEGO Truck.mpd',
   dumptruck: 'samples/26082026/Repro/3057_i_dumptruck.ldr',
 };
@@ -135,6 +136,7 @@ async function main() {
   const avoidClip = arg('avoidClip', null);
   const disasm = arg('disasm', null);
   const rawTri = arg('rawTriPairs', null);
+  const disasmMax = arg('disasmMax', null);
   const noClipArg = arg('noClip', null);
 
   const missing = modelKeys.filter((k) => !fs.existsSync(path.join(ROOT, MODELS[k])));
@@ -174,6 +176,7 @@ async function main() {
         + `${avoidClip !== null ? `&avoidClip=${avoidClip}` : ''}`
         + `${disasm !== null ? `&disasm=${disasm}` : ''}`
         + `${rawTri !== null ? `&rawTriPairs=${rawTri}` : ''}`
+        + `${disasmMax !== null ? `&disasmMax=${disasmMax}` : ''}`
         + `${noClipArg !== null ? `&noClip=${noClipArg}` : ''}`
         + `${exactVerify !== null ? `&exactVerify=${exactVerify}` : ''}`;
       process.stdout.write(`${modelKey} / ${layout} ... `);
